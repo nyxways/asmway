@@ -3,6 +3,8 @@ title: Tell that elements are converted or clamped one by one
 priority: 4
 kind: feature
 area: diff
+owner: Ore U
+branch: feat/findings
 ---
 
 ## Why
