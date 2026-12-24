@@ -3,6 +3,8 @@ title: Measure the findings on code that the tool was not made with
 priority: 2
 kind: feature
 area: diff
+owner: Ore U
+branch: feat/held-out
 ---
 
 ## Why
