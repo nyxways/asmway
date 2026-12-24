@@ -4,7 +4,6 @@ priority: 2
 kind: feature
 area: cli
 parent: #ASM-2
-waits-on: #ASM-4, #ASM-8
 ---
 
 ## Why
