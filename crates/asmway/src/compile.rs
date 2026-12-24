@@ -15,15 +15,31 @@ pub(crate) fn passes(args: &[String]) -> Result<String, String> {
     let ([symbol], Some((compiler, rest))) = (args.plain.as_slice(), args.after.split_first()) else {
         return Err("asmway passes needs a function name, then -- and the compile command".to_owned());
     };
+    // Read before the compiler runs: `--save` may name the same file.
+    let old = match args.value("--old") {
+        Some(path) => {
+            let steps = steps_of(&text_of(path)?, symbol)?;
+            if steps.is_empty() {
+                return Err(format!("{path}: no pass changed {symbol}"));
+            }
+            Some(steps)
+        }
+        None => None,
+    };
     let mut all = rest.to_vec();
     // A name as people read it cannot be given to the compiler, so then every function is printed.
     let raw = !symbol.contains("::") && !symbol.contains(' ');
     all.extend(flags(compiler, rest, raw.then_some(symbol.as_str()))?);
-    let run = Command::new(compiler).args(&all).output().map_err(|e| format!("{compiler}: {e}"))?;
+    let mut command = Command::new(compiler);
+    // WHY: codegen units that print at the same time mix their lines. One job gives rustc one unit at a time and leaves
+    // the code as it is.
+    if !raw && name_of(compiler) == "cargo" {
+        command.env("CARGO_BUILD_JOBS", "1");
+    }
+    let run = command.args(&all).output().map_err(|e| format!("{compiler}: {e}"))?;
     let said = String::from_utf8_lossy(&run.stderr).into_owned();
     if !run.status.success() {
-        let lines: Vec<&str> = said.lines().filter(|l| l.starts_with("error")).take(5).collect();
-        return Err(format!("{compiler} failed\n{}", lines.join("\n")).trim_end().to_owned());
+        return Err(format!("{compiler} failed\n{}", errors(&said)).trim_end().to_owned());
     }
     let steps = steps_of(&said, symbol)?;
     if steps.is_empty() {
@@ -32,10 +48,20 @@ pub(crate) fn passes(args: &[String]) -> Result<String, String> {
     if let Some(path) = args.value("--save") {
         fs::write(path, &said).map_err(|e| format!("{path}: {e}"))?;
     }
-    match args.value("--old") {
-        Some(path) => Ok(history::compare(&steps_of(&text_of(path)?, symbol)?, &steps)),
+    match old {
+        Some(old) => Ok(history::compare(&old, &steps)),
         None => Ok(history::history(&steps)),
     }
+}
+
+/// The first errors of a compiler. rustc and cargo start a line with them, clang puts the place before.
+fn errors(said: &str) -> String {
+    let error = |l: &&str| l.starts_with("error") || l.contains(": error: ") || l.contains("fatal error: ");
+    said.lines().filter(error).take(5).collect::<Vec<_>>().join("\n")
+}
+
+fn name_of(compiler: &str) -> String {
+    Path::new(compiler).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
 /// The steps of the function with this raw name, or else of the one that reads so.
@@ -59,14 +85,15 @@ fn flags(compiler: &str, args: &[String], symbol: Option<&str>) -> Result<Vec<St
     let print = "-print-changed=quiet".to_owned();
     // WHY: LLVM takes `*` here for a function of that name, so for every function there is no filter at all.
     let only = symbol.map(|symbol| format!("-filter-print-funcs={symbol}"));
-    let name = Path::new(compiler).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let name = name_of(compiler);
     let llvm = only.as_ref().map_or_else(|| print.clone(), |only| format!("{print} {only}"));
     let rustc = vec!["-C".to_owned(), format!("llvm-args={llvm}")];
     if name == "rustc" {
         return Ok(rustc);
     }
     if name == "cargo" {
-        if args.first().map(String::as_str) != Some("rustc") {
+        // `cargo +nightly rustc` picks a toolchain before the command.
+        if args.iter().find(|a| !a.starts_with('+')).map(String::as_str) != Some("rustc") {
             return Err("with cargo, the compile command is cargo rustc".to_owned());
         }
         let divider = (!args.iter().any(|a| a == "--")).then(|| "--".to_owned());
@@ -90,6 +117,8 @@ mod tests {
         assert_eq!(flags("cargo", &args(&["rustc", "--release"]), Some("f")).unwrap(), ["--", rustc[0], rustc[1]]);
         assert_eq!(flags("cargo", &args(&["rustc", "--", "-g"]), Some("f")).unwrap(), rustc);
         assert!(flags("cargo", &args(&["build"]), Some("f")).is_err());
+        assert_eq!(flags("cargo", &args(&["+nightly", "rustc"]), Some("f")).unwrap(), ["--", rustc[0], rustc[1]]);
+        assert!(flags("cargo", &args(&["+nightly"]), Some("f")).is_err());
         assert_eq!(
             flags("C:/llvm/bin/clang++.exe", &[], Some("f")).unwrap(),
             ["-mllvm", "-print-changed=quiet", "-mllvm", "-filter-print-funcs=f"]
@@ -97,6 +126,12 @@ mod tests {
         assert!(flags("gcc", &[], Some("f")).is_err());
         assert_eq!(flags("rustc", &[], None).unwrap(), ["-C", "llvm-args=-print-changed=quiet"]);
         assert_eq!(flags("clang", &[], None).unwrap(), ["-mllvm", "-print-changed=quiet"]);
+    }
+
+    #[test]
+    fn errors_of_each_compiler() {
+        let said = "warning: x\nerror[E0425]: no y\n  --> a.rs:1\na.c:1:2: error: no z\n1 error generated.\n";
+        assert_eq!(errors(said), "error[E0425]: no y\na.c:1:2: error: no z");
     }
 
     #[test]

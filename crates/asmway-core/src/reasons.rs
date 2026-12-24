@@ -1,6 +1,7 @@
 //! Joins findings with source lines and remarks.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::rc::Rc;
 
 use crate::model::{Body, Change, Evidence, Finding, Frame, FunctionDiff, Image, Reason, Remark, RemarkKind, Source};
 use crate::names;
@@ -44,8 +45,10 @@ impl InFunction<'_, '_> {
             return self.side.inlined(callee, self.name);
         }
         match &self.body {
-            Some(body) if of_whole_loops(change) => self.side.remarks(change, callee, missed, &whole_loops(body, at)),
-            _ => self.side.remarks(change, callee, missed, at),
+            Some(body) if of_whole_loops(change) => {
+                self.side.remarks(change, callee, missed, self.name, &whole_loops(body, at))
+            }
+            _ => self.side.remarks(change, callee, missed, self.name, at),
         }
     }
 }
@@ -146,8 +149,8 @@ struct Side<'a> {
     files: Vec<File>,
     /// By file name, then line.
     remarks: HashMap<String, HashMap<u32, Vec<Known<'a>>>>,
-    /// What was inlined, by the keys of the caller and the callee.
-    inlined: HashMap<(String, String), Vec<&'a Remark>>,
+    /// What was inlined: by the key of the callee, the key of the caller and the remark that says so.
+    inlined: HashMap<String, Vec<(Rc<str>, &'a Remark)>>,
 }
 
 /// The function that a call was inlined into.
@@ -218,8 +221,9 @@ fn pass_rank(change: &Change, callee: Option<&str>, known: &Known) -> Option<u8>
         Change::Unrolled => &["loop-unroll", "loop-vectorize", "slp-vectorizer"],
         Change::Loops => &["loop-vectorize", "loop-unroll", "loop-distribute"],
         Change::EarlyExit | Change::Branch | Change::Shuffle => &["loop-vectorize"],
-        Change::Check(_) => &["loop-vectorize", "licm", "gvn"],
-        Change::FixedStore | Change::FixedLoad => &["licm", "gvn"],
+        Change::Check(_) => &["loop-vectorize", "licm"],
+        Change::FixedStore => &["licm"],
+        Change::FixedLoad => &["licm", "gvn"],
         Change::Spill => &["regalloc"],
         Change::Call(_) => {
             let named = callee.is_some_and(|callee| known.callees.iter().any(|name| name == callee));
@@ -227,6 +231,17 @@ fn pass_rank(change: &Change, callee: Option<&str>, known: &Known) -> Option<u8>
         }
         Change::Division => &[],
     };
+    // These passes speak of much else on the same line: register copies, hoisted arithmetic, loads beside a store.
+    let words: &[&str] = match (change, pass) {
+        (Change::Spill, "regalloc") => &["spill", "reload"],
+        (Change::Check(_), "licm") => &["icmp"],
+        (Change::FixedStore, "licm") => &["store", "memory location"],
+        (Change::FixedLoad, "licm" | "gvn") => &["load", "memory location"],
+        _ => &[],
+    };
+    if !words.is_empty() && !words.iter().any(|word| known.remark.message.contains(word)) {
+        return None;
+    }
     let listed = order.iter().position(|&name| name == pass).and_then(|at| u8::try_from(at).ok());
     // Such as the target advising against unrolling a loop that has a call.
     listed.or_else(|| (*change == Change::Unrolled && known.remark.message.contains("unroll")).then_some(3))
@@ -270,15 +285,16 @@ impl<'a> Side<'a> {
                 callees,
             });
         }
-        let mut inlined: HashMap<(String, String), Vec<&Remark>> = HashMap::new();
+        let mut inlined: HashMap<String, Vec<(Rc<str>, &Remark)>> = HashMap::new();
         // Not from the index above: a remark without a place still says what was inlined.
         for remark in &evidence.remarks {
             if remark.pass != "inline" || remark.kind != RemarkKind::Passed {
                 continue;
             }
             let Some(caller) = caller(remark).map(names::key) else { continue };
+            let caller: Rc<str> = caller.into();
             for callee in callees(&remark.message) {
-                inlined.entry((caller.clone(), callee)).or_default().push(remark);
+                inlined.entry(callee).or_default().push((Rc::clone(&caller), remark));
             }
         }
         Self { image, evidence, files, remarks, inlined }
@@ -296,8 +312,50 @@ impl<'a> Side<'a> {
     /// The remarks that say that `callee`, a key, was inlined into `caller`, a raw name.
     fn inlined(&self, callee: Option<&str>, caller: Option<&str>) -> Vec<Remark> {
         let (Some(callee), Some(caller)) = (callee, caller) else { return Vec::new() };
-        let found = self.inlined.get(&(names::key(caller), callee.to_owned()));
-        best(found.into_iter().flatten().copied())
+        best(self.chain(callee, &names::key(caller)).into_iter())
+    }
+
+    /// The remarks that say how `callee` came to be in `into`, both keys: directly, or else over the functions that it
+    /// was inlined into first, the shortest way. Of a long way the start and the end are kept.
+    fn chain(&self, callee: &str, into: &str) -> Vec<&'a Remark> {
+        let first = self.inlined.get(callee).into_iter().flatten();
+        let direct: Vec<&Remark> = first.filter(|(to, _)| &**to == into).map(|&(_, remark)| remark).collect();
+        if !direct.is_empty() {
+            return direct;
+        }
+        // For each function reached: the one before it, and the remark that leads from there.
+        let mut reached: HashMap<&str, (&str, &Remark)> = HashMap::new();
+        let mut queue = VecDeque::from([callee]);
+        while let Some(from) = queue.pop_front() {
+            for &(ref to, remark) in self.inlined.get(from).into_iter().flatten() {
+                let to: &str = to;
+                if to == callee || reached.contains_key(to) {
+                    continue;
+                }
+                reached.insert(to, (from, remark));
+                queue.push_back(to);
+            }
+            if reached.contains_key(into) {
+                break;
+            }
+        }
+        let mut path = Vec::new();
+        let mut at = into;
+        while let Some(&(before, remark)) = reached.get(at) {
+            path.push(remark);
+            at = before;
+        }
+        path.reverse();
+        if path.len() > REMARKS {
+            path.drain(REMARKS - 1..path.len() - 1);
+        }
+        path
+    }
+
+    /// Whether the code of `function`, a raw name, is in `name`, a key.
+    fn is_within(&self, function: &str, name: &str) -> bool {
+        let function = names::key(function);
+        function == name || !self.chain(&function, name).is_empty()
     }
 
     /// `None` for a frame that names no line, and whether the line is the user's.
@@ -338,10 +396,18 @@ impl<'a> Side<'a> {
         all
     }
 
-    fn remarks(&self, change: &Change, callee: Option<&str>, missed: bool, addresses: &[u64]) -> Vec<Remark> {
+    fn remarks(
+        &self,
+        change: &Change,
+        callee: Option<&str>,
+        missed: bool,
+        name: Option<&str>,
+        addresses: &[u64],
+    ) -> Vec<Remark> {
         if self.remarks.is_empty() {
             return Vec::new();
         }
+        let name = name.map(names::key);
         let lines: BTreeSet<(usize, u32)> = addresses
             .iter()
             .flat_map(|&address| self.evidence.lines.at(address))
@@ -357,6 +423,21 @@ impl<'a> Side<'a> {
                 .iter()
                 .filter(|known| same_file(&file.path, &known.path))
                 .filter_map(|known| Some((pass_rank(change, callee, known)?, known)))
+                .collect();
+            // A line of a generic function is compiled into several functions, each with remarks of its own. Where a
+            // pass has spoken about this one, what it said about others says nothing here.
+            let within: Vec<Option<bool>> = about
+                .iter()
+                .map(|(_, k)| Some(self.is_within(k.remark.function.as_deref()?, name.as_deref()?)))
+                .collect();
+            let spoke_here = |pass: &str| {
+                about.iter().zip(&within).any(|((_, k), within)| *within == Some(true) && k.remark.pass == pass)
+            };
+            let about: Vec<(u8, &Known)> = about
+                .iter()
+                .zip(&within)
+                .filter(|((_, k), within)| **within != Some(false) || !spoke_here(&k.remark.pass))
+                .map(|(&entry, _)| entry)
                 .collect();
             let says = |pass: &str, kind: RemarkKind| {
                 about.iter().any(|(_, k)| k.remark.pass == pass && k.remark.kind == kind)
@@ -554,5 +635,65 @@ mod tests {
         let reason = attached(diff(Change::FixedStore, 1, 0, vec![0x10], vec![]), &old, &Evidence::default());
         assert_eq!(reason.old_source, [Source { file: USER.to_owned(), line: 3, function: None }]);
         assert!(reason.old_remarks.is_empty());
+    }
+
+    #[test]
+    fn a_pass_is_heard_only_on_what_the_finding_is_about() {
+        let at = |pass, message| remark(pass, RemarkKind::Missed, USER, 5, message);
+        let copies = at("regalloc", "2 virtual registers copies 6.250000e-01 total copies cost generated in function");
+        let spills = at("regalloc", "1 spills 1.0e+00 total spills cost generated in loop");
+        let why = "failed to move load with loop-invariant address because the loop may invalidate its value";
+        let load = at("licm", why);
+        let moved = at("licm", "Moving accesses to memory location out of the loop");
+        let hoisted = at("licm", "hoisting getelementptr");
+        let gvn = at("gvn", "load of type i32 not eliminated");
+        let remarks = vec![copies, spills.clone(), load.clone(), moved.clone(), hoisted, gvn.clone()];
+        let old = Evidence { lines: lines(), remarks };
+        let of = |change| attached(diff(change, 1, 0, vec![0x10], vec![]), &old, &Evidence::default()).old_remarks;
+        assert_eq!(of(Change::Spill), [spills]);
+        assert_eq!(of(Change::FixedStore), std::slice::from_ref(&moved));
+        assert_eq!(of(Change::FixedLoad), [load, moved, gvn]);
+        assert!(of(Change::Check(CheckKind::Bounds)).is_empty());
+    }
+
+    #[test]
+    fn a_call_inlined_into_what_was_inlined_here_is_followed() {
+        let step = |callee: &str, caller: &str| {
+            let message = format!("'{callee}' inlined into '{caller}' with (cost=always)");
+            let mut step = remark("inline", RemarkKind::Passed, "", 0, &message);
+            step.function = Some(caller.to_owned());
+            step
+        };
+        let mut one = diff(Change::Call(Some("mix".to_owned())), 1, 0, vec![0x10], vec![]);
+        one.new_name = Some("kernel".to_owned());
+        let remarks = vec![step("mix", "helper"), step("helper", "mix"), step("helper", "kernel")];
+        let new = Evidence { lines: Lines::default(), remarks: remarks.clone() };
+        let reason = attached(one.clone(), &Evidence::default(), &new);
+        assert_eq!(reason.new_remarks, [remarks[0].clone(), remarks[2].clone()]);
+        // The function in between stayed a call.
+        let new = Evidence { lines: Lines::default(), remarks: remarks[..2].to_vec() };
+        assert!(attached(one.clone(), &Evidence::default(), &new).new_remarks.is_empty());
+        let long = vec![step("mix", "a"), step("a", "b"), step("b", "c"), step("c", "kernel")];
+        let new = Evidence { lines: Lines::default(), remarks: long.clone() };
+        let reason = attached(one, &Evidence::default(), &new);
+        assert_eq!(reason.new_remarks, [long[0].clone(), long[1].clone(), long[3].clone()]);
+    }
+
+    #[test]
+    fn what_was_said_of_another_function_gives_way_to_what_was_said_of_this_one() {
+        let of = |function: &str, kind, message| {
+            let mut one = remark("loop-vectorize", kind, USER, 5, message);
+            one.function = Some(function.to_owned());
+            one
+        };
+        let elsewhere = of("other", RemarkKind::Passed, "vectorized loop");
+        let here = of("kernel", RemarkKind::Missed, "loop not vectorized");
+        let mut one = diff(Change::Vector, 0, 32, vec![0x10], vec![]);
+        one.old_name = Some("kernel".to_owned());
+        let old = Evidence { lines: lines(), remarks: vec![elsewhere.clone(), here.clone()] };
+        assert_eq!(attached(one.clone(), &old, &Evidence::default()).old_remarks, [here]);
+        // With nothing about this one, the line is all there is.
+        let old = Evidence { lines: lines(), remarks: vec![elsewhere.clone()] };
+        assert_eq!(attached(one, &old, &Evidence::default()).old_remarks, [elsewhere]);
     }
 }

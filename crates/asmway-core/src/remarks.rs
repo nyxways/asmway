@@ -128,8 +128,19 @@ fn clang(line: &str, lines: &mut Input<'_>) -> Option<Remark> {
     let (place, mut last) = line
         .split_once(": remark:")
         .or_else(|| line.split_once(": warning: ").filter(|(_, rest)| rest.contains("[-Wpass-failed=")))?;
-    let (place, column) = place.rsplit_once(':')?;
-    let (file, row) = place.rsplit_once(':')?;
+    // clang-cl writes `FILE(LINE,COL)`, older ones with a space after it.
+    let (file, row, column) = match place.trim_end().strip_suffix(')') {
+        Some(open) => {
+            let (file, at) = open.rsplit_once('(')?;
+            let (row, column) = at.split_once(',')?;
+            (file, row, column)
+        }
+        None => {
+            let (place, column) = place.rsplit_once(':')?;
+            let (file, row) = place.rsplit_once(':')?;
+            (file, row, column)
+        }
+    };
     let (row, column) = (row.parse().ok()?, column.parse().ok()?);
     let mut message = String::new();
     loop {
@@ -426,6 +437,19 @@ mod tests {
                 ),
                 remark("transform-warning", RemarkKind::Missed, ("s.c", 3, 2), None, "loop not vectorized"),
                 remark("inline", RemarkKind::Missed, ("s.c", 5, 2), Some("b"), "'a' not inlined into 'b' because no"),
+            ]
+        );
+    }
+
+    #[test]
+    fn clang_cl_writes_the_place_in_parentheses() {
+        let text = "C:\\a (x86)\\s.c(8,3): remark: vectorized loop [-Rpass=loop-vectorize]\n\
+            s.c(9,1) : remark: unrolled [-Rpass=loop-unroll]\n";
+        assert_eq!(
+            parse(text),
+            [
+                remark("loop-vectorize", RemarkKind::Passed, ("C:\\a (x86)\\s.c", 8, 3), None, "vectorized loop"),
+                remark("loop-unroll", RemarkKind::Passed, ("s.c", 9, 1), None, "unrolled"),
             ]
         );
     }

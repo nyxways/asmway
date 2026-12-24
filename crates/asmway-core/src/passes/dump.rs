@@ -1,5 +1,7 @@
 //! Takes the output of `-print-changed=quiet` apart.
 
+use std::borrow::Cow;
+
 /// The function after a pass that changed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
@@ -111,17 +113,29 @@ fn up_to(lines: &[&str], last: impl Fn(&str) -> bool) -> String {
 
 /// Whether the line is the `define` of the function.
 fn defines(line: &str, function: &str) -> bool {
-    let Some(rest) = line.strip_prefix("define ") else { return false };
+    defined(line).is_some_and(|name| name == function)
+}
+
+/// The name of the function that the line is the `define` of, as headers and machine code write it: without quotes and
+/// escapes.
+pub(super) fn defined(line: &str) -> Option<Cow<'_, str>> {
+    let rest = line.strip_prefix("define ")?;
     // The name of a type before it can be quoted and hold an `@`.
     let mut quoted = false;
     let at = rest.bytes().position(|byte| {
         quoted ^= byte == b'"';
         !quoted && byte == b'@'
     });
-    let Some(name) = at.and_then(|at| rest.get(at + 1..)) else { return false };
+    let name = rest.get(at?.checked_add(1)?..)?;
     match name.strip_prefix('"') {
-        Some(name) => name.split_once('"').is_some_and(|(name, _)| unescape(name) == function.as_bytes()),
-        None => name.split_once('(').is_some_and(|(name, _)| name == function),
+        Some(name) => name.split_once('"').map(|(name, _)| {
+            if name.contains('\\') {
+                Cow::Owned(String::from_utf8_lossy(&unescape(name)).into_owned())
+            } else {
+                Cow::Borrowed(name)
+            }
+        }),
+        None => name.split_once('(').map(|(name, _)| Cow::Borrowed(name)),
     }
 }
 

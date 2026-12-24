@@ -45,9 +45,15 @@ pub(crate) fn diff(args: &[String]) -> Result<Answer, String> {
     Ok(Answer { text, found })
 }
 
-/// A compiler's output can hold bytes of source files in any encoding.
 pub(crate) fn text_of(path: &str) -> Result<String, String> {
-    fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).map_err(|e| format!("{path}: {e}"))
+    fs::read(path).map(|bytes| decode(&bytes)).map_err(|e| format!("{path}: {e}"))
+}
+
+/// A compiler's output can hold bytes of source files in any encoding. Windows PowerShell redirects to UTF-16.
+fn decode(bytes: &[u8]) -> String {
+    let Some(wide) = bytes.strip_prefix(&[0xff, 0xfe]) else { return String::from_utf8_lossy(bytes).into_owned() };
+    let units = wide.as_chunks::<2>().0.iter().map(|&unit| u16::from_le_bytes(unit));
+    char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
 }
 
 pub(crate) fn show(args: &[String]) -> Result<String, String> {
@@ -95,4 +101,17 @@ pub(crate) fn export(args: &[String]) -> Result<String, String> {
         written.map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(format!("{}\n", root.join("index.md").display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode;
+
+    #[test]
+    fn utf16_with_a_mark_and_else_utf8() {
+        assert_eq!(decode(b"\xff\xfen\0o\0\xe9\0"), "noé");
+        // Half a surrogate pair, and half a unit at the end.
+        assert_eq!(decode(b"\xff\xfe\x00\xd8x"), "\u{fffd}");
+        assert_eq!(decode(b"note\xff"), "note\u{fffd}");
+    }
 }
