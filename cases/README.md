@@ -48,6 +48,5 @@ The table is what the machine code shows with rustc 1.98.1 (LLVM 22.1.8), `-C op
 
 - `cpp-struct-of-arrays`, wasm: loads of one lane count as shuffles, as inserts from memory do on x86-64.
 - `cpp-virtual-to-direct`: the load of the function from the vtable is not counted, because its address is itself loaded in the turn.
-- `float-sum-lanes`, wasm: the loop that adds up the lanes and the elements left over counts as the loop for the rest, not as a source loop of its own.
 
 `bounds-check-already-hoisted`, `same-loop-new-shape`, `cpp-quiet-span`, `copy-loop-to-copy-from-slice`, `max-by-hand` and `widen-before-divide` are there for false findings: the code differs and there is nothing to report about the loops.

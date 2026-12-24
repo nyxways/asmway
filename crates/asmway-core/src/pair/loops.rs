@@ -17,14 +17,27 @@ pub fn loops(old: &Body, new: &Body) -> Vec<LoopGroup> {
     let old_children = children(&old_families);
     let new_children = children(&new_families);
 
-    let mut groups = Vec::new();
+    let mut groups: Vec<Group> = Vec::new();
     let mut levels = VecDeque::from([(roots(&old_families), roots(&new_families))]);
     let mut old_seen = BTreeSet::new();
     let mut new_seen = BTreeSet::new();
+    let old_side = Side { families: &old_families, children: &old_children };
+    let new_side = Side { families: &new_families, children: &new_children };
     while let Some((mut olds, mut news)) = levels.pop_front() {
         // A parent chain that goes in a circle must not bring a family back.
         olds.retain(|&id| old_seen.insert(id));
         news.retain(|&id| new_seen.insert(id));
+        // Each round opens one level more. Few nests differ by more than one, and the rounds bound the time.
+        for _ in 0..4 {
+            let (old_shells, new_shells) = shells(&old_side, &new_side, &olds, &news);
+            if old_shells.is_empty() && new_shells.is_empty() {
+                break;
+            }
+            open(&old_side, &mut olds, &old_shells, &mut old_seen);
+            open(&new_side, &mut news, &new_shells, &mut new_seen);
+            groups.extend(old_shells.into_iter().map(|id| Group { old: vec![id], new: Vec::new() }));
+            groups.extend(new_shells.into_iter().map(|id| Group { old: Vec::new(), new: vec![id] }));
+        }
         for group in level(&old_families, &new_families, &olds, &news) {
             let inner_old = below(&old_families, &old_children, &group.old);
             let inner_new = below(&new_families, &new_children, &group.new);
@@ -62,6 +75,56 @@ pub fn loops(old: &Body, new: &Body) -> Vec<LoopGroup> {
     groups.into_iter().map(|g| LoopGroup { old: side(&old_families, g.old), new: side(&new_families, g.new) }).collect()
 }
 
+#[derive(Clone, Copy)]
+struct Side<'a> {
+    families: &'a [Family],
+    children: &'a BTreeMap<usize, Vec<usize>>,
+}
+
+/// The loops of a level, of each side, that would be paired with a loop that has fewer levels inside, while a loop
+/// inside them is clearly more like that one: the other build does not have this level.
+fn shells(old: &Side, new: &Side, olds: &[usize], news: &[usize]) -> (BTreeSet<usize>, BTreeSet<usize>) {
+    let a: Vec<&Family> = olds.iter().filter_map(|&id| old.families.get(id)).collect();
+    let b: Vec<&Family> = news.iter().filter_map(|&id| new.families.get(id)).collect();
+    let mut old_shells = BTreeSet::new();
+    let mut new_shells = BTreeSet::new();
+    for (i, j) in align(&a, &b) {
+        let (Some(&x), Some(&y)) = (olds.get(i), news.get(j)) else { continue };
+        let (Some(&before), Some(&after)) = (a.get(i), b.get(j)) else { continue };
+        if shell(old, x, after) {
+            old_shells.insert(x);
+        } else if shell(new, y, before) {
+            new_shells.insert(y);
+        }
+    }
+    (old_shells, new_shells)
+}
+
+fn shell(side: &Side, outer: usize, flat: &Family) -> bool {
+    let Some(around) = side.families.get(outer) else { return false };
+    if flat.height >= around.height {
+        return false;
+    }
+    let as_it_is = score(around, flat).unwrap_or(0);
+    below(side.families, side.children, &[outer]).iter().filter_map(|&id| side.families.get(id)).any(|inner| {
+        // A loop that took in all turns of the loop inside it gets further in a turn than that one did.
+        flat.advance <= inner.advance && score(inner, flat).is_some_and(|s| s >= as_it_is.saturating_add(3))
+    })
+}
+
+/// Puts the loops inside each of `shells` in its place.
+fn open(side: &Side, ids: &mut Vec<usize>, shells: &BTreeSet<usize>, seen: &mut BTreeSet<usize>) {
+    let mut open = Vec::with_capacity(ids.len());
+    for &id in ids.iter() {
+        if shells.contains(&id) {
+            open.extend(below(side.families, side.children, &[id]).into_iter().filter(|&inner| seen.insert(inner)));
+        } else {
+            open.push(id);
+        }
+    }
+    *ids = open;
+}
+
 /// Indexes into the families of each side.
 struct Group {
     old: Vec<usize>,
@@ -88,6 +151,22 @@ struct Family {
     work: u64,
     advance: u64,
     copies: u64,
+    /// Levels of families inside.
+    height: usize,
+    like: Like,
+}
+
+/// What the main loop itself does. Two builds of a loop that did not change agree in all of it.
+#[derive(PartialEq, Eq)]
+struct Like {
+    classes: BTreeMap<Class, u32>,
+    loads: u32,
+    stores: u32,
+    packed: u8,
+    stride: Option<u64>,
+    copies: u32,
+    exits: usize,
+    branches: usize,
 }
 
 /// Coarser than `Class`: a division by a constant becomes multiplies and shifts.
@@ -125,8 +204,9 @@ fn advance(shape: &Shape) -> u64 {
 
 /// Whether `small` can be what runs before or after `big` for the elements that `big` does not take.
 fn serves(small: &Shape, big: &Shape) -> bool {
-    // A scalar loop that gets as far as the vector loop is there for data on which vectors cannot be used.
-    let instead = small.packed == 0 && big.packed != 0 && advance(small) == advance(big);
+    // A scalar loop that gets as far as the vector loop is there for data on which vectors cannot be used. A guessed
+    // advance says nothing about how far a loop gets.
+    let instead = small.packed == 0 && big.packed != 0 && small.stride.is_some() && small.stride == big.stride;
     let less = instead || advance(small) < advance(big);
     let fits = match (small.stride, big.stride) {
         (Some(s), Some(b)) => less && b.checked_rem(s) == Some(0),
@@ -142,7 +222,28 @@ fn serves(small: &Shape, big: &Shape) -> bool {
         let same_memory = (small.loads > 0, small.stores > 0) == (big.loads > 0, big.stores > 0);
         return theirs.is_empty() || (same_memory && small.stride.is_some() && big.stride.is_some());
     }
-    ours.intersection(&theirs).count() * 2 > ours.len()
+    let twice = ours.intersection(&theirs).count() * 2;
+    // Half is enough when the small loop does all that the big one does, and both are known to walk their data: what the
+    // big one does once before it starts, the small one can do in every turn.
+    let all_of_theirs = theirs.len() > 1 && theirs.is_subset(&ours) && small.stride.and(big.stride).is_some();
+    twice > ours.len() || (twice == ours.len() && all_of_theirs)
+}
+
+/// Whether the loop `small` is a loop of its own for all that it looks small: nothing says that it walks the data of
+/// `big`, and it asks or does something that `big` does not. Each side is a loop followed by the loops inside it.
+fn on_its_own(small: &[&Shape], big: &[&Shape]) -> bool {
+    let (Some(head), Some(whole)) = (small.first(), big.first()) else { return false };
+    // A loop for any step walks the same data as the vector loop beside it.
+    if head.stride.is_some() || head.any_step || whole.stride.is_none() {
+        return false;
+    }
+    let checks = |nest: &[&Shape]| nest.iter().flat_map(|s| s.checks.iter().map(|c| c.kind)).collect::<BTreeSet<_>>();
+    let only_small = |has: fn(&Shape) -> bool| small.iter().any(|s| has(s)) && !big.iter().any(|s| has(s));
+    !checks(small).is_subset(&checks(big))
+        || only_small(|s| !s.calls.is_empty())
+        || only_small(|s| !s.branches.is_empty())
+        || only_small(|s| s.early_exits() > 0)
+        || (big.iter().any(|s| s.loads > 0) && small.iter().all(|s| s.loads == 0 && s.stores == 0))
 }
 
 /// For each loop of `siblings`, the positions in `siblings` of the loops that control gets to next.
@@ -203,10 +304,23 @@ fn families(body: &Body) -> Vec<Family> {
     let header = |id: usize| body.loops.get(id).map_or(0, |l| l.header);
 
     let inside = |id: usize| levels.get(&Some(id)).map(Vec::as_slice).unwrap_or_default();
+    let nest =
+        |id: usize| std::iter::once(shape(id)).chain(inside(id).iter().map(|&inner| shape(inner))).collect::<Vec<_>>();
+    // A scalar loop that walks data has nothing left over for a loop that touches no memory, and the other way round.
+    // A vector loop may read a constant from memory in every turn, so nothing is said about one.
+    let idle = |nest: &[&Shape]| nest.iter().all(|s| s.loads == 0 && s.stores == 0);
+    let moves = |s: &Shape| {
+        let more = |all: u32, fixed: &[u64]| usize::try_from(all).is_ok_and(|all| all > fixed.len());
+        more(s.loads, &s.fixed_loads) || more(s.stores, &s.fixed_stores)
+    };
     // What is left over does not reach memory in a way that its main loop does not, also not in a loop inside it.
     let left_over = |small: usize, big: usize| {
         let whole = shape(big);
+        let apart =
+            whole.packed == 0 && ((idle(&nest(small)) && moves(whole)) || (idle(&nest(big)) && moves(shape(small))));
         serves(shape(small), whole)
+            && !apart
+            && !on_its_own(&nest(small), &nest(big))
             && inside(small).iter().all(|&id| {
                 let inner = shape(id);
                 (inner.loads == 0 || whole.loads > 0) && (inner.stores == 0 || whole.stores > 0)
@@ -265,6 +379,17 @@ fn families(body: &Body) -> Vec<Family> {
                 work: head.classes.iter().filter(|&(&c, _)| kind(c) != 0).map(|(_, &n)| u64::from(n)).sum(),
                 advance: advance(head),
                 copies: u64::from(head.copies.max(1)),
+                height: 0,
+                like: Like {
+                    classes: head.classes.clone(),
+                    loads: head.loads,
+                    stores: head.stores,
+                    packed: head.packed,
+                    stride: head.stride,
+                    copies: head.copies,
+                    exits: head.exits.len(),
+                    branches: head.branches.len(),
+                },
             });
         }
     }
@@ -306,10 +431,18 @@ fn mark_nests<'a>(families: &mut [Family], loops: &[Loop], shape: &impl Fn(usize
     for (id, inner) in loops.iter().enumerate() {
         let own = owner.get(id).copied().flatten();
         let mut up = inner.parent;
+        let (mut last, mut levels) = (own, 0);
         // No further than there are loops: a chain of parents can go in a circle.
         for _ in 0..loops.len() {
             let Some(parent) = up else { break };
             let around = owner.get(parent).copied().flatten();
+            if around != last
+                && let Some(family) = around.and_then(|at| families.get_mut(at))
+            {
+                last = around;
+                levels += 1;
+                family.height = family.height.max(levels);
+            }
             if around != own
                 && let Some(family) = around.and_then(|at| families.get_mut(at))
             {
@@ -378,18 +511,25 @@ fn below(families: &[Family], children: &BTreeMap<usize, Vec<usize>>, ids: &[usi
 fn score(old: &Family, new: &Family) -> Option<u32> {
     let shared = (old.kinds & new.kinds).count_ones();
     let either = (old.kinds | new.kinds).count_ones();
-    let calls = u32::try_from(old.calls.intersection(&new.calls).count()).unwrap_or(u32::MAX).min(4);
+    let calls = u32::try_from(old.calls.intersection(&new.calls).take(4).count()).unwrap_or(4);
     if shared == 0 && either != 0 && calls == 0 {
         return None;
     }
-    let checks = u32::try_from(old.checks.intersection(&new.checks).count()).unwrap_or(u32::MAX).min(4);
+    let checks = u32::try_from(old.checks.intersection(&new.checks).take(4).count()).unwrap_or(4);
+    // A loop that reads or writes memory and one that does not are seldom one loop, however alike their arithmetic.
+    if (old.loads || old.stores) != (new.loads || new.stores) {
+        return Some(1 + 2 * calls + checks);
+    }
     // Per copy, cross-multiplied.
     let ours = old.work.saturating_mul(new.copies);
     let theirs = new.work.saturating_mul(old.copies);
     let near = ours <= theirs.saturating_mul(2) && theirs <= ours.saturating_mul(2);
     let kinds = (shared * 8).checked_div(either).unwrap_or(4);
     let memory = u32::from(old.loads == new.loads) + u32::from(old.stores == new.stores);
-    Some(1 + kinds + 2 * calls + checks + memory + u32::from(near))
+    let exits = u32::from(old.like.exits == new.like.exits);
+    // Enough that a loop that did not change finds itself among loops that only look like it.
+    let same = if old.like == new.like && old.calls == new.calls && old.checks == new.checks { 8 } else { 0 };
+    Some(1 + kinds + 2 * calls + checks + memory + u32::from(near) + exits + same)
 }
 
 /// Whether `part` can be one of the loops that `whole` was split into: the same work, less of it for each byte.
@@ -403,6 +543,11 @@ fn part_of(part: &Family, whole: &Family) -> bool {
 fn align(old: &[&Family], new: &[&Family]) -> Vec<(usize, usize)> {
     if old.len() == 1 && new.len() == 1 {
         return vec![(0, 0)];
+    }
+    // The table grows with the product. Past this many cells, loops are paired by their places.
+    if old.len().saturating_mul(new.len()) > 1 << 18 {
+        let places = old.iter().zip(new).enumerate();
+        return places.filter(|(_, (a, b))| score(a, b).is_some()).map(|(at, _)| (at, at)).collect();
     }
     // best[i][j]: the highest sum for `old` from i and `new` from j.
     let mut best = vec![vec![0u64; new.len() + 1]; old.len() + 1];
@@ -692,6 +837,136 @@ mod tests {
             let side = memory(side.clone(), &loads.map(|loads| (loads, 0)));
             assert_eq!(loops(&body(&[]), &side), [group(&[], &[family(main, &rest)])]);
         }
+    }
+
+    fn bounds_check() -> crate::model::Check {
+        crate::model::Check { address: 0, kind: CheckKind::Bounds, name: None }
+    }
+
+    #[test]
+    fn a_search_loop_after_a_table_fill_is_no_rest_of_it() {
+        let apart = [group(&[], &[family(0, &[])]), group(&[], &[family(1, &[])])];
+        let mut side = memory(body(&[(None, 8, 0, 0), (None, 4, 0, 0)]), &[(1, 1), (1, 1)]);
+        if let Some(shape) = side.shapes.last_mut() {
+            shape.stride = None;
+        }
+        assert_eq!(loops(&body(&[]), &side), [group(&[], &[family(0, &[1])])]);
+        if let Some(shape) = side.shapes.last_mut() {
+            shape.checks = vec![bounds_check()];
+        }
+        assert_eq!(loops(&body(&[]), &side), apart);
+        // The same check in a loop inside it.
+        let mut nest = body(&[(None, 8, 0, 0), (None, 4, 0, 0), (Some(1), 1, 0, 0)]);
+        if let Some(shape) = nest.shapes.get_mut(1) {
+            shape.stride = None;
+        }
+        if let Some(shape) = nest.shapes.get_mut(2) {
+            shape.checks = vec![bounds_check()];
+        }
+        assert_eq!(
+            loops(&body(&[]), &nest),
+            [group(&[], &[family(0, &[])]), group(&[], &[family(1, &[])]), group(&[], &[family(2, &[])])]
+        );
+    }
+
+    #[test]
+    fn a_rest_with_a_known_stride_may_check_more_than_its_main_loop() {
+        let mut side = body(&[(None, 128, 32, 0), (None, 4, 0, 0)]);
+        if let Some(shape) = side.shapes.last_mut() {
+            shape.checks = vec![bounds_check()];
+        }
+        assert_eq!(loops(&body(&[]), &side), [group(&[], &[family(0, &[1])])]);
+    }
+
+    #[test]
+    fn a_loop_without_memory_and_stride_is_no_rest_of_a_loop_that_loads() {
+        let mut side = memory(body(&[(None, 8, 0, 0), (None, 4, 0, 0)]), &[(2, 0), (0, 0)]);
+        if let Some(shape) = side.shapes.last_mut() {
+            shape.stride = None;
+        }
+        assert_eq!(loops(&body(&[]), &side), [group(&[], &[family(0, &[])]), group(&[], &[family(1, &[])])]);
+    }
+
+    #[test]
+    fn a_guessed_advance_does_not_make_a_scalar_loop_stand_in_for_a_vector_loop() {
+        let mut side = body(&[(None, 4, 16, 0), (None, 4, 0, 0)]);
+        assert_eq!(loops(&body(&[]), &side), [group(&[], &[family(0, &[1])])]);
+        if let Some(shape) = side.shapes.last_mut() {
+            shape.stride = None;
+        }
+        assert_eq!(loops(&body(&[]), &side), [group(&[], &[family(0, &[])]), group(&[], &[family(1, &[])])]);
+    }
+
+    #[test]
+    fn half_of_the_work_is_enough_for_a_rest_that_does_all_of_the_main_work() {
+        let mut side = body(&[(None, 64, 32, 0), (None, 4, 0, 0)]);
+        let both = [(Class::FloatAdd, 1), (Class::FloatMul, 1)];
+        if let Some(shape) = side.shapes.first_mut() {
+            shape.classes = BTreeMap::from(both);
+        }
+        if let Some(shape) = side.shapes.last_mut() {
+            shape.classes = BTreeMap::from(both);
+            shape.classes.extend([(Class::FloatDiv, 1), (Class::FloatOther, 1)]);
+        }
+        assert_eq!(loops(&body(&[]), &side), [group(&[], &[family(0, &[1])])]);
+        // One class of two is shared, and it is not all that the main loop does twice over.
+        if let Some(shape) = side.shapes.first_mut() {
+            shape.classes = BTreeMap::from([(Class::FloatAdd, 1)]);
+        }
+        if let Some(shape) = side.shapes.last_mut() {
+            shape.classes = BTreeMap::from(both);
+        }
+        assert_eq!(loops(&body(&[]), &side), [group(&[], &[family(0, &[])]), group(&[], &[family(1, &[])])]);
+    }
+
+    #[test]
+    fn a_level_that_one_side_lacks_is_left_without_partner() {
+        let nest = body(&[(None, 64, 0, 1), (Some(0), 512, 0, 4), (Some(1), 16, 0, 1)]);
+        let nest = memory(nest, &[(0, 0), (0, 0), (8, 0)]);
+        let flat = memory(body(&[(None, 64, 0, 1), (Some(0), 4, 0, 1)]), &[(0, 0), (2, 0)]);
+        assert_eq!(
+            loops(&nest, &flat),
+            [
+                group(&[family(0, &[])], &[family(0, &[])]),
+                group(&[family(2, &[])], &[family(1, &[])]),
+                group(&[family(1, &[])], &[]),
+            ]
+        );
+        assert_eq!(
+            loops(&flat, &nest),
+            [
+                group(&[family(0, &[])], &[family(0, &[])]),
+                group(&[], &[family(1, &[])]),
+                group(&[family(1, &[])], &[family(2, &[])]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_loop_that_took_in_its_inner_loop_stays_with_the_outer_one() {
+        let nest = memory(body(&[(None, 64, 0, 1), (Some(0), 16, 0, 1)]), &[(0, 0), (8, 0)]);
+        let flat = memory(body(&[(None, 64, 0, 1)]), &[(8, 0)]);
+        assert_eq!(loops(&nest, &flat), [group(&[family(0, &[])], &[family(0, &[])]), group(&[family(1, &[])], &[])]);
+    }
+
+    #[test]
+    fn loops_that_did_not_change_find_each_other_past_a_new_one() {
+        let old = body(&[(None, 8, 0, 2), (None, 8, 0, 6)]);
+        let new = body(&[(None, 8, 0, 3), (None, 8, 0, 2), (None, 8, 0, 6)]);
+        assert_eq!(
+            loops(&old, &new),
+            [
+                group(&[], &[family(0, &[])]),
+                group(&[family(0, &[])], &[family(1, &[])]),
+                group(&[family(1, &[])], &[family(2, &[])]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_loop_that_touches_no_memory_is_no_rest_of_a_scalar_loop_that_walks_data() {
+        let side = memory(body(&[(None, 8, 0, 1), (None, 4, 0, 1)]), &[(2, 0), (0, 0)]);
+        assert_eq!(loops(&body(&[]), &side), [group(&[], &[family(0, &[])]), group(&[], &[family(1, &[])])]);
     }
 
     #[test]

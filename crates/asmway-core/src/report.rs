@@ -77,6 +77,7 @@ pub fn line(finding: &Finding) -> String {
         Change::Check(kind) => format!("{amount} {} check{s}", check(*kind)),
         Change::Call(name) => format!("{amount} call{s} to {}", shown(name.as_ref())),
         Change::Division => format!("{amount} division{s}"),
+        Change::FloatDivision => format!("{amount} float division{s}"),
         Change::Spill => format!("{amount} spill load{s} or store{s}"),
         Change::FixedStore => format!("{amount} store{s} to a fixed address"),
         Change::EarlyExit => format!("{amount} early exit{s}"),
@@ -341,6 +342,7 @@ fn row(finding: &Finding, reason: Option<&Reason>) -> Row {
         Change::Check(kind) => ("check", Some(check(*kind)), None),
         Change::Call(name) => ("call", None, Some(shown(name.as_ref()))),
         Change::Division => ("division", None, None),
+        Change::FloatDivision => ("float_division", None, None),
         Change::Spill => ("spill", None, None),
         Change::FixedStore => ("fixed_store", None, None),
         Change::EarlyExit => ("early_exit", None, None),
@@ -428,6 +430,8 @@ mod tests {
         let l = |c, p, o, n| line(&finding(c, p, o, n));
         assert_eq!(l(Change::Check(CheckKind::Bounds), Place::Main, 1, 0), "- 1 bounds check in the main loop");
         assert_eq!(l(Change::Division, Place::Rest, 2, 1), "~ 2 -> 1 divisions in the loop for the rest");
+        assert_eq!(l(Change::FloatDivision, Place::Main, 0, 1), "+ 1 float division in the main loop");
+        assert_eq!(l(Change::FloatDivision, Place::Rest, 2, 0), "- 2 float divisions in the loop for the rest");
         assert_eq!(l(Change::Unrolled, Place::Main, 1, 8), "+ unrolled by 8 in the main loop");
         assert_eq!(l(Change::Unrolled, Place::Main, 8, 1), "- unrolled by 8 in the main loop");
         assert_eq!(l(Change::Vector, Place::Main, 16, 32), "~ 16 -> 32-byte vectors in the main loop");

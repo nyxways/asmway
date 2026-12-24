@@ -40,13 +40,14 @@ pub fn shape(shape: &Shape) -> String {
     let spills = shape.spill_stores.len().saturating_add(shape.spill_loads.len());
     for (count, one, many) in [
         (shape.divisions.len(), "division", "divisions"),
+        (shape.float_divisions.len(), "float division", "float divisions"),
         (spills, "spill load or store", "spill loads and stores"),
         (shape.branches.len(), "branch", "branches"),
         (shape.shuffles.len(), "shuffle", "shuffles"),
         (shape.conversions.len(), "scalar conversion", "scalar conversions"),
         (shape.fixed_stores.len(), "store to a fixed address", "stores to a fixed address"),
         (shape.fixed_loads.len(), "load from a fixed address", "loads from a fixed address"),
-        (shape.exits.len().saturating_sub(1), "early exit", "early exits"),
+        (shape.early_exits(), "early exit", "early exits"),
     ] {
         if count > 0 {
             parts.push(format!("{count} {}", if count == 1 { one } else { many }));
@@ -100,6 +101,7 @@ mod tests {
             checks: vec![one_check(CheckKind::Slice), one_check(CheckKind::Bounds), one_check(CheckKind::Slice)],
             calls: vec![call(Some("memcpy"))],
             divisions: vec![1, 2],
+            float_divisions: vec![13],
             spill_stores: vec![3],
             spill_loads: vec![4],
             fixed_stores: vec![5],
@@ -113,7 +115,7 @@ mod tests {
         assert_eq!(
             shape(&all),
             "32-byte vectors, x8, 256 bytes a turn, 1 bounds check, 2 slice range checks, 1 call to memcpy, \
-             2 divisions, 2 spill loads and stores, 2 branches, 1 shuffle, 1 scalar conversion, \
+             2 divisions, 1 float division, 2 spill loads and stores, 2 branches, 1 shuffle, 1 scalar conversion, \
              1 store to a fixed address, 1 load from a fixed address, \
              1 early exit"
         );

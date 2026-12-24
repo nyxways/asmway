@@ -204,9 +204,13 @@ fn shape(image: &Image, cfg: &Cfg, around: Option<&Loop>, own: &[usize], spills:
                 let count = work.entry((facts.class, facts.kind)).or_default();
                 *count = count.saturating_add(1);
             }
-            shape.packed = shape.packed.max(facts.packed);
-            if facts.class == Class::IntDiv {
-                shape.divisions.push(insn.address);
+            if !passes_on(facts) {
+                shape.packed = shape.packed.max(facts.packed);
+            }
+            match facts.class {
+                Class::IntDiv => shape.divisions.push(insn.address),
+                Class::FloatDiv => shape.float_divisions.push(insn.address),
+                _ => {}
             }
             if around.is_some() && facts.class == Class::Shuffle {
                 shape.shuffles.push(insn.address);
@@ -256,7 +260,7 @@ fn shape(image: &Image, cfg: &Cfg, around: Option<&Loop>, own: &[usize], spills:
         let check = check(image, cfg, here);
         if let Some(one) = around {
             if let Some(address) = exit(cfg, one, here) {
-                shape.exits.push(address);
+                add_exit(&mut shape, cfg, one, here, address);
             } else if check.is_none()
                 && let Some(address) = choice(cfg, one, own, here)
             {
@@ -266,11 +270,20 @@ fn shape(image: &Image, cfg: &Cfg, around: Option<&Loop>, own: &[usize], spills:
         shape.checks.extend(check);
     }
     if let Some(one) = around {
+        // WHY: a break out of an inner loop can leave this one too.
+        for &block in one.blocks.iter().filter(|block| own.binary_search(block).is_err()) {
+            let Some(here) = cfg.blocks.get(block).filter(|here| !here.never_returns) else { continue };
+            if let Some(address) = exit(cfg, one, here) {
+                add_exit(&mut shape, cfg, one, here, address);
+            }
+        }
+        shape.exits.sort_unstable();
         shape.branches_passed = most_passed(cfg, one, &shape.branches);
         shape.shuffles_passed = most_passed(cfg, one, &shape.shuffles);
         shape.conversions_passed = most_passed(cfg, one, &shape.conversions);
         shape.stride = stride(&accesses);
-        shape.copies = copies(&accesses, shape.stride, &work);
+        let steps: Vec<i64> = turn.iter().flat_map(Turn::steps).collect();
+        shape.copies = copies(&accesses, shape.stride, shape.any_step, &steps, &work);
     }
     shape
 }
@@ -325,14 +338,29 @@ fn exit(cfg: &Cfg, around: &Loop, block: &Block) -> Option<u64> {
     leaves.then_some(last.address)
 }
 
-/// The address of the branch by which the block chooses between two paths of one turn: neither goes straight back to
-/// the header or into an inner loop. `own` are the blocks of the loop that are in no inner one, sorted.
+fn add_exit(shape: &mut Shape, cfg: &Cfg, around: &Loop, block: &Block, address: u64) {
+    shape.exits.push(address);
+    if goes_round(cfg, around, block) {
+        shape.latches = shape.latches.saturating_add(1);
+    }
+}
+
+/// Whether a way out of the block leads to the next turn, at once or by a jump that does nothing else.
+fn goes_round(cfg: &Cfg, around: &Loop, block: &Block) -> bool {
+    block.next.iter().any(|&next| {
+        next == around.header
+            || (matches!(cfg.insns_of(next), [Insn { flow: Flow::Jump(_), .. }])
+                && cfg.blocks.get(next).is_some_and(|jump| jump.next.as_slice() == [around.header]))
+    })
+}
+
+/// The address of the branch by which the block chooses between two paths of one turn: neither goes into an inner loop.
+/// One of them can be the way back to the header. `own` are the blocks of the loop that are in no inner one, sorted.
 fn choice(cfg: &Cfg, around: &Loop, own: &[usize], block: &Block) -> Option<u64> {
     let last = last_insn(cfg, block)?;
     let chooses = matches!(last.flow, Flow::Branch(_))
         && block.next.len() > 1
-        && !block.next.contains(&around.header)
-        && !block.next.iter().any(|&next| enters_inner(cfg, around, own, next));
+        && !block.next.iter().any(|&next| next != around.header && enters_inner(cfg, around, own, next));
     chooses.then_some(last.address)
 }
 
@@ -411,6 +439,15 @@ fn comes_out_the_same(facts: &Facts, written: &[u32; 64]) -> bool {
         && (0..64).map(Reg).filter(|&reg| facts.reads.has(reg)).all(|reg| count_of(written, reg) == 0)
 }
 
+/// Whether the instruction only hands a vector register on, or clears one. Its width says nothing about that of the work.
+fn passes_on(facts: &Facts) -> bool {
+    facts.class == Class::Move
+        && facts.mem.is_none()
+        && facts.reads.0 == 0
+        && facts.writes.0 == 0
+        && facts.vectors_read.0.count_ones() <= 1
+}
+
 /// Whether the address is the same in every turn of the loop.
 fn invariant(mem: &Mem, written: &[u32; 64]) -> bool {
     [mem.base, mem.index].into_iter().flatten().all(|reg| count_of(written, reg) == 0)
@@ -469,7 +506,17 @@ fn stride(accesses: &[Access]) -> Option<u64> {
     counts.into_iter().max_by_key(|&(by, count)| (count, by)).map(|(by, _)| by)
 }
 
-fn copies(accesses: &[Access], stride: Option<u64>, work: &BTreeMap<(Class, u16), u32>) -> u32 {
+/// How many times the body is there. `steps` are the constants by which registers grow in a turn.
+fn copies(
+    accesses: &[Access],
+    stride: Option<u64>,
+    any_step: bool,
+    steps: &[i64],
+    work: &BTreeMap<(Class, u16), u32>,
+) -> u32 {
+    // WHY: what every copy adds to a register comes to a multiple of the copies in one turn. So a counter that steps by
+    // 1, or an output that gets on by 3 where the copies would be 4, shows that the body is not there that often.
+    let fits = |copies: u32| steps.iter().all(|by| by.unsigned_abs().checked_rem(copies.into()) == Some(0));
     let mut groups: BTreeMap<Alike, BTreeSet<i64>> = BTreeMap::new();
     for access in accesses.iter().filter(|access| !access.on_stack() && !access.alike.parts.is_empty()) {
         groups.entry(access.alike.clone()).or_default().insert(access.disp);
@@ -485,7 +532,9 @@ fn copies(accesses: &[Access], stride: Option<u64>, work: &BTreeMap<(Class, u16)
     let most = work.values().copied().max();
     // Gathering the fields of one element takes several shuffles.
     let apart = work.iter().filter(|((class, _), _)| *class != Class::Shuffle).map(|(_, &count)| count).max();
-    let worked = |copies: u32| most.is_none_or(|most| most >= copies && least.is_some_and(|least| least >= copies));
+    let worked = |copies: u32| {
+        fits(copies) && most.is_none_or(|most| most >= copies && least.is_some_and(|least| least >= copies))
+    };
     let mut found: BTreeMap<u32, u32> = BTreeMap::new();
     for disps in groups.values() {
         let Ok(members) = u32::try_from(disps.len()) else { continue };
@@ -496,7 +545,9 @@ fn copies(accesses: &[Access], stride: Option<u64>, work: &BTreeMap<(Class, u16)
                 // With fields, no operation is there more often than there are copies: else it is unknown what repeats.
                 repeats(disps, stride, copies) && worked(copies) && (copies == members || apart == Some(copies))
             }),
-            None => even(disps).then_some(members).filter(|&copies| copies > 1 && worked(copies)),
+            // Places side by side are more often fields of one element than copies. Without a stride, only a step that
+            // the program chooses leaves room for copies.
+            None => (any_step && even(disps)).then_some(members).filter(|&copies| copies > 1 && worked(copies)),
         };
         let Some(copies) = copies else { continue };
         let count = found.entry(copies).or_default();
@@ -817,6 +868,86 @@ mod tests {
     }
 
     #[test]
+    fn places_side_by_side_are_copies_only_where_the_registers_allow_it() {
+        let step = |sum: Option<Sum>| {
+            let mut one = plain(Class::IntAdd);
+            one.facts.writes.add(R10);
+            one.facts.sets = sum;
+            one
+        };
+        let copies_of = |more: Vec<Insn>| {
+            let mut body = vec![
+                access(Class::Move, R10, 0, false),
+                plain(Class::Logic),
+                access(Class::Move, R10, 4, false),
+                plain(Class::Logic),
+            ];
+            body.extend(more);
+            body.push(jump_back());
+            let cfg = cfg(vec![(body, vec![0, 1], false), (vec![insn(Class::Control, Flow::Return)], vec![], false)]);
+            shapes(&Image::default(), &cfg, &[lone(0, vec![0])], &Spills::default()).0[0].copies
+        };
+        let by_register = step(Some(Sum { to: R10, base: Some(R10), index: Some(Reg(11)), scale: 1, disp: 0 }));
+        assert_eq!(copies_of(vec![by_register.clone()]), 2);
+        assert_eq!(copies_of(vec![by_register.clone(), add(RCX, 2)]), 2);
+        assert_eq!(copies_of(vec![by_register, add(RCX, -1)]), 1);
+        // No stride and no step by a register.
+        assert_eq!(copies_of(vec![step(None)]), 1);
+        // With a stride, a register that grows by 3 rules out 2 copies.
+        assert_eq!(copies_of(vec![add(R10, 8)]), 2);
+        assert_eq!(copies_of(vec![add(R10, 8), add(RCX, 3)]), 1);
+    }
+
+    #[test]
+    fn latches_are_one_end_and_a_break_of_an_inner_loop_is_an_early_exit() {
+        let out = || (vec![insn(Class::Control, Flow::Return)], vec![], false);
+        // The header leaves in its middle; two blocks go round or leave, one of them by a jump.
+        let twice = cfg(vec![
+            (vec![jump_back()], vec![1, 5], false),
+            (vec![jump_back()], vec![2, 3], false),
+            (vec![jump_back()], vec![0, 5], false),
+            (vec![jump_back()], vec![4, 5], false),
+            (vec![insn(Class::Control, Flow::Jump(0))], vec![0], false),
+            out(),
+        ]);
+        let (loops, _) = shapes(&Image::default(), &twice, &[lone(0, (0..5).collect())], &Spills::default());
+        assert_eq!((loops[0].exits.as_slice(), loops[0].latches), ([0, 2, 3].as_slice(), 2));
+        assert_eq!(loops[0].early_exits(), 1);
+
+        let inner = cfg(vec![
+            (vec![plain(Class::Move)], vec![1], false),
+            (vec![jump_back()], vec![2, 4], false),
+            (vec![jump_back()], vec![1, 3], false),
+            (vec![jump_back()], vec![0, 4], false),
+            out(),
+        ]);
+        let loops = [lone(0, (0..4).collect()), Loop { parent: Some(0), ..lone(1, vec![1, 2]) }];
+        let (shapes, _) = shapes(&Image::default(), &inner, &loops, &Spills::default());
+        assert_eq!((shapes[0].exits.as_slice(), shapes[0].early_exits()), ([1, 3].as_slice(), 1));
+    }
+
+    #[test]
+    fn a_vector_register_that_is_handed_on_gives_no_width() {
+        let packed_of = |mem: bool| {
+            let mut one = if mem { access(Class::Move, R10, 0, false) } else { plain(Class::Move) };
+            one.facts.packed = 16;
+            one.facts.vectors_read.add(u8::from(!mem));
+            one.facts.vectors_written.add(2);
+            let cfg = cfg(vec![(vec![one, jump_back()], vec![0], false)]);
+            shapes(&Image::default(), &cfg, &[lone(0, vec![0])], &Spills::default()).0[0].packed
+        };
+        assert_eq!((packed_of(false), packed_of(true)), (0, 16));
+    }
+
+    #[test]
+    fn divisions_of_floats_are_kept_apart() {
+        let cfg = cfg(vec![(vec![plain(Class::FloatDiv), plain(Class::IntDiv), jump_back()], vec![0], false)]);
+        let (loops, _) = shapes(&Image::default(), &cfg, &[lone(0, vec![0])], &Spills::default());
+        assert_eq!(loops[0].float_divisions, [0]);
+        assert_eq!(loops[0].divisions, [1]);
+    }
+
+    #[test]
     fn a_question_that_is_written_twice_is_passed_once() {
         // Both ways of the first question ask the second one.
         let cfg = cfg(vec![
@@ -833,7 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn a_branch_back_to_the_header_is_no_choice() {
+    fn a_branch_back_to_the_header_is_a_choice_when_the_other_way_stays() {
         let cfg = cfg(vec![
             (vec![jump_back()], vec![1, 2], false),
             (vec![jump_back()], vec![0, 2], false),
@@ -841,7 +972,8 @@ mod tests {
             (vec![insn(Class::Control, Flow::Return)], vec![], false),
         ]);
         let (loops, outside) = shapes(&Image::default(), &cfg, &[lone(0, vec![0, 1, 2])], &Spills::default());
-        assert_eq!(loops[0].branches, [0]);
+        assert_eq!(loops[0].branches, [0, 1]);
+        assert_eq!((loops[0].exits.as_slice(), loops[0].latches), ([2].as_slice(), 1));
         assert!(outside.branches.is_empty());
     }
 

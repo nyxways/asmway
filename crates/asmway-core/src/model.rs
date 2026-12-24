@@ -350,18 +350,24 @@ pub struct Shape {
     pub checks: Vec<Check>,
     /// Calls that return.
     pub calls: Vec<Callee>,
+    /// Of integers.
     pub divisions: Vec<u64>,
+    /// A packed division is one.
+    pub float_divisions: Vec<u64>,
     pub spill_stores: Vec<u64>,
     pub spill_loads: Vec<u64>,
     /// Loads and stores that are no spills.
     pub loads: u32,
     pub stores: u32,
-    /// Stores in a loop whose address is the same in every turn, and which are no spills.
+    /// Stores in a loop whose address is the same in every turn, and which are neither spills nor to a slot of the
+    /// function's stack frame that is its own alone: one whose address was given away counts.
     pub fixed_stores: Vec<u64>,
-    /// Branches out of the loop that are no checks. A loop that ends in one place has 1.
+    /// Branches out of the loop that are no checks, those in inner loops included. A loop that ends in one place has 1.
     pub exits: Vec<u64>,
-    /// Conditional branches in a loop that are no check and no exit, and lead neither back to the header nor into an
-    /// inner loop.
+    /// How many of `exits` choose between another turn and the end. Together they are one end of the loop: a compiler
+    /// can write its test once for each way round.
+    pub latches: u32,
+    /// Conditional branches in a loop that are no check and no exit, and do not lead into an inner loop.
     pub branches: Vec<u64>,
     /// The most of `branches` that one turn can go through. Compilers write one question twice, once for each way that
     /// leads to it.
@@ -370,8 +376,8 @@ pub struct Shape {
     pub shuffles: Vec<u64>,
     /// The most of `shuffles` that one turn can go through.
     pub shuffles_passed: u32,
-    /// Loads in a loop whose address is the same in every turn, and which are not from the stack and not of a constant
-    /// that the compiler placed.
+    /// Loads in a loop whose address is the same in every turn, from the same places as `fixed_stores`, and not of a
+    /// constant that the compiler placed.
     pub fixed_loads: Vec<u64>,
     /// Scalar conversions in a loop, between float and integer or between widths of float.
     pub conversions: Vec<u64>,
@@ -384,6 +390,12 @@ pub struct Shape {
 }
 
 impl Shape {
+    /// The ways out of the loop beyond the one that ends it.
+    #[must_use]
+    pub fn early_exits(&self) -> usize {
+        self.exits.len().saturating_sub(usize::try_from(self.latches).unwrap_or(usize::MAX).max(1))
+    }
+
     /// How many times the loop does its work in one turn. Unlike `copies`, elements that a vector loop handles one by one do
     /// not count.
     #[must_use]
@@ -492,7 +504,9 @@ pub enum Change {
     Check(CheckKind),
     /// The raw name of what is called.
     Call(Option<String>),
+    /// Of integers.
     Division,
+    FloatDivision,
     /// Stack loads and stores together.
     Spill,
     FixedStore,

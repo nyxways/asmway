@@ -12,6 +12,7 @@ enum Item {
     /// By `names::key`, so that two builds agree.
     Call(Option<String>),
     Division,
+    FloatDivision,
     Spill,
     FixedStore,
     EarlyExit,
@@ -223,8 +224,9 @@ fn loop_items(body: &Body, families: &[LoopFamily], loops: &[usize], main: bool)
         if main && body.loops.get(at).is_some_and(|found| found.other_entries.is_empty()) {
             let exits = items.entry(Item::EarlyExit).or_default();
             // Each copy of an unrolled loop has its own way out.
-            let early = shape.exits.len().saturating_sub(1).div_ceil(copies);
-            exits.count = exits.count.saturating_add(saturate(early));
+            let early = shape.early_exits().div_ceil(copies);
+            // WHY: the loops of one source loop run one after the other, and each element meets the exits of one.
+            exits.count = exits.count.max(saturate(early));
             // Which of them ends the loop is not known either, so all are named.
             exits.at.extend(&shape.exits);
         }
@@ -254,6 +256,9 @@ fn add_repeated(shape: &Shape, copies: usize, items: &mut Items) {
     }
     for &address in &shape.divisions {
         here.entry(Item::Division).or_default().at.push(address);
+    }
+    for &address in &shape.float_divisions {
+        here.entry(Item::FloatDivision).or_default().at.push(address);
     }
     for &address in &shape.fixed_stores {
         here.entry(Item::FixedStore).or_default().at.push(address);
@@ -289,6 +294,7 @@ fn compare(place: Place, mut old: Items, mut new: Items, found: &mut Vec<Finding
             Item::Check(kind) => Change::Check(kind),
             Item::Call(_) => Change::Call(now.name.clone().or_else(|| was.name.clone())),
             Item::Division => Change::Division,
+            Item::FloatDivision => Change::FloatDivision,
             Item::Spill => Change::Spill,
             Item::FixedStore => Change::FixedStore,
             Item::EarlyExit => Change::EarlyExit,
@@ -308,6 +314,7 @@ fn push(place: Place, change: Change, mut old: Tally, mut new: Tally, found: &mu
         Change::Check(_)
         | Change::Call(_)
         | Change::Division
+        | Change::FloatDivision
         | Change::FixedStore
         | Change::EarlyExit
         | Change::Branch
@@ -650,6 +657,25 @@ mod tests {
                 finding(Change::Division, Place::Main, (1, &[1]), (0, &[]), Basis::Read),
             ]
         );
+    }
+
+    #[test]
+    fn float_divisions_count_once_for_each_copy() {
+        let old = Shape { packed: 32, copies: 4, float_divisions: vec![1, 2, 3, 4], ..shape() };
+        let new = Shape { packed: 32, copies: 4, ..shape() };
+        let found = findings(&body(vec![old], shape()), &body(vec![new], shape()), &single());
+        let gone = finding(Change::FloatDivision, Place::Main, (1, &[1, 2, 3, 4]), (0, &[]), Basis::Read);
+        assert_eq!(found, [gone]);
+    }
+
+    #[test]
+    fn loops_one_after_the_other_do_not_add_up_their_exits() {
+        let early = Shape { exits: vec![1, 2], ..shape() };
+        let old = body(vec![early.clone()], shape());
+        let new = body(vec![early.clone(), early], shape());
+        let groups = group(vec![family(0, &[])], vec![family(0, &[]), family(1, &[])]);
+        let found = findings(&old, &new, &groups);
+        assert!(found.iter().all(|one| one.change != Change::EarlyExit), "{found:?}");
     }
 
     #[test]

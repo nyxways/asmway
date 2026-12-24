@@ -74,11 +74,16 @@ fn only(reg: Reg) -> RegSet {
     set
 }
 
-/// Offset from the entry stack pointer, size.
-type Key = (i64, i64);
-
+/// The stack memory that begins at one offset from the entry stack pointer. Accesses of several widths that begin there
+/// are of one value: a part of a spilled register can be read or written alone.
 #[derive(Debug, Default)]
 struct Slot {
+    /// Of the widest access.
+    size: i64,
+    /// Accessed in more than one width.
+    uneven: bool,
+    /// Accessed by something else than a move between it and a general register.
+    worked_on: bool,
     stores: Vec<usize>,
     /// With the registers that the load writes, if its block leaves the function.
     loads: Vec<(usize, RegSet)>,
@@ -89,10 +94,16 @@ struct Slot {
 
 #[derive(Debug)]
 struct Accesses {
-    slots: BTreeMap<Key, Slot>,
+    slots: BTreeMap<i64, Slot>,
     /// From here up, other code or an index could reach any slot: where an array or a struct ends is not known, only
     /// where it starts. What the compiler parks itself mostly lies below them.
     open: i64,
+    /// The lowest offset that is accessed with an index.
+    indexed: i64,
+    /// The offsets whose address is put in a register or in memory.
+    given: BTreeSet<i64>,
+    /// Some call returns: without one, no other code ever has an address of this frame.
+    calls: bool,
     /// Each access without an index, with its offset.
     all: Vec<(usize, i64)>,
 }
@@ -101,12 +112,15 @@ impl Accesses {
     fn add(&mut self, index: usize, facts: &Facts, state: State, entry: Option<RegSet>, leaves: bool) {
         if let Some(from) = given_away(facts, state) {
             self.open = self.open.min(from);
+            self.given.insert(from);
         }
         let Some(mem) = facts.mem else { return };
         let Some(base) = mem.base.filter(|&base| base == Reg::SP || base == Reg::BP) else { return };
         let Some(offset) = state.resolve(FrameAddress { base, offset: Some(mem.disp) }) else { return };
         if mem.index.is_some() {
-            self.open = self.open.min(offset.unwrap_or(i64::MIN));
+            let from = offset.unwrap_or(i64::MIN);
+            self.open = self.open.min(from);
+            self.indexed = self.indexed.min(from);
             return;
         }
         let Some(offset) = offset else { return };
@@ -126,9 +140,20 @@ impl Accesses {
         }
     }
 
-    fn add_slot(&mut self, index: usize, facts: &Facts, key: Key, value: RegSet, entry: Option<RegSet>, leaves: bool) {
+    fn add_slot(
+        &mut self,
+        index: usize,
+        facts: &Facts,
+        (offset, size): (i64, i64),
+        value: RegSet,
+        entry: Option<RegSet>,
+        leaves: bool,
+    ) {
         let Some(mem) = facts.mem else { return };
-        let slot = self.slots.entry(key).or_default();
+        let slot = self.slots.entry(offset).or_default();
+        slot.uneven |= slot.size != 0 && slot.size != size;
+        slot.size = slot.size.max(size);
+        slot.worked_on |= facts.class != Class::Move || mem.read == mem.write || value.0 == 0;
         if mem.write {
             slot.stores.push(index);
             if facts.class == Class::Move && !mem.read {
@@ -145,52 +170,88 @@ impl Accesses {
         }
     }
 
-    /// Slots that share bytes with a slot of another offset or size.
-    fn mixed(&self) -> BTreeSet<Key> {
+    /// Where slots begin that share bytes with a slot that begins elsewhere.
+    fn mixed(&self) -> BTreeSet<i64> {
         let mut mixed = BTreeSet::new();
         // The slot so far that ends last.
-        let mut open: Option<(Key, i64)> = None;
-        for &key in self.slots.keys() {
-            let (offset, size) = key;
-            let end = offset.saturating_add(size);
-            if let Some((other, other_end)) = open
+        let mut last: Option<(i64, i64)> = None;
+        for (&offset, slot) in &self.slots {
+            let end = offset.saturating_add(slot.size);
+            if let Some((other, other_end)) = last
                 && offset < other_end
             {
                 mixed.insert(other);
-                mixed.insert(key);
+                mixed.insert(offset);
             }
-            if open.is_none_or(|(_, other_end)| end > other_end) {
-                open = Some((key, end));
+            if last.is_none_or(|(_, other_end)| end > other_end) {
+                last = Some((offset, end));
             }
         }
         mixed
+    }
+
+    /// Whether a slot above the lowest address that is given or indexed is still the compiler's own. How far an array
+    /// reaches is not in the code. In a function without calls, a whole register that is only moved there and back, at
+    /// an address that nobody takes and below every index, is taken for one.
+    fn beyond(&self, offset: i64, slot: &Slot) -> bool {
+        !self.calls
+            && self.open > i64::MIN
+            && offset.saturating_add(slot.size) <= self.indexed
+            && !self.given.contains(&offset)
+            && slot.size == 8
+            && !slot.uneven
+            && !slot.worked_on
     }
 
     fn spills(&self) -> Spills {
         let mixed = self.mixed();
         let mut spills = Spills::default();
         // An address that is not known says nothing about which slots are meant.
-        if self.open > i64::MIN {
+        if self.calls && self.open > i64::MIN {
             spills.shared.extend(self.all.iter().filter(|(_, offset)| *offset >= self.open).map(|(index, _)| index));
         }
-        for (key, slot) in &self.slots {
-            let &(offset, size) = key;
-            let end = offset.saturating_add(size);
+        let mut parked = Vec::new();
+        for (&offset, slot) in &self.slots {
+            let end = offset.saturating_add(slot.size);
             let restore_only =
                 slot.saved.is_some_and(|saved| slot.loads.iter().all(|&(_, restored)| within(saved, restored)));
             if end <= 0
                 && slot.moved_in
                 && !slot.loads.is_empty()
                 && !restore_only
-                && end <= self.open
-                && !mixed.contains(key)
+                && (end <= self.open || self.beyond(offset, slot))
+                && !mixed.contains(&offset)
             {
-                spills.stores.extend(&slot.stores);
-                spills.loads.extend(slot.loads.iter().map(|&(index, _)| index));
+                parked.push((offset, slot));
             }
+        }
+        let in_pieces: BTreeSet<i64> = parked
+            .windows(2)
+            .filter_map(|pair| match *pair {
+                [(low, head), (high, tail)] if pieces(low, head, high, tail) => Some([low, high]),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for (_, slot) in parked.iter().filter(|(offset, _)| !in_pieces.contains(offset)) {
+            spills.stores.extend(&slot.stores);
+            spills.loads.extend(slot.loads.iter().map(|&(index, _)| index));
         }
         spills
     }
+}
+
+/// Whether two slots hold the pieces of one value that is copied through the stack, such as 6 bytes as 4 and 2: a
+/// smaller one right after a larger one, each stored and loaded next to the other.
+fn pieces(low: i64, head: &Slot, high: i64, tail: &Slot) -> bool {
+    // One instruction between them: the load or store of the other piece's other end.
+    let near = |a: usize, b: usize| a.abs_diff(b) <= 2;
+    low.saturating_add(head.size) == high
+        && tail.size < head.size
+        && head.stores.len() == tail.stores.len()
+        && head.stores.iter().zip(&tail.stores).all(|(&a, &b)| near(a, b))
+        && head.loads.len() == tail.loads.len()
+        && head.loads.iter().zip(&tail.loads).all(|(&(a, _), &(b, _))| near(a, b))
 }
 
 /// The lowest stack address that the instruction puts where other code can use it. Making a frame pointer or setting the
@@ -241,13 +302,21 @@ fn entry_states(cfg: &Cfg) -> Vec<Option<State>> {
 
 #[must_use]
 pub fn spills(cfg: &Cfg) -> Spills {
-    let mut accesses = Accesses { slots: BTreeMap::new(), open: i64::MAX, all: Vec::new() };
+    let mut accesses = Accesses {
+        slots: BTreeMap::new(),
+        open: i64::MAX,
+        indexed: i64::MAX,
+        given: BTreeSet::new(),
+        calls: false,
+        all: Vec::new(),
+    };
     for (block, (b, state)) in cfg.blocks.iter().zip(entry_states(cfg)).enumerate() {
         let Some(mut state) = state else { continue };
         let insns = cfg.insns_of(block);
         let leaves = insns.last().is_some_and(|i| matches!(i.flow, Flow::Return | Flow::TailCall(_)));
         let mut written = RegSet::default();
         for (index, insn) in (b.first..).zip(insns) {
+            accesses.calls |= matches!(insn.flow, Flow::Call(_)) && !b.never_returns;
             accesses.add(index, &insn.facts, state, (block == 0).then_some(written), leaves);
             written = written.union(insn.facts.writes);
             state = state.after(&insn.facts);
@@ -423,6 +492,48 @@ mod tests {
             load(Reg::SP, 0, 16, AX),
             store(Reg::SP, 16, 8, AX),
             load(Reg::SP, 16, 8, AX),
+        ]);
+        assert_eq!(got, (vec![5], vec![6]));
+    }
+
+    #[test]
+    fn widths_that_begin_at_one_offset_are_one_slot() {
+        let got = line(vec![sp(-24), store(Reg::SP, 0, 8, AX), load(Reg::SP, 0, 4, AX), store(Reg::SP, 0, 1, AX)]);
+        assert_eq!(got, (vec![1, 3], vec![2]));
+    }
+
+    #[test]
+    fn above_a_given_address_a_moved_register_is_a_spill_without_calls() {
+        let list = || {
+            vec![
+                sp(-72),
+                address(40, AX),
+                store(Reg::SP, 40, 8, CX),
+                load(Reg::SP, 40, 8, CX),
+                store(Reg::SP, 56, 8, CX),
+                load(Reg::SP, 56, 8, CX),
+                facts(Class::Control, &[], &[]),
+                facts(Class::Nothing, &[], &[]),
+            ]
+        };
+        let mut body = cfg(vec![(list(), vec![])]);
+        let leaf = spills(&body);
+        assert_eq!(leaf, Spills { stores: [4].into(), loads: [5].into(), shared: BTreeSet::new() });
+        body.insns[6].flow = Flow::Call(None);
+        let calls = spills(&body);
+        assert_eq!(calls, Spills { shared: [2, 3, 4, 5].into(), ..Spills::default() });
+    }
+
+    #[test]
+    fn pieces_of_a_copy_are_nothing() {
+        let got = line(vec![
+            sp(-24),
+            store(Reg::SP, 4, 2, AX),
+            store(Reg::SP, 0, 4, CX),
+            load(Reg::SP, 4, 2, AX),
+            load(Reg::SP, 0, 4, CX),
+            store(Reg::SP, 8, 8, AX),
+            load(Reg::SP, 8, 8, AX),
         ]);
         assert_eq!(got, (vec![5], vec![6]));
     }

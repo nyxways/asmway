@@ -1,2 +1,4 @@
 instructions 40 69
++ 1 loop (inferred)
++ 1 loop (inferred)
 + 32-byte vectors in the main loop

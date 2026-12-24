@@ -40,7 +40,7 @@ fn key(finding: &Finding) -> Key {
     let change = match finding.change {
         Change::Call(_) => 0,
         Change::Check(_) => 1,
-        Change::Division => 2,
+        Change::Division | Change::FloatDivision => 2,
         Change::Vector => 3,
         Change::Branch | Change::OverlapTest => 4,
         Change::Spill => 5,
@@ -91,6 +91,7 @@ mod tests {
             f(Change::Check(CheckKind::Bounds), Place::Main, 3, 0, read),
             f(Change::Check(CheckKind::Slice), Place::Main, 0, 1, read),
             f(Change::Check(CheckKind::Unwrap), Place::Main, 9, 0, Basis::Inferred),
+            f(Change::FloatDivision, Place::Main, 1, 0, read),
             f(Change::Vector, Place::Main, 0, 32, read),
             f(Change::Branch, Place::Main, 2, 0, read),
             f(Change::Spill, Place::Main, 9, 0, Basis::Inferred),

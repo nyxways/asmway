@@ -230,7 +230,7 @@ fn pass_rank(change: &Change, callee: Option<&str>, known: &Known) -> Option<u8>
             let named = callee.is_some_and(|callee| known.callees.iter().any(|name| name == callee));
             return (pass == "inline" && named).then_some(0);
         }
-        Change::Division => &[],
+        Change::Division | Change::FloatDivision => &[],
     };
     // These passes speak of much else on the same line: register copies, hoisted arithmetic, loads beside a store.
     let words: &[&str] = match (change, pass) {
