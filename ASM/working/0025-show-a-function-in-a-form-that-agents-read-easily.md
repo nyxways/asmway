@@ -3,6 +3,8 @@ title: Show a function in a form that agents read easily
 priority: 2
 kind: tracking
 area: view
+owner: Ore U
+branch: feat/views
 ---
 
 ## Why
