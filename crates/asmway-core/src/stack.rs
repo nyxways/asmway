@@ -211,8 +211,18 @@ impl Accesses {
     fn spills(&self) -> Spills {
         let mixed = self.mixed();
         let mut spills = Spills::default();
-        // An address that is not known says nothing about which slots are meant.
-        if self.calls && self.open > i64::MIN {
+        if !self.calls {
+            // Without a call only the function's own pointers use a given address. They make a variable of the slot
+            // there; what else they reach is not in the code. Several widths that begin there are of a larger object,
+            // of which one element would be a false count.
+            let variable = |offset: &i64| {
+                self.given.contains(offset)
+                    && !mixed.contains(offset)
+                    && self.slots.get(offset).is_some_and(|slot| !slot.uneven)
+            };
+            spills.shared.extend(self.all.iter().filter(|(_, offset)| variable(offset)).map(|(index, _)| index));
+        } else if self.open > i64::MIN {
+            // An address that is not known says nothing about which slots are meant.
             spills.shared.extend(self.all.iter().filter(|(_, offset)| *offset >= self.open).map(|(index, _)| index));
         }
         // An address that is not known can be one of an argument.
@@ -587,10 +597,22 @@ mod tests {
         };
         let mut body = cfg(vec![(list(), vec![])]);
         let leaf = spills(&body);
-        assert_eq!(leaf, Spills { stores: [4].into(), loads: [5].into(), shared: BTreeSet::new() });
+        // The slot at the given address is a variable; the one above it is not known to be.
+        assert_eq!(leaf, Spills { stores: [4].into(), loads: [5].into(), shared: [2, 3].into() });
         body.insns[6].flow = Flow::Call(None);
         let calls = spills(&body);
         assert_eq!(calls, Spills { shared: [2, 3, 4, 5].into(), ..Spills::default() });
+    }
+
+    #[test]
+    fn a_given_address_of_several_widths_is_no_variable_without_calls() {
+        let body =
+            cfg(vec![(vec![sp(-72), address(0, AX), store(Reg::SP, 0, 32, AX), load(Reg::SP, 0, 4, CX)], vec![])]);
+        assert_eq!(spills(&body), Spills::default());
+        // Slots that share bytes and begin apart.
+        let body =
+            cfg(vec![(vec![sp(-72), address(0, AX), store(Reg::SP, 0, 8, AX), load(Reg::SP, 4, 8, CX)], vec![])]);
+        assert_eq!(spills(&body), Spills::default());
     }
 
     #[test]
