@@ -17,6 +17,10 @@ pub struct Image {
     pub base: u64,
     /// Raw symbol names of addresses that code can refer to: functions, imports, symbols from outside.
     pub names: BTreeMap<u64, String>,
+    /// Instructions of an AArch64 object file that hold a part of a thread local's offset from the thread pointer, which
+    /// only the linker of the program knows: the raw name of the variable and the addend, by the address of the
+    /// instruction. These are no addresses.
+    pub thread_offsets: BTreeMap<u64, (String, i64)>,
     /// What only a WebAssembly module has.
     pub wasm: Option<Wasm>,
 }

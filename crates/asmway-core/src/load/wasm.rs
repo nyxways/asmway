@@ -120,6 +120,7 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
         base: 0,
         names,
         wasm: Some(Wasm { types, functions: index_space }),
+        ..Image::default()
     })
 }
 

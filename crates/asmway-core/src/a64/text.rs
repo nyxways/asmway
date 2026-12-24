@@ -17,6 +17,9 @@ pub fn text(image: &Image, function: &Function, insn: &Insn, labels: &BTreeMap<u
     let Some(instruction) = decoded(image, insn.address) else {
         return raw(image.read(insn.address, usize::from(insn.len)).unwrap_or_default());
     };
+    if let Some(line) = with_thread_offset(image, insn.address, &instruction) {
+        return line;
+    }
     if let Some(line) = with_low_part(image, function, labels, insn.address, &instruction) {
         return line;
     }
@@ -73,6 +76,28 @@ pub(super) fn decimal(line: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// An `add`, a load or a store whose immediate is a part of the offset of a thread local from the thread pointer.
+fn with_thread_offset(image: &Image, address: u64, instruction: &Instruction) -> Option<String> {
+    let (name, addend) = image.thread_offsets.get(&address)?;
+    let mut shown = display(name);
+    if *addend != 0 {
+        shown = format!("{shown}{addend:+}");
+    }
+    let [first, second, third, _] = instruction.operands;
+    if instruction.opcode == Opcode::ADD {
+        return match third {
+            Operand::Immediate(_) => Some(format!("add {first}, {second}, {shown}")),
+            Operand::ImmShift(_, shift) => Some(format!("add {first}, {second}, {shown}, lsl #{shift}")),
+            _ => None,
+        };
+    }
+    instruction.operands.into_iter().find_map(|operand| {
+        let Operand::RegPreIndex(base @ 0..=30, _, false) = operand else { return None };
+        let line = decimal(&instruction.to_string());
+        Some(line.replacen(&decimal(&operand.to_string()), &format!("[x{base}, {shown}]"), 1))
+    })
 }
 
 /// An `add`, a load or a store whose base register holds the page of an `adrp`: its offset is the low part of an address,
@@ -266,6 +291,27 @@ mod tests {
         words.insert(0, 0xB000_0008);
         words.push(0xF940_0509);
         assert_eq!(line(&words, &[], &[]), "ldr x9, [x8, data]");
+    }
+
+    #[test]
+    fn offsets_of_thread_locals() {
+        let line = |word: u32, addend: i64| {
+            let bytes = word.to_le_bytes().to_vec();
+            let image = Image {
+                segments: vec![Segment { address: 0x1000, bytes, executable: true, writable: false }],
+                thread_offsets: BTreeMap::from([(0x1000, ("own_count".to_owned(), addend))]),
+                ..Image::default()
+            };
+            let function = Function { address: 0x1000, size: 4, name: None };
+            let insn = Insn { address: 0x1000, len: 4, flow: Flow::Next, facts: Facts::nothing(Class::Other) };
+            text(&image, &function, &insn, &BTreeMap::new())
+        };
+        assert_eq!(line(0x9140_0109, 0), "add x9, x8, own_count, lsl #12");
+        assert_eq!(line(0x9100_0129, 0), "add x9, x9, own_count");
+        assert_eq!(line(0xB940_012A, 4), "ldr w10, [x9, own_count+4]");
+        assert_eq!(line(0xF900_012A, -8), "str x10, [x9, own_count-8]");
+        // Damaged: the relocation is on an instruction that has no such immediate.
+        assert_eq!(line(0xD65F_03C0, 0), "ret");
     }
 
     #[test]

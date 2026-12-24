@@ -170,6 +170,7 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
 
     // Past everything else, so that the sections stay the first segments, in the order of the file.
     let mut got = Got { address: outside, slots: BTreeMap::new(), descriptors: BTreeMap::new(), bytes: Vec::new() };
+    let mut thread_offsets = BTreeMap::new();
     // Any number of headers can name the same relocations.
     let mut relocations_left = file.len();
     for section in object.sections() {
@@ -185,6 +186,17 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
                 RelocationTarget::Symbol(index) => object.symbol_by_index(index).ok(),
                 _ => None,
             };
+            if arch == Arch::Aarch64 && is_thread_offset(relocation.flags()) {
+                // The bytes stay: there is no number that could be written.
+                if segment.executable
+                    && let Some(name) = symbol.as_ref().and_then(|symbol| symbol.name_bytes().ok())
+                    && !name.is_empty()
+                {
+                    let at = segment.address.wrapping_add(offset);
+                    thread_offsets.insert(at, (super::name(name, &mut names_left)?, relocation.addend()));
+                }
+                continue;
+            }
             let fix = a64_fix(relocation.flags()).filter(|_| arch == Arch::Aarch64);
             let target = if relocation.kind() == RelocationKind::SectionOffset
                 || matches!(fix, Some(Fix::SectionLow { .. } | Fix::SectionHigh))
@@ -239,7 +251,7 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
     }
 
     let functions = super::functions(&segments, &[functions]);
-    Ok(Image { arch, segments, functions, names, ..Image::default() })
+    Ok(Image { arch, segments, functions, names, thread_offsets, ..Image::default() })
 }
 
 /// (executable, writable) of a section that is in memory when the program runs. `None` for the others.
@@ -297,6 +309,28 @@ fn apply(segment: &mut Segment, offset: u64, relocation: &Relocation, target: u6
     }
 }
 
+/// The local-exec relocations of thread locals, on `add`, loads and stores.
+fn is_thread_offset(flags: RelocationFlags) -> bool {
+    matches!(
+        flags,
+        RelocationFlags::Elf {
+            r_type: elf::R_AARCH64_TLSLE_ADD_TPREL_HI12
+                | elf::R_AARCH64_TLSLE_ADD_TPREL_LO12
+                | elf::R_AARCH64_TLSLE_ADD_TPREL_LO12_NC
+                | elf::R_AARCH64_TLSLE_LDST8_TPREL_LO12
+                | elf::R_AARCH64_TLSLE_LDST8_TPREL_LO12_NC
+                | elf::R_AARCH64_TLSLE_LDST16_TPREL_LO12
+                | elf::R_AARCH64_TLSLE_LDST16_TPREL_LO12_NC
+                | elf::R_AARCH64_TLSLE_LDST32_TPREL_LO12
+                | elf::R_AARCH64_TLSLE_LDST32_TPREL_LO12_NC
+                | elf::R_AARCH64_TLSLE_LDST64_TPREL_LO12
+                | elf::R_AARCH64_TLSLE_LDST64_TPREL_LO12_NC
+                | elf::R_AARCH64_TLSLE_LDST128_TPREL_LO12
+                | elf::R_AARCH64_TLSLE_LDST128_TPREL_LO12_NC
+        }
+    )
+}
+
 /// `None`: a field of data, or a kind that is not known.
 fn a64_fix(flags: RelocationFlags) -> Option<Fix> {
     Some(match flags {
@@ -317,8 +351,6 @@ fn a64_fix(flags: RelocationFlags) -> Option<Fix> {
             elf::R_AARCH64_TLSDESC_ADR_PAGE21 => Fix::DescriptorPage,
             elf::R_AARCH64_TLSDESC_LD64_LO12 => Fix::DescriptorLoad,
             elf::R_AARCH64_TLSDESC_ADD_LO12 => Fix::DescriptorAdd,
-            // The local-exec ones (TLSLE) are left: they hold an offset from the thread pointer, which only the linker
-            // of the whole program knows, and no address that a name could be at.
             _ => return None,
         },
         RelocationFlags::Coff { typ } => match typ {
@@ -650,6 +682,36 @@ mod tests {
         // Nothing at .tdata and .tbss, and nothing where the resolver of `b` is loaded from, at 0x200010.
         let expected = [(0x1_0000, "kernel"), (0x20_0000, "ext"), (0x20_0018, "b"), (0x20_0020, "ext")];
         assert_eq!(names(&image), expected);
+        let a = || ("a".to_owned(), 0);
+        assert_eq!(image.thread_offsets, BTreeMap::from([(0x1_0018, a()), (0x1_001c, a())]));
+    }
+
+    #[test]
+    fn thread_locals_in_loads_and_stores() {
+        // ldr w10, [x9]; str x10, [x9]; ret
+        let code = words(&[0xb940_012a, 0xf900_012a, 0xd65f_03c0]);
+        let (symtab, strtab) = symbols(&[("kernel", 0x12, 1, 0, 12), ("a", 0x16, 2, 0, 16)]);
+        // The third has no symbol and the fourth is in data: neither names anything.
+        let text = rela(&[(0, 557, 2, 4), (4, 558, 2, 0), (8, 551, 0, 0)]);
+        let data = rela(&[(0, 551, 2, 0)]);
+        let section = |name, kind, flags, data, link, info| Section { name, kind, flags, address: 0, data, link, info };
+        let bytes = file(
+            1,
+            183,
+            0,
+            &[
+                section(".text", PROGBITS, 6, code.clone(), 0, 0),
+                section(".tdata", PROGBITS, 0x403, vec![0; 16], 0, 0),
+                section(".rela.text", RELA, 0, text, 5, 1),
+                section(".rela.tdata", RELA, 0, data, 5, 2),
+                section(".symtab", SYMTAB, 0, symtab, 6, 1),
+                section(".strtab", STRTAB, 0, strtab, 0, 0),
+            ],
+        );
+        let image = load(&bytes).unwrap();
+        assert_eq!(image.read(0x1_0000, 12), Some(&code[..]));
+        let expected = BTreeMap::from([(0x1_0000, ("a".to_owned(), 4)), (0x1_0004, ("a".to_owned(), 0))]);
+        assert_eq!(image.thread_offsets, expected);
     }
 
     /// Makes `counter`, the last symbol of `coff`, a symbol at `offset` in the code section.
