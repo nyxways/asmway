@@ -83,6 +83,9 @@ pub fn line(finding: &Finding) -> String {
         Change::Branch => format!("{amount} branch{}", if s.is_empty() { "" } else { "es" }),
         Change::Shuffle => format!("{amount} shuffle{s}"),
         Change::FixedLoad => format!("{amount} load{s} from a fixed address"),
+        Change::Convert => format!("{amount} scalar conversion{s}"),
+        // No count: compilers ask some of these compares in vector registers, where they are not seen.
+        Change::OverlapTest => "overlap test".to_owned(),
         Change::Vector => format!("{amount}-byte vectors"),
         Change::Unrolled => format!("unrolled by {amount}"),
         Change::Loops => format!("{amount} loop{s}"),
@@ -344,6 +347,8 @@ fn row(finding: &Finding, reason: Option<&Reason>) -> Row {
         Change::Branch => ("branch", None, None),
         Change::Shuffle => ("shuffle", None, None),
         Change::FixedLoad => ("fixed_load", None, None),
+        Change::Convert => ("scalar_conversion", None, None),
+        Change::OverlapTest => ("overlap_test", None, None),
         Change::Vector => ("vector_bytes", None, None),
         Change::Unrolled => ("unrolled", None, None),
         Change::Loops => ("loops", None, None),
@@ -430,6 +435,10 @@ mod tests {
         assert_eq!(l(Change::Branch, Place::Main, 2, 0), "- 2 branches in the main loop");
         assert_eq!(l(Change::Branch, Place::Main, 0, 1), "+ 1 branch in the main loop");
         assert_eq!(l(Change::Shuffle, Place::Main, 17, 0), "- 17 shuffles in the main loop");
+        assert_eq!(l(Change::Convert, Place::Main, 8, 0), "- 8 scalar conversions in the main loop");
+        assert_eq!(l(Change::Convert, Place::Main, 0, 1), "+ 1 scalar conversion in the main loop");
+        assert_eq!(l(Change::OverlapTest, Place::Outside, 1, 0), "- overlap test outside the loops");
+        assert_eq!(l(Change::OverlapTest, Place::Outside, 0, 1), "+ overlap test outside the loops");
         assert_eq!(l(Change::FixedLoad, Place::Rest, 1, 0), "- 1 load from a fixed address in the loop for the rest");
         assert_eq!(
             l(Change::Call(None), Place::Outside, 0, 2),

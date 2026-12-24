@@ -40,6 +40,8 @@ In `show`, the values that a loop carries bound its speed: a long chain from one
 | spill loads or stores | more values live at once than registers | split the loop, or carry fewer values | `spill`, `c-loop-split` |
 | store to a fixed address | memory is written in every turn | keep the value in a local and store it after the loop | `store-in-loop`, `c-store-to-local` |
 | branch | a condition inside the loop picks what a turn does | compute both values and select one; a type with no separate tag, such as `Option<NonZeroU32>` | `c-branch-to-select`, `option-nonzero` |
+| overlap test | the loops are there twice, and which one runs depends on whether the pointers overlap | `restrict` in C; in Rust, slices from `&mut` and `&` parameters | `c-restrict` |
+| scalar conversions | elements of a vector loop are converted one by one | a conversion that needs no clamp or test, such as `to_int_unchecked` where the range is known | `float-to-byte-unchecked` |
 | shuffles | elements are moved within or between vectors | keep each field in its own array, not an array of structs | `cpp-struct-of-arrays`, `float-to-byte-unchecked` |
 | load from a fixed address | the same memory is read in every turn | read it into a local before the loop; do not clone an `Arc` in each turn | `c-load-out-of-loop`, `arc-clone-in-loop` |
 | early exit | a branch leaves the middle of the loop, which stops vectorizing | finish all elements and decide after the loop; sum in a wider type and test it once | `early-exit`, `c-early-exit-removed`, `checked-sum-widened` |

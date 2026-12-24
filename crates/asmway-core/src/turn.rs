@@ -197,9 +197,22 @@ impl Turn {
     /// How much a sum grows from one turn to the next. `None`: not by a constant.
     #[must_use]
     pub fn grows(&self, sum: &Linear) -> Option<i64> {
-        sum.parts().try_fold(0_i64, |total, (reg, times)| {
+        let by = self.growth(sum)?;
+        by.parts().next().is_none().then_some(by.constant)
+    }
+
+    /// Whether a sum grows by the same in every turn, by a number that only the running program knows.
+    #[must_use]
+    pub fn grows_by_a_register(&self, sum: &Linear) -> bool {
+        self.growth(sum).is_some_and(|by| {
+            by.parts().next().is_some() && by.parts().all(|(reg, _)| self.end.read(reg) == Some(Linear::of(reg)))
+        })
+    }
+
+    fn growth(&self, sum: &Linear) -> Option<Linear> {
+        sum.parts().try_fold(Linear::number(0), |total, (reg, times)| {
             let by = self.end.read(reg)?.plus(&Linear::of(reg), -1)?;
-            by.parts().next().is_none().then(|| total.wrapping_add(by.constant.wrapping_mul(times)))
+            total.plus(&by, times)
         })
     }
 }
@@ -266,6 +279,20 @@ mod tests {
         let turn = turn(vec![(vec![load(A, Some(B), 0), sets(B, Some(B), None, 2)], vec![0])]);
         assert_eq!(grows(&turn, 0), Some(8));
         assert_eq!(turn.grows(&Linear::number(7)), Some(0));
+    }
+
+    #[test]
+    fn a_step_by_a_register() {
+        let by_register = |turn: &Turn| turn.address(0).is_some_and(|sum| turn.grows_by_a_register(sum));
+        let step = sets(A, Some(A), Some((B, 4)), 0);
+        let steady = turn(vec![(vec![load(A, None, 0), step.clone()], vec![0])]);
+        assert_eq!((by_register(&steady), grows(&steady, 0)), (true, None));
+        let growing = turn(vec![(vec![load(A, None, 0), step.clone(), sets(B, Some(B), None, 1)], vec![0])]);
+        assert!(!by_register(&growing));
+        // Not in every turn.
+        let at_times = turn(vec![(vec![load(A, None, 0)], vec![0, 1]), (vec![step], vec![0])]);
+        assert!(!by_register(&at_times));
+        assert!(!by_register(&turn(vec![(vec![load(A, None, 0), sets(A, Some(A), None, 4)], vec![0])])));
     }
 
     #[test]

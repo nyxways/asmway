@@ -43,6 +43,7 @@ pub fn shape(shape: &Shape) -> String {
         (spills, "spill load or store", "spill loads and stores"),
         (shape.branches.len(), "branch", "branches"),
         (shape.shuffles.len(), "shuffle", "shuffles"),
+        (shape.conversions.len(), "scalar conversion", "scalar conversions"),
         (shape.fixed_stores.len(), "store to a fixed address", "stores to a fixed address"),
         (shape.fixed_loads.len(), "load from a fixed address", "loads from a fixed address"),
         (shape.exits.len().saturating_sub(1), "early exit", "early exits"),
@@ -105,13 +106,15 @@ mod tests {
             exits: vec![6, 7],
             branches: vec![8, 9],
             shuffles: vec![10],
+            conversions: vec![12],
             fixed_loads: vec![11],
             ..Shape::default()
         };
         assert_eq!(
             shape(&all),
             "32-byte vectors, x8, 256 bytes a turn, 1 bounds check, 2 slice range checks, 1 call to memcpy, \
-             2 divisions, 2 spill loads and stores, 2 branches, 1 shuffle, 1 store to a fixed address, 1 load from a fixed address, \
+             2 divisions, 2 spill loads and stores, 2 branches, 1 shuffle, 1 scalar conversion, \
+             1 store to a fixed address, 1 load from a fixed address, \
              1 early exit"
         );
     }

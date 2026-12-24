@@ -18,7 +18,7 @@ The table is what the machine code shows with rustc 1.98.1 (LLVM 22.1.8), `-C op
 | `unwrap-in-loop` | the panic branch in the loop | the loop is unrolled by 8, with a branch for each element |
 | `vec-growth` | the capacity check and the call that grows the vector in the loop | one allocation before the loops, an 8-lane loop |
 | `same-loop-new-shape` | nothing | nothing: other registers and other loop control, the same loops |
-| `c-restrict` | the overlap tests before the loops, which are no finding | nothing |
+| `c-restrict` | the overlap tests before the loops | nothing |
 | `c-store-to-local` | the store to `*total` in each step | one store after the loops |
 | `c-early-exit-removed` | the exit from the middle of the loop | a loop of 4 x 32 bytes, a 16-byte loop and a scalar loop for the rest |
 | `c-branch-to-select` | the branch and the store of one byte for each element | the 32-byte loop stores whole vectors and is unrolled by 4 |
@@ -31,7 +31,7 @@ The table is what the machine code shows with rustc 1.98.1 (LLVM 22.1.8), `-C op
 | `arc-clone-in-loop` | the two atomic steps of the count, its overflow check and the drop call in the loop | an 8-lane loop, 4 vectors a turn |
 | `checked-sum-widened` | the exit from the loop at an overflow | an 8-lane load widened to 64 bits, 4 vectors a turn; one range test after the loops |
 | `flat-matrix` | the check of the row index and the load of the row pointer in the loop for the rest | 32-byte vectors in place of 16-byte ones, one division before the loops |
-| `float-to-byte-unchecked` | the clamps, and most of the shuffles that took each lane out and put it back | whole vectors are converted |
+| `float-to-byte-unchecked` | the clamps, the conversions one by one, and most of the shuffles that took each lane out and put it back | whole vectors are converted |
 | `option-nonzero` | the branch on the tag for each element | an 8-lane loop, 4 vectors a turn |
 | `split-halves` | the bounds check in the loop for the rest | a 16-byte loop for the rest |
 | `string-with-capacity` | nothing in the loop: its two capacity checks for each word stay | a loop that adds up the lengths, one allocation before the loops |
@@ -49,6 +49,5 @@ The table is what the machine code shows with rustc 1.98.1 (LLVM 22.1.8), `-C op
 - `cpp-struct-of-arrays`, wasm: loads of one lane count as shuffles, as inserts from memory do on x86-64.
 - `cpp-virtual-to-direct`: the load of the function from the vtable is not counted, because its address is itself loaded in the turn.
 - `float-sum-lanes`, wasm: the loop that adds up the lanes and the elements left over counts as the loop for the rest, not as a source loop of its own.
-- `c-loop-interchange`, AArch64: no finding, though the inner loop is a vector loop only for a matrix of one column before, and for every matrix after. The tool takes the vector loop for the main loop on both sides.
 
 `bounds-check-already-hoisted`, `same-loop-new-shape`, `cpp-quiet-span`, `copy-loop-to-copy-from-slice`, `max-by-hand` and `widen-before-divide` are there for false findings: the code differs and there is nothing to report about the loops.

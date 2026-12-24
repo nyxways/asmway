@@ -339,6 +339,8 @@ pub struct Shape {
     pub packed: u8,
     /// How far, in bytes, the data advances in one turn of the loop. `None`: not known, or not a loop.
     pub stride: Option<u64>,
+    /// A load gets on by the same in every turn, by a number that only the running program knows.
+    pub any_step: bool,
     /// How many times the body of the loop is there one after the other. 1 when it is not unrolled.
     pub copies: u32,
     pub checks: Vec<Check>,
@@ -367,6 +369,14 @@ pub struct Shape {
     /// Loads in a loop whose address is the same in every turn, and which are not from the stack and not of a constant
     /// that the compiler placed.
     pub fixed_loads: Vec<u64>,
+    /// Scalar conversions in a loop, between float and integer or between widths of float.
+    pub conversions: Vec<u64>,
+    /// The most of `conversions` that one turn can go through.
+    pub conversions_passed: u32,
+    /// Outside the loops only: compares that together ask whether two ranges of memory, as long as each other, overlap.
+    pub overlap_tests: Vec<u64>,
+    /// Outside the loops only: a compare that may be such a test in another form.
+    pub overlap_unsure: bool,
 }
 
 impl Shape {
@@ -490,6 +500,10 @@ pub enum Change {
     Shuffle,
     /// A load in a loop whose address is the same in every turn.
     FixedLoad,
+    /// Scalar conversions, as in `Shape::conversions`.
+    Convert,
+    /// Whether the code outside the loops tests that ranges of memory do not overlap: 1 or 0.
+    OverlapTest,
     Vector,
     Unrolled,
     /// The number of source loops.

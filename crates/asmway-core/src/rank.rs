@@ -35,17 +35,18 @@ fn key(finding: &Finding) -> Key {
     // WHY: causes before what follows from them. A call, a check and a division cost many cycles in each turn and
     // keep a loop from being vectorized; vectors are the throughput of the loop; a branch that depends on the data
     // costs a misprediction each time the guess is wrong; spills, stores and exits cost less in a turn, loads from a
-    // fixed address and shuffles little; unrolling and the number of loops mostly follow from the rest.
+    // fixed address, shuffles and conversions little; unrolling and the number of loops mostly follow from the rest.
+    // A test for overlap comes with a branch.
     let change = match finding.change {
         Change::Call(_) => 0,
         Change::Check(_) => 1,
         Change::Division => 2,
         Change::Vector => 3,
-        Change::Branch => 4,
+        Change::Branch | Change::OverlapTest => 4,
         Change::Spill => 5,
         Change::FixedStore => 6,
         Change::EarlyExit => 7,
-        Change::Shuffle | Change::FixedLoad => 8,
+        Change::Shuffle | Change::FixedLoad | Change::Convert => 8,
         Change::Unrolled => 9,
         Change::Loops => 10,
     };

@@ -38,6 +38,15 @@ pub fn findings(old: &Body, new: &Body, groups: &[LoopGroup]) -> Vec<Finding> {
         compare_group(old, new, group, &mut found);
     }
     compare(Place::Outside, outside_items(&old.outside), outside_items(&new.outside), &mut found);
+    // Without loops on a side, there is nothing that such a test would choose between.
+    if !old.loops.is_empty() && !new.loops.is_empty() {
+        let (was, now) = (overlap_test(&old.outside), overlap_test(&new.outside));
+        // The side without a test may have it in the form that is not recognized.
+        let without = if was.count == 0 { &old.outside } else { &new.outside };
+        if !without.overlap_unsure {
+            push(Place::Outside, Change::OverlapTest, was, now, &mut found);
+        }
+    }
     // Stable, so that equal ones stay in the order of the groups.
     found.sort_by(|a, b| (a.place, &a.change).cmp(&(b.place, &b.change)));
     found
@@ -94,11 +103,17 @@ fn compare_group(old: &Body, new: &Body, group: &LoopGroup, found: &mut Vec<Find
     }
     // Not when the loop became or stopped being vectorized: the finding about the width says that.
     if (old_width == 0) == (new_width == 0) {
-        let was = shuffles(old, &old_mains);
-        let now = shuffles(new, &new_mains);
-        // WHY: compilers often do the same work with a few shuffles more or less; only half or double is news.
-        if was.count.max(now.count) >= was.count.min(now.count).saturating_mul(2) {
-            push(Place::Main, Change::Shuffle, was, now, found);
+        let kinds: [(Change, Counted); 2] = [
+            (Change::Shuffle, |shape| (shape.shuffles_passed, &shape.shuffles)),
+            (Change::Convert, |shape| (shape.conversions_passed, &shape.conversions)),
+        ];
+        for (change, counted) in kinds {
+            let was = per_element(old, &group.old, counted);
+            let now = per_element(new, &group.new, counted);
+            // WHY: compilers often do the same work with a few of these more or less; only half or double is news.
+            if was.count.max(now.count) >= was.count.min(now.count).saturating_mul(2) {
+                push(Place::Main, change, was, now, found);
+            }
         }
     }
     push(Place::Main, Change::Loops, old_loops, new_loops, found);
@@ -169,14 +184,25 @@ fn widest(body: &Body, loops: &[usize], of: impl Fn(&Shape) -> u32) -> u32 {
     loops.iter().filter_map(|&at| body.shapes.get(at)).map(of).max().unwrap_or(0)
 }
 
-/// The shuffles for one time the work of the loop.
-fn shuffles(body: &Body, loops: &[usize]) -> Tally {
+/// How many of some instructions one turn can go through, and where they all are.
+type Counted = fn(&Shape) -> (u32, &[u64]);
+
+/// Those instructions of the main loops, for one time the work of the loop.
+fn per_element(body: &Body, families: &[LoopFamily], counted: Counted) -> Tally {
     let mut total = Tally::default();
-    for shape in loops.iter().filter_map(|&at| body.shapes.get(at)) {
-        total.count = total.count.saturating_add(shape.shuffles_passed.div_ceil(shape.unrolled().max(1)));
-        total.at.extend(&shape.shuffles);
+    for family in families {
+        let Some(shape) = body.shapes.get(family.main) else { continue };
+        let turns = scalar_turns(body, family).unwrap_or_else(|| shape.unrolled());
+        let (passed, at) = counted(shape);
+        total.count = total.count.saturating_add(passed.div_ceil(turns.max(1)));
+        total.at.extend(at);
     }
     total
+}
+
+fn overlap_test(outside: &Shape) -> Tally {
+    let at = outside.overlap_tests.clone();
+    Tally { count: u32::from(!at.is_empty()), at, name: None }
 }
 
 fn loop_items(body: &Body, families: &[LoopFamily], loops: &[usize], main: bool) -> Items {
@@ -278,7 +304,7 @@ fn push(place: Place, change: Change, mut old: Tally, mut new: Tally, found: &mu
         return;
     }
     let basis = match change {
-        Change::Spill | Change::Unrolled | Change::Loops => Basis::Inferred,
+        Change::Spill | Change::Unrolled | Change::Loops | Change::OverlapTest => Basis::Inferred,
         Change::Check(_)
         | Change::Call(_)
         | Change::Division
@@ -287,6 +313,7 @@ fn push(place: Place, change: Change, mut old: Tally, mut new: Tally, found: &mu
         | Change::Branch
         | Change::Shuffle
         | Change::FixedLoad
+        | Change::Convert
         | Change::Vector => Basis::Read,
     };
     old.at.sort_unstable();
@@ -468,6 +495,39 @@ mod tests {
 
         let vectorized = findings(&of(0, &[]), &of(32, &[1, 2]), &single());
         assert_eq!(vectorized, [finding(Change::Vector, Place::Main, (0, &[0x100]), (32, &[0x100]), Basis::Read)]);
+    }
+
+    #[test]
+    fn scalar_conversions_count_once_for_each_time_the_work() {
+        let old = Shape {
+            packed: 32,
+            copies: 4,
+            stride: Some(128),
+            conversions: (1..=32).collect(),
+            conversions_passed: 32,
+            ..shape()
+        };
+        let new = Shape { conversions: Vec::new(), conversions_passed: 0, ..old.clone() };
+        let found = findings(&body(vec![old.clone()], shape()), &body(vec![new], shape()), &single());
+        let at: Vec<u64> = (1..=32).collect();
+        assert_eq!(found, [finding(Change::Convert, Place::Main, (8, &at), (0, &[]), Basis::Read)]);
+
+        // Next to the finding that the loop was not vectorized, they are no news.
+        let scalar = Shape { packed: 0, ..old.clone() };
+        let found = findings(&body(vec![scalar], shape()), &body(vec![old], shape()), &single());
+        assert!(found.iter().all(|one| one.change != Change::Convert), "{found:?}");
+    }
+
+    #[test]
+    fn an_overlap_test_is_there_or_not() {
+        let tested = |at: &[u64]| Shape { overlap_tests: at.to_vec(), ..shape() };
+        let (old, new) = (body(vec![shape()], tested(&[1, 2, 3, 4])), body(vec![shape()], shape()));
+        let gone = finding(Change::OverlapTest, Place::Outside, (1, &[1, 2, 3, 4]), (0, &[]), Basis::Inferred);
+        assert_eq!(findings(&old, &new, &single()), [gone]);
+        assert_eq!(findings(&old, &body(vec![shape()], tested(&[5, 6])), &single()), []);
+        let unsure = Shape { overlap_unsure: true, ..shape() };
+        assert_eq!(findings(&old, &body(vec![shape()], unsure), &single()), []);
+        assert_eq!(findings(&old, &body(Vec::new(), shape()), &[]), []);
     }
 
     #[test]

@@ -1,1 +1,2 @@
 instructions 108 48
+- overlap test outside the loops (inferred)

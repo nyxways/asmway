@@ -276,9 +276,9 @@ fn families(body: &Body) -> Vec<Family> {
 
 /// The main loop of a family in place of `main`, the one that gets furthest in a turn.
 ///
-/// A vector loop for data that lies close can be there for one value of a step that is only known when the program runs.
-/// The loop for every other value steps by a register, so its stride is not known, and it loads more often in a turn
-/// than the vector loop, which what is left over never does.
+/// What is left over from a vector loop walks the same data, so it gets on by a step that is known where the vector
+/// loop's is. A scalar loop beside it that steps by a register is there for every value of that step, and the vector
+/// loop for one value of it, however much either loads in a turn.
 fn general<'a>(ids: &[usize], main: usize, shape: &impl Fn(usize) -> &'a Shape) -> usize {
     let head = shape(main);
     if head.packed == 0 || head.stride.is_none() {
@@ -286,7 +286,10 @@ fn general<'a>(ids: &[usize], main: usize, shape: &impl Fn(usize) -> &'a Shape) 
     }
     ids.iter()
         .copied()
-        .filter(|&id| shape(id).stride.is_none() && shape(id).loads > head.loads)
+        .filter(|&id| {
+            let s = shape(id);
+            s.packed == 0 && s.stride.is_none() && s.any_step
+        })
         .max_by_key(|&id| (shape(id).loads, Reverse(id)))
         .unwrap_or(main)
 }
@@ -650,17 +653,45 @@ mod tests {
         );
     }
 
+    /// Two vector loops and a scalar one, loop 2, that steps by a register.
+    fn any_step(loads: u32) -> Body {
+        let mut side = body(&[(None, 128, 32, 0), (None, 16, 16, 0), (None, 4, 0, 0)]);
+        if let Some(shape) = side.shapes.last_mut() {
+            shape.stride = None;
+            shape.any_step = true;
+        }
+        memory(side, &[(4, 0), (1, 0), (loads, 0)])
+    }
+
     #[test]
     fn a_loop_for_any_step_is_the_main_one_beside_a_vector_loop_for_one_step() {
-        let side = |loads| {
-            let mut side = body(&[(None, 128, 32, 0), (None, 16, 16, 0), (None, 4, 0, 0)]);
-            if let Some(shape) = side.shapes.last_mut() {
-                shape.stride = None;
-            }
-            memory(side, &[(4, 0), (1, 0), (loads, 0)])
-        };
-        assert_eq!(loops(&body(&[]), &side(8)), [group(&[], &[family(2, &[0, 1])])]);
-        assert_eq!(loops(&body(&[]), &side(4)), [group(&[], &[family(0, &[1, 2])])]);
+        for loads in [1, 4, 8] {
+            assert_eq!(loops(&body(&[]), &any_step(loads)), [group(&[], &[family(2, &[0, 1])])]);
+        }
+    }
+
+    #[test]
+    fn a_loop_without_a_stride_that_may_be_a_rest_stays_one() {
+        let vector_main = [group(&[], &[family(0, &[1, 2])])];
+        let mut unknown = any_step(2);
+        if let Some(shape) = unknown.shapes.last_mut() {
+            shape.any_step = false;
+        }
+        assert_eq!(loops(&body(&[]), &unknown), vector_main);
+    }
+
+    #[test]
+    fn of_two_loops_for_any_step_the_one_that_loads_more_is_the_main_one() {
+        // One on each side of the vector loop.
+        let mut side = body(&[(None, 4, 0, 0), (None, 128, 32, 0), (None, 4, 0, 0)]);
+        for shape in side.shapes.iter_mut().step_by(2) {
+            shape.stride = None;
+            shape.any_step = true;
+        }
+        for (loads, main, rest) in [([8, 4, 1], 0, [1, 2]), ([1, 4, 8], 2, [0, 1])] {
+            let side = memory(side.clone(), &loads.map(|loads| (loads, 0)));
+            assert_eq!(loops(&body(&[]), &side), [group(&[], &[family(main, &rest)])]);
+        }
     }
 
     #[test]

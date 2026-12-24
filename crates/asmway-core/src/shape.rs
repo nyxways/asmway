@@ -16,6 +16,12 @@ const PREHEADER_PATH: usize = 8;
 /// Loops with more blocks than this are not followed through a turn.
 const TURN_BLOCKS: usize = 512;
 
+/// How many compares of one block are held against each other.
+const BLOCK_COMPARES: usize = 64;
+
+/// A value with more symbols says too little to follow it.
+const VALUE_SYMBOLS: usize = 4;
+
 /// One shape for each loop, then the one of the instructions in no loop.
 #[must_use]
 pub fn shapes(image: &Image, cfg: &Cfg, loops: &[Loop], spills: &Spills) -> (Vec<Shape>, Shape) {
@@ -51,7 +57,122 @@ pub fn shapes(image: &Image, cfg: &Cfg, loops: &[Loop], spills: &Spills) -> (Vec
     });
     let of = |around, blocks: &[usize]| shape(image, cfg, around, blocks, spills, framed);
     let of_loops = loops.iter().zip(&own).map(|(one, blocks)| of(Some(one), blocks)).collect();
-    (of_loops, of(None, &free))
+    let mut outside = of(None, &free);
+    (outside.overlap_tests, outside.overlap_unsure) = overlap_tests(cfg, &free);
+    (of_loops, outside)
+}
+
+/// A value in a block: what each symbol is multiplied by, never 0, and a constant. A symbol below 64 is what the
+/// register of that number held when the block began; any other is a value of which nothing is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Value {
+    parts: BTreeMap<u64, i64>,
+    constant: i64,
+}
+
+impl Value {
+    fn symbol(symbol: u64) -> Self {
+        Self { parts: BTreeMap::from([(symbol, 1)]), constant: 0 }
+    }
+
+    fn add(&mut self, other: &Self, times: i64) {
+        self.constant = self.constant.wrapping_add(other.constant.wrapping_mul(times));
+        for (&symbol, &part) in &other.parts {
+            let sum = self.parts.entry(symbol).or_default();
+            *sum = sum.wrapping_add(part.wrapping_mul(times));
+            if *sum == 0 {
+                self.parts.remove(&symbol);
+            }
+        }
+    }
+
+    /// The symbol of a value that is one thing and a constant, as an address into an array is.
+    fn pointer(&self) -> Option<u64> {
+        let mut parts = self.parts.iter();
+        match (parts.next(), parts.next()) {
+            (Some((&symbol, 1)), None) => Some(symbol),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a value is one thing less another, as the distance between two addresses is.
+fn distance(value: &Value) -> bool {
+    let mut parts = value.parts.values().copied().collect::<Vec<i64>>();
+    parts.sort_unstable();
+    parts == [-1, 1]
+}
+
+fn held_in(held: &BTreeMap<Reg, Value>, reg: Reg) -> Value {
+    held.get(&reg).cloned().unwrap_or_else(|| Value::symbol(reg.0.into()))
+}
+
+/// Whether the two compares hold each of two addresses against the end of the other's range: `a` and `b + n`, `b` and
+/// `a + n`.
+fn crossed(first: &(Value, Value), second: &(Value, Value)) -> bool {
+    let ways = |(a, b): &(Value, Value)| [(a.clone(), b.clone()), (b.clone(), a.clone())];
+    ways(first).iter().any(|(start, end)| {
+        ways(second).iter().any(|(other, other_end)| {
+            let (Some(one), Some(two)) = (start.pointer(), other.pointer()) else { return false };
+            let mut length = end.clone();
+            length.add(other, -1);
+            let mut other_length = other_end.clone();
+            other_length.add(start, -1);
+            one != two
+                && length == other_length
+                && !length.parts.is_empty()
+                && !length.parts.contains_key(&one)
+                && !length.parts.contains_key(&two)
+        })
+    })
+}
+
+/// The addresses of the compares that test ranges for overlap. Both of a pair have to be in one block, which is so
+/// where the compiler joins the answers before it branches.
+///
+/// Also whether a distance is compared, which can be such a test written another way, or the test of a length.
+fn overlap_tests(cfg: &Cfg, blocks: &[usize]) -> (Vec<u64>, bool) {
+    let mut found = BTreeSet::new();
+    let mut unsure = false;
+    for &block in blocks {
+        let mut held: BTreeMap<Reg, Value> = BTreeMap::new();
+        let mut compares: Vec<(u64, (Value, Value))> = Vec::new();
+        for (index, insn) in (1_u64..).zip(cfg.insns_of(block)) {
+            let facts = &insn.facts;
+            if facts.class == Class::Compare && facts.mem.is_none() && facts.vectors_read.0 == 0 {
+                let mut read = (0..64).map(Reg).filter(|&reg| facts.reads.has(reg));
+                unsure |= read.clone().any(|reg| distance(&held_in(&held, reg)));
+                if let (Some(a), Some(b), None) = (read.next(), read.next(), read.next()) {
+                    let compare = (held_in(&held, a), held_in(&held, b));
+                    for (address, _) in compares.iter().filter(|(_, earlier)| crossed(earlier, &compare)) {
+                        found.extend([*address, insn.address]);
+                    }
+                    if compares.len() < BLOCK_COMPARES {
+                        compares.push((insn.address, compare));
+                    }
+                }
+            }
+            let set = facts.sets.map(|sum| {
+                let mut value = Value { parts: BTreeMap::new(), constant: sum.disp };
+                for (reg, times) in [(sum.base, 1), (sum.index, sum.scale)] {
+                    if let Some(reg) = reg {
+                        value.add(&held_in(&held, reg), times);
+                    }
+                }
+                (sum.to, value)
+            });
+            for reg in (0..64).map(Reg).filter(|&reg| facts.writes.has(reg)) {
+                let unknown = index.wrapping_mul(64).wrapping_add(reg.0.into());
+                held.insert(reg, Value::symbol(unknown));
+            }
+            if let Some((to, value)) = set
+                && value.parts.len() <= VALUE_SYMBOLS
+            {
+                held.insert(to, value);
+            }
+        }
+    }
+    (found.into_iter().collect(), unsure)
 }
 
 /// The shape of the blocks `own`: those of `around` that are in no inner loop, or those in no loop.
@@ -90,6 +211,9 @@ fn shape(image: &Image, cfg: &Cfg, around: Option<&Loop>, own: &[usize], spills:
             if around.is_some() && facts.class == Class::Shuffle {
                 shape.shuffles.push(insn.address);
             }
+            if around.is_some() && facts.class == Class::Convert && facts.packed == 0 {
+                shape.conversions.push(insn.address);
+            }
             match insn.flow {
                 Flow::Call(target) => shape.calls.push(callee(image, insn.address, target)),
                 Flow::TailCall(Some(target)) | Flow::TailBranch(target) if around.is_none() => {
@@ -125,6 +249,8 @@ fn shape(image: &Image, cfg: &Cfg, around: Option<&Loop>, own: &[usize], spills:
             }
             if !spill_store && !spill_load {
                 accesses.extend(Access::of(turn.as_ref(), index, mem, facts));
+                shape.any_step |= mem.read
+                    && turn.as_ref().is_some_and(|t| t.address(index).is_some_and(|sum| t.grows_by_a_register(sum)));
             }
         }
         let check = check(image, cfg, here);
@@ -142,6 +268,7 @@ fn shape(image: &Image, cfg: &Cfg, around: Option<&Loop>, own: &[usize], spills:
     if let Some(one) = around {
         shape.branches_passed = most_passed(cfg, one, &shape.branches);
         shape.shuffles_passed = most_passed(cfg, one, &shape.shuffles);
+        shape.conversions_passed = most_passed(cfg, one, &shape.conversions);
         shape.stride = stride(&accesses);
         shape.copies = copies(&accesses, shape.stride, &work);
     }
@@ -555,6 +682,77 @@ mod tests {
         let with = cfg(vec![(body, vec![0, 1], false), (vec![frame], vec![], false)]);
         let (loops, _) = shapes(&Image::default(), &with, &lone_loop, &Spills::default());
         assert_eq!(loops[0].fixed_loads, [0]);
+    }
+
+    #[test]
+    fn scalar_conversions_are_those_in_loops() {
+        let mut vector = plain(Class::Convert);
+        vector.facts.packed = 16;
+        let body = vec![plain(Class::Convert), vector, jump_back()];
+        let cfg = cfg(vec![(body, vec![0, 1], false), (vec![plain(Class::Convert)], vec![], false)]);
+        let (loops, outside) = shapes(&Image::default(), &cfg, &[lone(0, vec![0])], &Spills::default());
+        assert_eq!(loops[0].conversions, [0]);
+        assert_eq!(loops[0].conversions_passed, 1);
+        assert!(outside.conversions.is_empty());
+    }
+
+    /// `end = start + 4 * rcx`
+    fn end(to: u8, start: u8) -> Insn {
+        let mut one = plain(Class::IntAdd);
+        one.facts.writes.add(Reg(to));
+        one.facts.sets = Some(Sum { to: Reg(to), base: Some(Reg(start)), index: Some(RCX), scale: 4, disp: 0 });
+        one
+    }
+
+    fn compare(a: u8, b: u8) -> Insn {
+        let mut one = plain(Class::Compare);
+        one.facts.reads.add(Reg(a));
+        one.facts.reads.add(Reg(b));
+        one
+    }
+
+    fn tests_of(insns: Vec<Insn>) -> Vec<u64> {
+        let cfg = cfg(vec![(insns, vec![], false)]);
+        shapes(&Image::default(), &cfg, &[], &Spills::default()).1.overlap_tests
+    }
+
+    #[test]
+    fn two_crossed_compares_test_for_overlap() {
+        // r8 = r10 + 4 rcx, r9 = r11 + 4 rcx; r10 against r9, r11 against r8.
+        assert_eq!(tests_of(vec![end(8, 10), end(9, 11), compare(10, 9), compare(11, 8)]), [2, 3]);
+    }
+
+    #[test]
+    fn a_compared_distance_may_be_an_overlap_test() {
+        let unsure = |insns| {
+            let cfg = cfg(vec![(insns, vec![], false)]);
+            shapes(&Image::default(), &cfg, &[], &Spills::default()).1.overlap_unsure
+        };
+        // r8 = r10 - r11; r8 against a constant.
+        let mut less = plain(Class::IntAdd);
+        less.facts.writes.add(Reg(8));
+        less.facts.sets = Some(Sum { to: Reg(8), base: Some(Reg(10)), index: Some(Reg(11)), scale: -1, disp: 0 });
+        let mut limit = plain(Class::Compare);
+        limit.facts.reads.add(Reg(8));
+        assert!(unsure(vec![less, limit.clone()]));
+        assert!(!unsure(vec![limit]));
+        assert!(!unsure(vec![end(8, 10), end(9, 11), compare(10, 9), compare(11, 8)]));
+    }
+
+    #[test]
+    fn other_compares_are_no_overlap_test() {
+        // A pointer against its own end, twice.
+        assert!(tests_of(vec![end(8, 10), compare(10, 8), compare(8, 10)]).is_empty());
+        // One half of a test.
+        assert!(tests_of(vec![end(8, 11), compare(10, 8)]).is_empty());
+        // Two counts against one limit.
+        assert!(tests_of(vec![compare(10, 9), compare(11, 9)]).is_empty());
+        // The same compare again.
+        assert!(tests_of(vec![compare(10, 9), compare(10, 9)]).is_empty());
+        // An end that was written over since.
+        let mut load = plain(Class::Move);
+        load.facts.writes.add(Reg(8));
+        assert!(tests_of(vec![end(8, 10), end(9, 11), compare(10, 9), load, compare(11, 8)]).is_empty());
     }
 
     #[test]
