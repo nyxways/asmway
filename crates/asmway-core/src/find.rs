@@ -1,10 +1,420 @@
 //! What changed between two bodies of one function.
 
-use crate::model::{Body, Finding, LoopGroup};
+use std::collections::BTreeMap;
+
+use crate::model::{Basis, Body, Change, CheckKind, Finding, LoopFamily, LoopGroup, Place, Shape};
+use crate::names;
+
+/// What is counted and compared between the two sides of a place.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Item {
+    Check(CheckKind),
+    /// By `names::key`, so that two builds agree.
+    Call(Option<String>),
+    Division,
+    Spill,
+    FixedStore,
+    EarlyExit,
+}
+
+/// One side of a comparison.
+#[derive(Debug, Default)]
+struct Tally {
+    count: u32,
+    at: Vec<u64>,
+    /// Raw name of what is called, for calls.
+    name: Option<String>,
+}
+
+type Items = BTreeMap<Item, Tally>;
 
 /// Sorted by place, then change.
 #[must_use]
 pub fn findings(old: &Body, new: &Body, groups: &[LoopGroup]) -> Vec<Finding> {
-    let _ = (old, new, groups);
-    Vec::new()
+    let mut found = Vec::new();
+    for group in groups {
+        compare_group(old, new, group, &mut found);
+    }
+    compare(Place::Outside, outside_items(&old.outside), outside_items(&new.outside), &mut found);
+    // Stable, so that equal ones stay in the order of the groups.
+    found.sort_by(|a, b| (a.place, &a.change).cmp(&(b.place, &b.change)));
+    found
+}
+
+fn compare_group(old: &Body, new: &Body, group: &LoopGroup, found: &mut Vec<Finding>) {
+    let old_mains = mains(&group.old);
+    let new_mains = mains(&group.new);
+    let old_loops = at_headers(saturate(group.old.len()), old, &old_mains);
+    let new_loops = at_headers(saturate(group.new.len()), new, &new_mains);
+    if group.old.is_empty() || group.new.is_empty() {
+        push(Place::Main, Change::Loops, old_loops, new_loops, found);
+        return;
+    }
+
+    compare(Place::Main, loop_items(old, &old_mains, true), loop_items(new, &new_mains, true), found);
+
+    let old_rests = rests(&group.old);
+    let new_rests = rests(&group.new);
+    let mut was = loop_items(old, &old_rests, false);
+    let mut now = loop_items(new, &new_rests, false);
+    // A rest loop that appeared or went away brings or takes its content with it; only its checks still matter.
+    if old_rests.is_empty() || new_rests.is_empty() {
+        was.retain(|item, _| matches!(item, Item::Check(_)));
+        now.retain(|item, _| matches!(item, Item::Check(_)));
+    }
+    compare(Place::Rest, was, now, found);
+
+    let old_width = widest(old, &old_mains, |shape| u32::from(shape.packed));
+    let new_width = widest(new, &new_mains, |shape| u32::from(shape.packed));
+    if old_width != new_width {
+        let was = at_headers(old_width, old, &old_mains);
+        let now = at_headers(new_width, new, &new_mains);
+        push(Place::Main, Change::Vector, was, now, found);
+    } else {
+        // A loop that became vectorized is always unrolled too, so this is only news at the same width.
+        let was = at_headers(widest(old, &old_mains, |shape| shape.copies.max(1)), old, &old_mains);
+        let now = at_headers(widest(new, &new_mains, |shape| shape.copies.max(1)), new, &new_mains);
+        push(Place::Main, Change::Unrolled, was, now, found);
+    }
+    push(Place::Main, Change::Loops, old_loops, new_loops, found);
+}
+
+fn mains(families: &[LoopFamily]) -> Vec<usize> {
+    families.iter().map(|family| family.main).collect()
+}
+
+fn rests(families: &[LoopFamily]) -> Vec<usize> {
+    families.iter().flat_map(|family| family.rest.iter().copied()).collect()
+}
+
+/// A count that belongs to whole loops, named by where each of them starts.
+fn at_headers(count: u32, body: &Body, loops: &[usize]) -> Tally {
+    let at = loops
+        .iter()
+        .filter_map(|&at| body.loops.get(at))
+        .filter_map(|found| body.cfg.insns_of(found.header).first())
+        .map(|insn| insn.address)
+        .collect();
+    Tally { count, at, name: None }
+}
+
+fn widest(body: &Body, loops: &[usize], of: impl Fn(&Shape) -> u32) -> u32 {
+    loops.iter().filter_map(|&at| body.shapes.get(at)).map(of).max().unwrap_or(0)
+}
+
+fn loop_items(body: &Body, loops: &[usize], main: bool) -> Items {
+    let mut items = Items::new();
+    for &at in loops {
+        let Some(shape) = body.shapes.get(at) else { continue };
+        add_repeated(shape, &mut items);
+
+        let spills = items.entry(Item::Spill).or_default();
+        spills.count = spills.count.saturating_add(saturate(shape.spill_loads.len()));
+        spills.count = spills.count.saturating_add(saturate(shape.spill_stores.len()));
+        spills.at.extend(shape.spill_loads.iter().chain(&shape.spill_stores));
+
+        // With several entries, which exit is the ordinary one is not known.
+        if main && body.loops.get(at).is_some_and(|found| found.other_entries.is_empty()) {
+            let exits = items.entry(Item::EarlyExit).or_default();
+            exits.count = exits.count.saturating_add(saturate(shape.exits.len().saturating_sub(1)));
+            // Which of them ends the loop is not known either, so all are named.
+            exits.at.extend(&shape.exits);
+        }
+    }
+    items
+}
+
+fn outside_items(shape: &Shape) -> Items {
+    let mut items = Items::new();
+    add_repeated(shape, &mut items);
+    items.retain(|item, _| matches!(item, Item::Check(_) | Item::Call(_)));
+    items
+}
+
+/// Adds what an unrolled loop has once in each copy, counted as in one turn of the source loop.
+fn add_repeated(shape: &Shape, items: &mut Items) {
+    let mut here = Items::new();
+    for check in &shape.checks {
+        here.entry(Item::Check(check.kind)).or_default().at.push(check.address);
+    }
+    for call in &shape.calls {
+        let tally = here.entry(Item::Call(call.name.as_deref().map(names::key))).or_default();
+        tally.at.push(call.address);
+        if tally.name.is_none() {
+            tally.name.clone_from(&call.name);
+        }
+    }
+    for &address in &shape.divisions {
+        here.entry(Item::Division).or_default().at.push(address);
+    }
+    for &address in &shape.fixed_stores {
+        here.entry(Item::FixedStore).or_default().at.push(address);
+    }
+
+    let copies = usize::try_from(shape.copies).unwrap_or(usize::MAX).max(1);
+    for (item, tally) in here {
+        let total = items.entry(item).or_default();
+        total.count = total.count.saturating_add(saturate(tally.at.len().div_ceil(copies)));
+        total.at.extend(tally.at);
+        if total.name.is_none() {
+            total.name = tally.name;
+        }
+    }
+}
+
+fn compare(place: Place, mut old: Items, mut new: Items, found: &mut Vec<Finding>) {
+    let mut items: Vec<Item> = old.keys().chain(new.keys()).cloned().collect();
+    items.sort();
+    items.dedup();
+    for item in items {
+        let was = old.remove(&item).unwrap_or_default();
+        let now = new.remove(&item).unwrap_or_default();
+        let change = match item {
+            Item::Check(kind) => Change::Check(kind),
+            Item::Call(_) => Change::Call(now.name.clone().or_else(|| was.name.clone())),
+            Item::Division => Change::Division,
+            Item::Spill => Change::Spill,
+            Item::FixedStore => Change::FixedStore,
+            Item::EarlyExit => Change::EarlyExit,
+        };
+        push(place, change, was, now, found);
+    }
+}
+
+fn push(place: Place, change: Change, mut old: Tally, mut new: Tally, found: &mut Vec<Finding>) {
+    if old.count == new.count {
+        return;
+    }
+    let basis = match change {
+        Change::Spill | Change::Unrolled | Change::Loops => Basis::Inferred,
+        Change::Check(_)
+        | Change::Call(_)
+        | Change::Division
+        | Change::FixedStore
+        | Change::EarlyExit
+        | Change::Vector => Basis::Read,
+    };
+    old.at.sort_unstable();
+    new.at.sort_unstable();
+    found.push(Finding { change, place, old: old.count, new: new.count, old_at: old.at, new_at: new.at, basis });
+}
+
+fn saturate(count: usize) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Block, Callee, Cfg, Check, Class, Facts, Flow, Insn, Loop, RegSet};
+
+    /// Loop `i` is one block with one instruction, at `0x100 * (i + 1)`.
+    fn body(shapes: Vec<Shape>, outside: Shape) -> Body {
+        let mut cfg = Cfg::default();
+        let mut loops = Vec::new();
+        for (i, address) in (0..shapes.len()).zip((0x100u64..).step_by(0x100)) {
+            let facts = Facts {
+                class: Class::Other,
+                packed: 0,
+                mem: None,
+                reads: RegSet::default(),
+                writes: RegSet::default(),
+                step: None,
+                frame_address: None,
+                sp_change: 0,
+            };
+            cfg.insns.push(Insn { address, len: 1, flow: Flow::Next, facts });
+            cfg.blocks.push(Block { first: i, end: i + 1, next: Vec::new(), before: Vec::new(), never_returns: false });
+            loops.push(Loop { header: i, blocks: vec![i], parent: None, other_entries: Vec::new() });
+        }
+        Body { cfg, loops, shapes, outside }
+    }
+
+    fn shape() -> Shape {
+        Shape { copies: 1, exits: vec![1], ..Shape::default() }
+    }
+
+    fn family(main: usize, rest: &[usize]) -> LoopFamily {
+        LoopFamily { main, rest: rest.to_vec() }
+    }
+
+    fn group(old: Vec<LoopFamily>, new: Vec<LoopFamily>) -> Vec<LoopGroup> {
+        vec![LoopGroup { old, new }]
+    }
+
+    fn single() -> Vec<LoopGroup> {
+        group(vec![family(0, &[])], vec![family(0, &[])])
+    }
+
+    fn checks(kind: CheckKind, addresses: &[u64]) -> Vec<Check> {
+        addresses.iter().map(|&address| Check { address, kind, name: None }).collect()
+    }
+
+    fn calls(name: &str, addresses: &[u64]) -> Vec<Callee> {
+        addresses.iter().map(|&address| Callee { address, target: None, name: Some(name.to_owned()) }).collect()
+    }
+
+    fn finding(change: Change, place: Place, old: (u32, &[u64]), new: (u32, &[u64]), basis: Basis) -> Finding {
+        Finding { change, place, old: old.0, new: new.0, old_at: old.1.to_vec(), new_at: new.1.to_vec(), basis }
+    }
+
+    #[test]
+    fn equal_bodies_give_nothing() {
+        let full = Shape {
+            packed: 32,
+            copies: 4,
+            checks: checks(CheckKind::Bounds, &[3, 4]),
+            calls: calls("f", &[5]),
+            divisions: vec![6],
+            spill_loads: vec![7],
+            fixed_stores: vec![8],
+            exits: vec![9, 10],
+            ..Shape::default()
+        };
+        let one = body(vec![full.clone(), full.clone()], full);
+        let groups = group(vec![family(0, &[1])], vec![family(0, &[1])]);
+        assert_eq!(findings(&one, &one, &groups), []);
+    }
+
+    #[test]
+    fn an_unrolled_check_counts_once() {
+        let old = Shape { checks: checks(CheckKind::Bounds, &[1]), packed: 16, ..shape() };
+        let new = Shape { checks: checks(CheckKind::Bounds, &[1, 2, 3]), packed: 16, copies: 4, ..shape() };
+        let found = findings(&body(vec![old], shape()), &body(vec![new], shape()), &single());
+        assert_eq!(found, [finding(Change::Unrolled, Place::Main, (1, &[0x100]), (4, &[0x100]), Basis::Inferred)]);
+    }
+
+    #[test]
+    fn a_rest_loop_that_appears_is_not_reported() {
+        let new_rest = Shape {
+            packed: 16,
+            copies: 2,
+            calls: calls("f", &[1]),
+            divisions: vec![2],
+            spill_stores: vec![3],
+            fixed_stores: vec![4],
+            exits: vec![5, 6],
+            ..Shape::default()
+        };
+        let groups = group(vec![family(0, &[])], vec![family(0, &[1])]);
+        let found = findings(&body(vec![shape()], shape()), &body(vec![shape(), new_rest], shape()), &groups);
+        assert_eq!(found, []);
+    }
+
+    #[test]
+    fn a_check_of_a_rest_loop_that_went_is_gone() {
+        let rest = Shape { checks: checks(CheckKind::Bounds, &[9, 8]), ..shape() };
+        let groups = group(vec![family(0, &[1])], vec![family(0, &[])]);
+        let found = findings(&body(vec![shape(), rest], shape()), &body(vec![shape()], shape()), &groups);
+        let gone = finding(Change::Check(CheckKind::Bounds), Place::Rest, (2, &[8, 9]), (0, &[]), Basis::Read);
+        assert_eq!(found, [gone]);
+    }
+
+    #[test]
+    fn each_place_that_changed_is_reported() {
+        let old = Shape { calls: calls("f", &[1]), divisions: vec![2], fixed_stores: vec![3], ..shape() };
+        let rest = Shape { divisions: vec![4], ..shape() };
+        let groups = group(vec![family(0, &[1])], vec![family(0, &[1])]);
+        let found = findings(&body(vec![old, shape()], shape()), &body(vec![shape(), rest], shape()), &groups);
+        let call = Change::Call(Some("f".to_owned()));
+        assert_eq!(
+            found,
+            [
+                finding(call, Place::Main, (1, &[1]), (0, &[]), Basis::Read),
+                finding(Change::Division, Place::Main, (1, &[2]), (0, &[]), Basis::Read),
+                finding(Change::FixedStore, Place::Main, (1, &[3]), (0, &[]), Basis::Read),
+                finding(Change::Division, Place::Rest, (0, &[]), (1, &[4]), Basis::Read),
+            ]
+        );
+    }
+
+    #[test]
+    fn spills_are_summed_and_not_normalized() {
+        let old = Shape { spill_loads: vec![5, 6], spill_stores: vec![4], copies: 2, ..shape() };
+        let new = Shape { copies: 2, ..shape() };
+        let found = findings(&body(vec![old], shape()), &body(vec![new], shape()), &single());
+        assert_eq!(found, [finding(Change::Spill, Place::Main, (3, &[4, 5, 6]), (0, &[]), Basis::Inferred)]);
+    }
+
+    #[test]
+    fn an_early_exit_is_an_exit_beyond_the_first() {
+        let old = body(vec![Shape { exits: vec![1, 2], ..shape() }], shape());
+        let new = body(vec![shape()], shape());
+        let gone = finding(Change::EarlyExit, Place::Main, (1, &[1, 2]), (0, &[1]), Basis::Read);
+        assert_eq!(findings(&old, &new, &single()), [gone]);
+
+        let mut entered_twice = old;
+        for found in &mut entered_twice.loops {
+            found.other_entries = vec![1];
+        }
+        assert_eq!(findings(&entered_twice, &new, &single()), []);
+    }
+
+    #[test]
+    fn a_vectorized_loop_is_not_also_unrolled() {
+        let new = Shape { packed: 32, copies: 4, ..shape() };
+        let found = findings(&body(vec![shape()], shape()), &body(vec![new], shape()), &single());
+        assert_eq!(found, [finding(Change::Vector, Place::Main, (0, &[0x100]), (32, &[0x100]), Basis::Read)]);
+    }
+
+    #[test]
+    fn a_split_loop_changes_the_number_of_loops() {
+        let groups = group(vec![family(0, &[])], vec![family(0, &[]), family(1, &[])]);
+        let found = findings(&body(vec![shape()], shape()), &body(vec![shape(), shape()], shape()), &groups);
+        let split = finding(Change::Loops, Place::Main, (1, &[0x100]), (2, &[0x100, 0x200]), Basis::Inferred);
+        assert_eq!(found, [split]);
+    }
+
+    #[test]
+    fn a_group_of_one_side_says_only_that() {
+        let full = Shape { packed: 32, checks: checks(CheckKind::Bounds, &[1]), spill_loads: vec![2], ..shape() };
+        let groups = group(vec![family(0, &[])], Vec::new());
+        let found = findings(&body(vec![full], shape()), &body(Vec::new(), shape()), &groups);
+        assert_eq!(found, [finding(Change::Loops, Place::Main, (1, &[0x100]), (0, &[]), Basis::Inferred)]);
+    }
+
+    #[test]
+    fn outside_the_loops_only_checks_and_calls_count() {
+        let old = Shape { checks: checks(CheckKind::Bounds, &[1]), divisions: vec![2], ..shape() };
+        let new = Shape {
+            checks: checks(CheckKind::Slice, &[3]),
+            calls: calls("alloc", &[4]),
+            spill_stores: vec![5],
+            fixed_stores: vec![6],
+            ..shape()
+        };
+        let found = findings(&body(Vec::new(), old), &body(Vec::new(), new), &[]);
+        assert_eq!(
+            found,
+            [
+                finding(Change::Check(CheckKind::Bounds), Place::Outside, (1, &[1]), (0, &[]), Basis::Read),
+                finding(Change::Check(CheckKind::Slice), Place::Outside, (0, &[]), (1, &[3]), Basis::Read),
+                finding(Change::Call(Some("alloc".to_owned())), Place::Outside, (0, &[]), (1, &[4]), Basis::Read),
+            ]
+        );
+    }
+
+    #[test]
+    fn equal_findings_of_groups_stay_apart_and_in_order() {
+        let old = Shape { divisions: vec![1], ..shape() };
+        let other = Shape { divisions: vec![2], ..shape() };
+        let groups = [
+            LoopGroup { old: vec![family(1, &[])], new: vec![family(1, &[])] },
+            LoopGroup { old: vec![family(0, &[])], new: vec![family(0, &[])] },
+        ];
+        let found = findings(&body(vec![old, other], shape()), &body(vec![shape(), shape()], shape()), &groups);
+        assert_eq!(
+            found,
+            [
+                finding(Change::Division, Place::Main, (1, &[2]), (0, &[]), Basis::Read),
+                finding(Change::Division, Place::Main, (1, &[1]), (0, &[]), Basis::Read),
+            ]
+        );
+    }
+
+    #[test]
+    fn indices_that_name_nothing_are_skipped() {
+        let groups = group(vec![family(7, &[8])], vec![family(9, &[])]);
+        assert_eq!(findings(&Body::default(), &Body::default(), &groups), []);
+    }
 }
