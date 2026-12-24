@@ -9,7 +9,7 @@ use crate::run::cycles::grouped;
 use crate::{describe, diff, names};
 
 /// With fewer samples, a difference between two shares is mostly chance.
-const FEW: u128 = 100;
+pub(super) const FEW: u128 = 100;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Samples {
@@ -35,6 +35,19 @@ pub fn text(image: &Image, samples: &Samples, limit: usize) -> String {
     if total < FEW {
         out.push_str("Too few samples to compare.\n");
     }
+    listing(&mut out, image, samples, limit, &|count| percent(count, total));
+    out
+}
+
+/// The functions, their loops and the other modules. `column` writes what stands before each name.
+pub(super) fn listing(
+    out: &mut String,
+    image: &Image,
+    samples: &Samples,
+    limit: usize,
+    column: &dyn Fn(u128) -> String,
+) {
+    let total = total(samples);
     let counts_enough = |count: u128| count.saturating_mul(100) >= total;
 
     let mut functions: Vec<_> = by_function(image, samples).into_iter().filter(|(_, hits)| hits.count > 0).collect();
@@ -54,18 +67,17 @@ pub fn text(image: &Image, samples: &Samples, limit: usize) -> String {
     for (index, hits) in functions.into_iter().take(limit) {
         let function = index.and_then(|i| image.functions.get(i));
         let name = function.map_or_else(|| "(no function)".to_owned(), shown);
-        let _ = writeln!(out, "{}  {name}", percent(hits.count, total));
+        let _ = writeln!(out, "{}  {name}", column(hits.count));
         if let Some(function) = function {
-            loops(&mut out, &diff::body(image, function), &hits.at, total);
+            loops(out, &diff::body(image, function), &hits.at, total, column);
         }
     }
     if !modules.is_empty() {
         out.push_str("Other modules:\n");
         for (name, count) in modules {
-            let _ = writeln!(out, "{}  {name}", percent(u128::from(*count), total));
+            let _ = writeln!(out, "{}  {name}", column(u128::from(*count)));
         }
     }
-    out
 }
 
 /// The share of all samples, from 0 to 1, that are in the functions whose display name contains `name`.
@@ -85,7 +97,7 @@ pub fn share(image: &Image, samples: &Samples, name: &str) -> f64 {
     inside as f64 / total as f64
 }
 
-fn total(samples: &Samples) -> u128 {
+pub(super) fn total(samples: &Samples) -> u128 {
     samples.at.values().chain(samples.elsewhere.values()).fold(0, |sum, &n| sum.saturating_add(u128::from(n)))
 }
 
@@ -115,14 +127,14 @@ fn shown(function: &Function) -> String {
     function.name.as_deref().map_or_else(|| format!("{:#x}", function.address), names::display)
 }
 
-fn percent(count: u128, total: u128) -> String {
+pub(super) fn percent(count: u128, total: u128) -> String {
     let total = total.max(1);
     let tenths = count.saturating_mul(1000).saturating_add(total / 2) / total;
     format!("{:>3}.{} %", tenths / 10, tenths % 10)
 }
 
 /// The loops that hold 1 % of all samples or more, those of inner loops included. The share shown is the loop's own.
-fn loops(out: &mut String, body: &Body, at: &[(u64, u64)], total: u128) {
+fn loops(out: &mut String, body: &Body, at: &[(u64, u64)], total: u128, column: &dyn Fn(u128) -> String) {
     let cfg = &body.cfg;
     // Larger loops first, so that the innermost one is written last.
     let mut by_size: Vec<_> = body.loops.iter().enumerate().collect();
@@ -180,18 +192,18 @@ fn loops(out: &mut String, body: &Body, at: &[(u64, u64)], total: u128) {
         let words = describe::shape(shape);
         let colon = if words.is_empty() { "" } else { ": " };
         let indent = depth.saturating_add(1).saturating_mul(2);
-        let _ = writeln!(out, "{:indent$}{}  loop at {header:#x}{colon}{words}", "", percent(own, total));
+        let _ = writeln!(out, "{:indent$}{}  loop at {header:#x}{colon}{words}", "", column(own));
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::model::Segment;
     use iced_x86::code_asm::*;
 
     /// `kernel` at 0x1000 with a loop at 0x1002 and padding after its end, then `other` at 0x1010.
-    fn image() -> Image {
+    pub(in crate::run) fn image() -> Image {
         let mut a = CodeAssembler::new(64).unwrap();
         let mut top = a.create_label();
         a.xor(eax, eax).unwrap();
@@ -211,7 +223,7 @@ mod tests {
         }
     }
 
-    fn samples(at: &[(u64, u64)], elsewhere: &[(&str, u64)]) -> Samples {
+    pub(in crate::run) fn samples(at: &[(u64, u64)], elsewhere: &[(&str, u64)]) -> Samples {
         Samples {
             at: at.iter().copied().collect(),
             elsewhere: elsewhere.iter().map(|&(name, n)| (name.to_owned(), n)).collect(),

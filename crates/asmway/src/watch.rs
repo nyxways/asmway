@@ -7,10 +7,11 @@ use std::time::Duration;
 use asmway_core::diff;
 use asmway_core::model::Arch;
 use asmway_core::run::cache::{Caches, Level};
+use asmway_core::run::counters::{Counted, Event};
 use asmway_core::run::profile::Samples;
 use asmway_core::run::trace::Moment;
-use asmway_core::run::{cache as caches, cycles as counts, profile as places, trace as paths};
-use asmway_watch::{CacheLevel, Program, WatchError};
+use asmway_core::run::{cache as caches, counters as events, cycles as counts, profile as places, trace as paths};
+use asmway_watch::{CacheLevel, Module, Program, WatchError};
 
 use crate::args::{Args, parse};
 use crate::files::{Build, function, open};
@@ -36,6 +37,8 @@ fn explain(error: &WatchError) -> String {
         WatchError::System => "programs can only be watched on Windows so far".to_owned(),
         WatchError::Failed(what, code) => format!("could not {what}: error {code}"),
         WatchError::NotReached => "the program ended without calling the function".to_owned(),
+        WatchError::NotAllowed => "this account may not profile the system".to_owned(),
+        WatchError::NoCounters => "this machine does not count them".to_owned(),
     }
 }
 
@@ -43,25 +46,62 @@ fn file_name(path: &Path) -> String {
     path.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
-pub(crate) fn profile(args: &[String]) -> Result<String, String> {
-    let args = parse(args, &[], &[])?;
-    let [path] = args.plain.as_slice() else { return Err("asmway profile needs a program".to_owned()) };
-    let Build { image, .. } = open(path)?;
-    let run = asmway_watch::sample(&program(path, &args), INTERVAL).map_err(|e| explain(&e))?;
-    let own = file_name(Path::new(path));
+/// The hits by address of the image where they are in the module `own`, and by module elsewhere.
+fn placed(hits: &[u64], modules: &[Module], own: &str, image_base: u64) -> Samples {
     let mut samples = Samples::default();
-    for &hit in &run.hits {
-        let module = run.modules.iter().find(|m| hit.checked_sub(m.base).is_some_and(|offset| offset < m.size));
+    for &hit in hits {
+        let module = modules.iter().find(|m| hit.checked_sub(m.base).is_some_and(|offset| offset < m.size));
         let count = match module {
-            Some(m) if file_name(&m.path).eq_ignore_ascii_case(&own) => {
-                samples.at.entry((hit - m.base).wrapping_add(image.base)).or_default()
+            Some(m) if file_name(&m.path).eq_ignore_ascii_case(own) => {
+                samples.at.entry((hit - m.base).wrapping_add(image_base)).or_default()
             }
             Some(m) => samples.elsewhere.entry(file_name(&m.path)).or_default(),
             None => samples.elsewhere.entry("no module".to_owned()).or_default(),
         };
         *count += 1;
     }
-    Ok(places::text(&image, &samples, FUNCTIONS))
+    samples
+}
+
+fn counters_left_out(error: &WatchError) -> String {
+    format!("cache and branch misses left out: {}\n", explain(error))
+}
+
+pub(crate) fn profile(args: &[String]) -> Result<String, String> {
+    let args = parse(args, &["--counters"], &[])?;
+    let [path] = args.plain.as_slice() else { return Err("asmway profile needs a program".to_owned()) };
+    let Build { image, .. } = open(path)?;
+    let program = program(path, &args);
+    let (run, counted) = if args.has("--counters") {
+        let (run, counted) = asmway_watch::sample_counted(&program, INTERVAL).map_err(|e| explain(&e))?;
+        (run, Some(counted))
+    } else {
+        (asmway_watch::sample(&program, INTERVAL).map_err(|e| explain(&e))?, None)
+    };
+    let own = file_name(Path::new(path));
+    let placed = |hits: &[u64]| placed(hits, &run.modules, &own, image.base);
+    let mut out = places::text(&image, &placed(&run.hits), FUNCTIONS);
+    match counted {
+        None => {}
+        Some(Err(error)) => out.push_str(&counters_left_out(&error)),
+        Some(Ok(counters)) => {
+            let counted: Vec<Counted> = counters
+                .into_iter()
+                .map(|counter| Counted {
+                    event: match counter.event {
+                        asmway_watch::Event::CacheMisses => Event::CacheMisses,
+                        asmway_watch::Event::BranchMispredictions => Event::BranchMispredictions,
+                    },
+                    interval: counter.interval,
+                    hits: placed(&counter.hits),
+                    lost: counter.lost,
+                })
+                .collect();
+            out.push('\n');
+            out.push_str(&events::text(&image, &counted, FUNCTIONS));
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn cycles(args: &[String]) -> Result<String, String> {
@@ -145,6 +185,27 @@ mod tests {
         let levels = vec![Level { bytes: 128 << 10, ways: 8 }, LEVELS[1], Level { bytes: 8 << 20, ways: 16 }];
         assert_eq!(model(&found), Caches { line: 128, levels });
         assert_eq!(model(&[]), Caches { line: 64, levels: LEVELS.to_vec() });
+    }
+
+    #[test]
+    fn hits_by_module() {
+        let module = |path: &str, base, size| Module { path: PathBuf::from(path), base, size };
+        let modules = [module("dir/App.exe", 0x5000, 0x100), module("dir/other.dll", 0x9000, 0x100)];
+        let samples = placed(&[0x5010, 0x5010, 0x50ff, 0x9000, 0x5100, 0], &modules, "app.exe", 0x1000);
+        assert_eq!(samples.at, [(0x1010, 2), (0x10ff, 1)].into());
+        assert_eq!(samples.elsewhere, [("no module".to_owned(), 2), ("other.dll".to_owned(), 1)].into());
+    }
+
+    #[test]
+    fn why_the_counters_are_left_out() {
+        assert_eq!(
+            counters_left_out(&WatchError::NotAllowed),
+            "cache and branch misses left out: this account may not profile the system\n"
+        );
+        assert_eq!(
+            counters_left_out(&WatchError::NoCounters),
+            "cache and branch misses left out: this machine does not count them\n"
+        );
     }
 
     #[test]

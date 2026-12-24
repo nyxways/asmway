@@ -66,6 +66,8 @@ Where the time of a run goes:
 asmway profile app.exe -- input.bin
 ```
 
+`--counters` adds estimated cache misses and branch mispredictions for each function and loop, where the account may profile the system and the machine counts them. A hit lands some instructions after the one that missed (skid).
+
 Whether a change made it faster:
 
 ```sh

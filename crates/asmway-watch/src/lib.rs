@@ -1,4 +1,4 @@
-//! Starts a program and watches it, without administrator rights.
+//! Starts a program and watches it. Only the hardware counters need more rights than the program itself.
 
 #[cfg(windows)]
 mod windows;
@@ -21,6 +21,28 @@ pub enum WatchError {
     Failed(&'static str, u32),
     /// The program ended before the call that was asked for.
     NotReached,
+    /// The account lacks the right to profile the system.
+    NotAllowed,
+    /// The machine offers none of the events, as in many virtual machines.
+    NoCounters,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    CacheMisses,
+    BranchMispredictions,
+}
+
+/// Where the processor was at every so many events of one kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Counter {
+    pub event: Event,
+    /// Events between two hits.
+    pub interval: u64,
+    /// Addresses in the program's process, as `Sampled::hits`.
+    pub hits: Vec<u64>,
+    /// Hits that the system lost.
+    pub lost: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +95,24 @@ pub struct Traced {
 pub fn sample(program: &Program, interval: Duration) -> Result<Sampled, WatchError> {
     #[cfg(windows)]
     return windows::sample::sample(program, interval);
+    #[cfg(not(windows))]
+    {
+        let _ = (program, interval);
+        Err(WatchError::System)
+    }
+}
+
+/// Runs the program to its end once, sampled as `sample` does, and counts cache misses and branch misses on the way.
+/// The inner error says why nothing was counted.
+///
+/// # Errors
+/// When the program cannot be started or watched.
+pub fn sample_counted(
+    program: &Program,
+    interval: Duration,
+) -> Result<(Sampled, Result<Vec<Counter>, WatchError>), WatchError> {
+    #[cfg(windows)]
+    return windows::sample::sample_counted(program, interval);
     #[cfg(not(windows))]
     {
         let _ = (program, interval);

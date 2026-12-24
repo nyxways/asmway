@@ -18,9 +18,9 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemCpuSetInformation;
 use windows_sys::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED, CreateProcessW, GetCurrentProcess, GetProcessAffinityMask, INFINITE,
-    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, SetProcessAffinityMask, TerminateProcess,
-    WaitForSingleObject,
+    ABOVE_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED, CreateProcessW, GetCurrentProcess, GetProcessAffinityMask,
+    GetProcessId, GetThreadId, INFINITE, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW,
+    SetProcessAffinityMask, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::core::BOOL;
 
@@ -131,6 +131,16 @@ impl Process {
 
     pub(super) fn raw(&self) -> HANDLE {
         self.handle.raw()
+    }
+
+    pub(super) fn id(&self) -> u32 {
+        // SAFETY: the handle is open.
+        unsafe { GetProcessId(self.handle.raw()) }
+    }
+
+    pub(super) fn main_thread_id(&self) -> u32 {
+        // SAFETY: the handle is open.
+        unsafe { GetThreadId(self.main_thread.raw()) }
     }
 
     pub(super) fn resume(&self) -> Result<(), WatchError> {

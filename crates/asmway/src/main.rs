@@ -16,7 +16,7 @@ usage:
   asmway why <file> <function> <offset>
   asmway export <file> <folder>
   asmway passes <symbol> [--save <file>] [--old <file>] -- <compile command>
-  asmway profile <program> [-- <arguments>]
+  asmway profile [--counters] <program> [-- <arguments>]
   asmway cycles <old program> <new program> [--runs <number>] [-- <arguments>]
   asmway cache <program> <function> [--call <number>] [-- <arguments>]
 

@@ -18,8 +18,9 @@ use windows_sys::Win32::System::Threading::{
     THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, TIMER_ALL_ACCESS, WaitForMultipleObjects,
 };
 
+use super::etw::Counting;
 use super::process::{Handle, Process, failed};
-use crate::{Module, Program, Sampled, WatchError};
+use crate::{Counter, Module, Program, Sampled, WatchError};
 
 /// A thread that ran for less than one part in this many of the time since the last tick counts as waiting. Being
 /// stopped costs a thread some cycles itself, so every waiting thread would otherwise look as if it ran.
@@ -67,7 +68,21 @@ impl Due {
 }
 
 pub(crate) fn sample(program: &Program, interval: Duration) -> Result<Sampled, WatchError> {
+    watch(&Process::start(program)?, interval)
+}
+
+pub(crate) fn sample_counted(
+    program: &Program,
+    interval: Duration,
+) -> Result<(Sampled, Result<Vec<Counter>, WatchError>), WatchError> {
     let process = Process::start(program)?;
+    let counting = Counting::start(process.id(), process.main_thread_id());
+    let sampled = watch(&process, interval)?;
+    Ok((sampled, counting.and_then(Counting::finish)))
+}
+
+/// Lets the started program run, and samples it until it ends.
+fn watch(process: &Process, interval: Duration) -> Result<Sampled, WatchError> {
     let timer = timer()?;
     // SAFETY: all of CONTEXT is integers, and unions and arrays of integers, so zero is a value of it.
     let mut context = Context(unsafe { std::mem::zeroed() });
@@ -81,7 +96,7 @@ pub(crate) fn sample(program: &Program, interval: Duration) -> Result<Sampled, W
     // SAFETY: the handle of the calling thread is always there. A failure only means more waiting.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
     process.resume()?;
-    while !ended_before_tick(&process, &timer, due_time(interval, &mut random))? {
+    while !ended_before_tick(process, &timer, due_time(interval, &mut random))? {
         let now = Instant::now();
         if threads_due.take(now, false) {
             list_threads(process.raw(), &mut threads);
@@ -298,5 +313,15 @@ mod tests {
         let program = Program { path: "no-such-program-asmway.exe".into(), args: Vec::new() };
         let sampled = sample(&program, Duration::from_millis(1));
         assert_eq!(sampled, Err(WatchError::Failed("start the program", 2)));
+    }
+
+    #[test]
+    fn counting_with_or_without_the_right_still_samples_the_program() {
+        let program = Program { path: "cmd.exe".into(), args: vec!["/c".into(), "exit".into()] };
+        let counted = sample_counted(&program, Duration::from_millis(1)).map(|(_, counters)| counters);
+        assert!(matches!(
+            counted,
+            Ok(Ok(_) | Err(WatchError::NotAllowed | WatchError::NoCounters | WatchError::Failed(..)))
+        ));
     }
 }

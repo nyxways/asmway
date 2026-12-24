@@ -1,6 +1,6 @@
 # Design
 
-Status: layers 1 to 4 work, except `--counters`. `diff`, `show`, `why` and `export` read x86-64 and AArch64 PE, COFF objects and ELF, and WebAssembly modules.
+Status: layers 1 to 4 work. `diff`, `show`, `why` and `export` read x86-64 and AArch64 PE, COFF objects and ELF, and WebAssembly modules.
 
 ## Purpose
 
@@ -33,6 +33,7 @@ Measured and simulated are never mixed in one number. A cache model does not kno
 - asmway starts the program it looks at, and collects by itself. No other tool has to be installed.
 - Programs can be watched on Windows only. A trace needs x86-64.
 - The standard output of a watched program is discarded.
+- `profile --counters` reads hardware cache misses and branch mispredictions through ETW. It needs the right to profile the system, and virtual machines often give none; without either, only the time is shown. A hit lands some instructions after the one that missed (skid).
 
 | Need | How | Limit |
 |---|---|---|
@@ -85,7 +86,6 @@ Only passes that change something worth saying get a line. With two builds, they
 
 ## Not built
 
-- `--counters`: hardware cache and branch misses through ETW. It needs the system profiling right, few counters can be read at once, and virtual machines often give none.
 - Watching programs on Linux. It has the same split: `ptrace` for the trace, and `perf_event_open` where the system allows it.
 - Which load missed in hardware (Intel PEBS, AMD IBS) is not looked into.
 

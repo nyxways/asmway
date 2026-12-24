@@ -5,12 +5,15 @@
 | Question | Command |
 |---|---|
 | Which function takes the time? | `profile` |
+| Where does a run miss the cache or mispredict? | `profile --counters` |
 | What did my change do to the code? | `diff` |
 | What does the loop look like now? | `show`, then `show --full` |
 | Where does this value come from, and what holds the loop back? | `why` |
 | Why did the compiler do that? | `diff` with remarks, then `passes` |
 | Are the misses the problem? | `cache` |
 | Is it faster? | `cycles` |
+
+A hit of `--counters` lands some instructions after the one that missed (skid): trust it for a loop or a function, not for one line.
 
 Build both sides with the same flags and with debug information. A finding is not a speed-up until `cycles` says so.
 
