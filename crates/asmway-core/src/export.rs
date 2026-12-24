@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{Body, Function, Image, Lines};
+use crate::reasons::{is_users, normal};
 use crate::{chart, describe, diff, names, show};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,48 +15,161 @@ pub struct TextFile {
 }
 
 const INDEX: &str = "index.md";
+/// The index of the functions in no folder, when each folder has its own.
+const ROOT_INDEX: &str = "index~no-crate.md";
+const NO_FOLDER: &str = "no crate";
+/// With more functions than this, each top folder gets an index of its own.
+const MAX_ROWS: usize = 300;
+/// A function without loops and with fewer instructions than this is read faster than its outline.
+const MIN_OUTLINE: usize = 20;
 /// Both in UTF-16 units, which is what Windows counts.
 const MAX_PART: usize = 60;
 const MAX_PATH: usize = 180;
 
-/// `index.md` first, then one file for each function.
+/// What an index says of a written function.
+struct Row {
+    /// How many instructions are in loops.
+    work: usize,
+    title: String,
+    file: TextFile,
+    /// The columns after the name.
+    cells: String,
+}
+
+/// `index.md` first, then the indexes of folders if there are any, then one file for each function. With debug
+/// information, a function without a line in a file of the user is only counted.
 #[must_use]
 pub fn export(image: &Image, lines: &Lines) -> Vec<TextFile> {
-    let entries = entries(image);
-    let count = entries.len();
-    let mut index = format!("{}\n", plural(count, "function"));
-    if count > 0 {
-        index.push_str("\n| Function | Instructions | Loops | Main loop |\n|---|---:|---:|---|\n");
-    }
-    let mut files = Vec::new();
-    for entry in entries {
+    let users: Vec<bool> = lines.files.iter().map(|file| is_users(&normal(file))).collect();
+    let mut rows = Vec::new();
+    let mut skipped = Vec::new();
+    for entry in entries(image) {
+        let source = user_source(lines, &users, entry.function);
+        if source.is_empty() && !lines.ranges.is_empty() {
+            skipped.push(entry.path);
+            continue;
+        }
         let body = diff::body(image, entry.function);
         let main = main_loop(&body).and_then(|at| body.shapes.get(at)).map(describe::shape).unwrap_or_default();
-        index.push_str(&format!(
-            "| [{}]({}) | {} | {} | {} |\n",
-            cell(&code(&entry.title)),
-            url(&entry.path),
-            body.cfg.insns.len(),
-            body.loops.len(),
-            cell(&main),
-        ));
-        let text = page(image, lines, &entry, &body);
-        files.push(TextFile { path: entry.path, text });
+        let in_loops: BTreeSet<usize> = body.loops.iter().flat_map(|l| l.blocks.iter().copied()).collect();
+        let text = page(image, lines, &entry, &body, &source);
+        rows.push(Row {
+            work: in_loops.iter().map(|&block| body.cfg.insns_of(block).len()).sum(),
+            cells: format!("{} | {} | {}", body.cfg.insns.len(), body.loops.len(), cell(&main)),
+            title: entry.title,
+            file: TextFile { path: entry.path, text },
+        });
     }
-    files.insert(0, TextFile { path: INDEX.to_owned(), text: index });
+    // Stable, so that the order by name stays among equals.
+    rows.sort_by_key(|row| Reverse(row.work));
+
+    let mut index = format!("{}\n", plural(rows.len(), "function"));
+    let mut indexes = Vec::new();
+    if rows.len() > MAX_ROWS && rows.iter().any(|row| top(&row.file.path).is_some()) {
+        index.push('\n');
+        for (folder, rows) in by_folder(rows.iter().map(|row| (row.file.path.as_str(), row))) {
+            let path = folder.map_or_else(|| ROOT_INDEX.to_owned(), |folder| format!("{folder}/{INDEX}"));
+            let name = folder.map_or_else(|| NO_FOLDER.to_owned(), code);
+            let count = plural(rows.len(), "function");
+            index.push_str(&format!("- [{name}]({}): {count}\n", url(&path)));
+            let text = format!("{count}\n{}", table(&rows, folder));
+            indexes.push(TextFile { path, text });
+        }
+    } else if !rows.is_empty() {
+        index.push_str(&table(&rows.iter().collect::<Vec<_>>(), None));
+    }
+    if !skipped.is_empty() {
+        let count = plural(skipped.len(), "function");
+        index.push_str(&format!("\n## Not written: {count} of libraries\n\n"));
+        for (folder, paths) in by_folder(skipped.iter().map(|path| (path.as_str(), path))) {
+            let name = folder.map_or_else(|| NO_FOLDER.to_owned(), code);
+            index.push_str(&format!("- {name}: {}\n", paths.len()));
+        }
+    }
+
+    let mut files = vec![TextFile { path: INDEX.to_owned(), text: index }];
+    files.extend(indexes);
+    files.extend(rows.into_iter().map(|row| row.file));
     files
 }
 
-fn page(image: &Image, lines: &Lines, entry: &Entry<'_>, body: &Body) -> String {
+/// The table of an index that is in `folder`, or at the top.
+fn table(rows: &[&Row], folder: Option<&str>) -> String {
+    let mut table = "\n| Function | Instructions | Loops | Main loop |\n|---|---:|---:|---|\n".to_owned();
+    for row in rows {
+        let path = row.file.path.as_str();
+        let link = match (folder, path.split_once('/')) {
+            (Some(folder), Some((own, rest))) if own == folder => rest.to_owned(),
+            // The same folder to Windows and another one elsewhere.
+            (Some(_), _) => format!("../{path}"),
+            (None, _) => path.to_owned(),
+        };
+        table.push_str(&format!("| [{}]({}) | {} |\n", cell(&code(&row.title)), url(&link), row.cells));
+    }
+    table
+}
+
+fn top(path: &str) -> Option<&str> {
+    path.split_once('/').map(|(folder, _)| folder)
+}
+
+/// A folder and what is in it.
+type InFolder<'a, T> = (Option<&'a str>, Vec<T>);
+
+/// By top folder, without regard to case as Windows has it, and what is in no folder last.
+fn by_folder<'a, T>(items: impl Iterator<Item = (&'a str, T)>) -> Vec<InFolder<'a, T>> {
+    let mut folders: BTreeMap<(bool, String), InFolder<'a, T>> = BTreeMap::new();
+    for (path, item) in items {
+        let folder = top(path);
+        let key = (folder.is_none(), folder.unwrap_or_default().to_lowercase());
+        folders.entry(key).or_insert_with(|| (folder, Vec::new())).1.push(item);
+    }
+    folders.into_values().collect()
+}
+
+/// The user's files that the code of the function comes from, each with its first and last line: `src/lib.rs:12-40`.
+fn user_source(lines: &Lines, users: &[bool], function: &Function) -> Vec<String> {
+    let end = function.address.saturating_add(function.size.max(1));
+    let from = lines.ranges.partition_point(|r| r.end <= function.address);
+    let ranges = lines.ranges.iter().skip(from).take_while(|r| r.address < end);
+    let mut spans: BTreeMap<usize, Option<(u32, u32)>> = BTreeMap::new();
+    for frame in ranges.flat_map(|r| &r.frames) {
+        let Some(file) = frame.file.filter(|&file| users.get(file) == Some(&true)) else { continue };
+        let span = spans.entry(file).or_default();
+        if frame.line > 0 {
+            let (first, last) = span.unwrap_or((frame.line, frame.line));
+            *span = Some((first.min(frame.line), last.max(frame.line)));
+        }
+    }
+    spans
+        .into_iter()
+        .filter_map(|(file, span)| {
+            let path = lines.files.get(file)?.replace('\\', "/");
+            Some(match span {
+                None => path,
+                Some((first, last)) if first == last => format!("{path}:{first}"),
+                Some((first, last)) => format!("{path}:{first}-{last}"),
+            })
+        })
+        .collect()
+}
+
+fn page(image: &Image, lines: &Lines, entry: &Entry<'_>, body: &Body, source: &[String]) -> String {
     let function = entry.function;
-    let mut text = format!(
-        "# {}\n\n{}, {}, {}\n",
-        code(&entry.title),
+    let mut text = format!("# {}\n\n", code(&entry.title));
+    if !source.is_empty() {
+        let source: Vec<String> = source.iter().map(|one| code(one)).collect();
+        text.push_str(&format!("{}\n\n", source.join(", ")));
+    }
+    text.push_str(&format!(
+        "{}, {}, {}\n",
         plural(usize::try_from(function.size).unwrap_or(usize::MAX), "byte"),
         plural(body.cfg.insns.len(), "instruction"),
         plural(body.loops.len(), "loop"),
-    );
-    section(&mut text, "Outline", "text", &show::show(image, function, body, lines, show::Detail::Outline));
+    ));
+    if !body.loops.is_empty() || body.cfg.insns.len() >= MIN_OUTLINE {
+        section(&mut text, "Outline", "text", &show::show(image, function, body, lines, show::Detail::Outline));
+    }
     if !body.loops.is_empty() {
         section(&mut text, "Flowchart", "mermaid", &chart::chart(image, function, body));
     }
@@ -151,20 +265,22 @@ fn entries(image: &Image) -> Vec<Entry<'_>> {
     }
 
     let mut drafts = Vec::new();
-    let mut taken: BTreeMap<String, u32> = BTreeMap::from([(INDEX.to_owned(), 1)]);
+    let mut taken: BTreeMap<String, u32> = BTreeMap::new();
     for function in &image.functions {
         let raw = function.name.as_deref().filter(|n| !n.is_empty());
         let offset = format!("{:#x}", function.address.wrapping_sub(image.base));
         let title = raw.map_or_else(|| offset.clone(), names::display);
         let (folders, stem) = if raw.is_some() { layout(&title) } else { (Vec::new(), offset.clone()) };
         let tag = format!("{:08x}", fnv1a(raw.unwrap_or(&offset)));
-        let (plain, cut) = join(&folders, &stem, None);
+        let (plain, mut cut) = join(&folders, &stem, None);
+        // The names of the indexes are not for functions; a tag tells them apart, as for a name that was cut.
+        cut |= stem.eq_ignore_ascii_case("index") || stem.eq_ignore_ascii_case("index~no-crate");
         let count = taken.entry(plain.to_lowercase()).or_default();
         *count = count.saturating_add(1);
         drafts.push(Draft { function, named: raw.is_some(), title, folders, stem, tag, plain, cut });
     }
 
-    let mut used = BTreeSet::from([INDEX.to_owned()]);
+    let mut used = BTreeSet::new();
     let mut entries = Vec::new();
     for draft in drafts {
         let shared = taken.get(&draft.plain.to_lowercase()).is_some_and(|&n| n > 1);
@@ -352,7 +468,7 @@ fn folder(part: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Segment;
+    use crate::model::{Frame, LineRange, Segment};
 
     fn image(names: &[Option<&str>]) -> Image {
         let functions = (0u64..)
@@ -370,6 +486,28 @@ mod tests {
             base: 0x1000,
             ..Image::default()
         }
+    }
+
+    /// Functions one after the other, each with its bytes.
+    fn image_of(code: &[(&str, &[u8])]) -> Image {
+        let mut functions = Vec::new();
+        let mut bytes = Vec::new();
+        for &(name, own) in code {
+            let address = 0x1000 + bytes.len() as u64;
+            functions.push(Function { address, size: own.len() as u64, name: Some(name.to_owned()) });
+            bytes.extend_from_slice(own);
+        }
+        Image {
+            segments: vec![Segment { address: 0x1000, bytes, executable: true, writable: false }],
+            functions,
+            base: 0x1000,
+            ..Image::default()
+        }
+    }
+
+    fn range(address: u64, end: u64, frames: &[(usize, u32)]) -> LineRange {
+        let frames = frames.iter().map(|&(file, line)| Frame { file: Some(file), line, function: None }).collect();
+        LineRange { address, end, frames }
     }
 
     fn paths(names: &[Option<&str>]) -> Vec<String> {
@@ -410,6 +548,7 @@ mod tests {
         expected.sort();
         assert_eq!(paths(&[Some("f::<u8>"), Some("f::<u16>"), Some("F")]), expected);
         assert_eq!(one("index"), format!("index~{:08x}.md", fnv1a("index")));
+        assert_eq!(one("a::Index"), format!("a/Index~{:08x}.md", fnv1a("a::Index")));
         let twice = paths(&[Some("g"), Some("g")]);
         assert_eq!(twice.len(), 2);
         assert_ne!(twice[0], twice[1]);
@@ -433,9 +572,78 @@ mod tests {
         assert_eq!(paths, ["index.md", "a_.md", "b.md", "0x0.md"]);
         assert!(files[0].text.starts_with("3 functions\n"));
         assert!(files[0].text.contains("| [`a\\|<T>`](a_.md) | 1 | 0 |  |\n"));
-        assert!(files[2].text.starts_with("# `b`\n\n1 byte, 1 instruction, 0 loops\n"));
-        assert!(files[2].text.contains("## Outline\n\n```text\n"));
+        assert!(files[2].text.starts_with("# `b`\n\n1 byte, 1 instruction, 0 loops\n\n## Code\n\n```asm\n"));
+        assert!(!files[2].text.contains("## Outline"));
         assert!(!files[2].text.contains("## Flowchart"));
+    }
+
+    #[test]
+    fn an_outline_is_for_loops_and_for_twenty_instructions() {
+        let nops = |count: usize| {
+            let mut code = vec![0x90; count - 1];
+            code.push(0xc3);
+            code
+        };
+        // `dec eax; jnz` back to it; `ret`.
+        let looped: &[u8] = &[0xff, 0xc8, 0x75, 0xfc, 0xc3];
+        let (short, long) = (nops(19), nops(20));
+        let files = export(&image_of(&[("long", &long), ("looped", looped), ("short", &short)]), &Lines::default());
+        let outline: Vec<(&str, bool)> =
+            files.iter().skip(1).map(|f| (f.path.as_str(), f.text.contains("## Outline"))).collect();
+        assert_eq!(outline, [("looped.md", true), ("long.md", true), ("short.md", false)]);
+    }
+
+    #[test]
+    fn functions_with_more_work_in_loops_come_first() {
+        let small: &[u8] = &[0xff, 0xc8, 0x75, 0xfc, 0xc3];
+        // `inc ecx` too.
+        let large: &[u8] = &[0xff, 0xc1, 0xff, 0xc8, 0x75, 0xfa, 0xc3];
+        let image = image_of(&[("d", &[0xc3]), ("b", small), ("c", large), ("a", &[0xc3])]);
+        let files = export(&image, &Lines::default());
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["index.md", "c.md", "b.md", "a.md", "d.md"]);
+        assert!(files[0].text.find("(c.md)").unwrap() < files[0].text.find("(b.md)").unwrap());
+    }
+
+    #[test]
+    fn with_lines_only_functions_of_the_user_are_written() {
+        let code: &[u8] = &[0x90, 0x90, 0xc3];
+        let image = image_of(&[("kernel", code), ("core::f", code), ("core::g", code), ("memcpy", code)]);
+        let lines = Lines {
+            files: vec!["src\\lib.rs".to_owned(), "/rustc/abc\\library\\core\\src\\a.rs".to_owned()],
+            ranges: vec![
+                range(0x1000, 0x1001, &[(1, 900), (0, 40)]),
+                range(0x1001, 0x1003, &[(0, 12)]),
+                range(0x1003, 0x1006, &[(1, 5)]),
+                // A file that is not in the list, and nothing at all for `memcpy`.
+                range(0x1006, 0x1009, &[(7, 5)]),
+            ],
+            functions: Vec::new(),
+        };
+        let files = export(&image, &lines);
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["index.md", "kernel.md"]);
+        assert!(files[0].text.starts_with("1 function\n"));
+        assert!(files[0].text.ends_with("\n## Not written: 3 functions of libraries\n\n- `core`: 2\n- no crate: 1\n"));
+        assert!(files[1].text.starts_with("# `kernel`\n\n`src/lib.rs:12-40`\n\n3 bytes, 3 instructions, 0 loops\n"));
+    }
+
+    #[test]
+    fn many_functions_in_folders_have_an_index_for_each_folder() {
+        let mut names: Vec<String> = (0..299).map(|n| format!("a::f{n}")).collect();
+        names.extend(["b::index".to_owned(), "main".to_owned()]);
+        let names: Vec<Option<&str>> = names.iter().map(|n| Some(n.as_str())).collect();
+        let files = export(&image(&names), &Lines::default());
+        assert_eq!(
+            files[0].text,
+            "301 functions\n\n- [`a`](a/index.md): 299 functions\n- [`b`](b/index.md): 1 function\n\
+             - [no crate](index~no-crate.md): 1 function\n"
+        );
+        let paths: Vec<&str> = files.iter().skip(1).take(3).map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a/index.md", "b/index.md", "index~no-crate.md"]);
+        assert!(files[2].text.contains(&format!("](index~{:08x}.md) |", fnv1a("b::index"))));
+        assert!(files[3].text.contains("| [`main`](main.md) | 1 | 0 |  |\n"));
+        assert_eq!(files.len(), 4 + 301);
     }
 
     #[test]
