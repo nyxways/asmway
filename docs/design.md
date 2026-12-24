@@ -1,6 +1,6 @@
 # Design
 
-Status: layer 1 is being built. The rest is a plan.
+Status: layer 1 works on x86-64 PE, COFF and ELF. The rest is a plan.
 
 ## Purpose
 
@@ -48,6 +48,7 @@ Linux has the same split: `ptrace` for the trace, and `perf_event_open` where th
 - Rust. `asmway-core` is pure (bytes in, findings out); `asmway` does files and processes. What calls the system to watch a program is a crate of its own, the only one that may use `unsafe`.
 - The core is a row of stages that only share the types of `model.rs`: load, decode, blocks and loops, stack, shape, pairing, findings, report.
 - Decoders from crates: `iced-x86` (MIT), then `wasmparser`, then an AArch64 one; `object` for the containers. Vector instructions are decoded from the first version.
+- Rust and clang (C and C++) come first. Another language, such as Zig, is added when it is needed or asked for. What a language needs of its own: how its names read, which of its functions never return, and how its compiler is asked for remarks and passes.
 - x86-64 and wasm keep their own instruction meaning. Control flow, loops, data flow and pairing are shared.
 - Output for people, and JSON for agents that edit, build and compare in a loop.
 
