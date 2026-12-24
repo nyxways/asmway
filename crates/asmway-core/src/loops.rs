@@ -3,10 +3,13 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use crate::model::{Cfg, Loop};
+use crate::model::{Cfg, Class, Flow, Insn, Loop, Reg, VecSet};
 
 /// No block, no number.
 const NONE: usize = usize::MAX;
+
+/// Loops of more blocks keep their inner loops as they are: the work to judge one grows with them.
+const LOOKED_AT: usize = 1024;
 
 /// Sorted by header, an outer loop before its inner ones.
 #[must_use]
@@ -41,7 +44,7 @@ pub fn find(cfg: &Cfg) -> Vec<Loop> {
     }
 
     add_irreducible(cfg, &order, &dom, &mut loops, &mut headed);
-    nest(cfg, loops)
+    join_repeats(cfg, &order, nest(cfg, loops))
 }
 
 fn at(list: &[usize], index: usize) -> usize {
@@ -330,26 +333,210 @@ fn nest(cfg: &Cfg, mut loops: Vec<Loop>) -> Vec<Loop> {
     sorted
 }
 
+/// What the registers hold on a way round an outer loop, as the bits of a `RegSet`. In neither: a value made anew.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Values {
+    /// What the inner loop left, or a constant away from it.
+    carried: u64,
+    /// Is the same in each turn of the outer loop: it writes no other value there, or a constant.
+    same: u64,
+}
+
+impl Values {
+    fn meet(self, other: Self) -> Self {
+        Self { carried: self.carried & other.carried, same: self.same & other.same }
+    }
+}
+
+/// Takes out each inner loop that only goes round the outer one again without its header: a `continue`, which compilers
+/// can make a loop of its own. `loops` has each parent before its children.
+fn join_repeats(cfg: &Cfg, order: &[usize], loops: Vec<Loop>) -> Vec<Loop> {
+    let mut place = vec![NONE; cfg.blocks.len()];
+    for (number, &block) in order.iter().enumerate() {
+        set(&mut place, block, number);
+    }
+    let repeats: Vec<bool> = loops
+        .iter()
+        .map(|inner| {
+            let outer = inner.parent.and_then(|parent| loops.get(parent));
+            outer.is_some_and(|outer| only_repeats(cfg, &place, outer, inner))
+        })
+        .collect();
+    // For each loop, its new index, or that of the loop which takes it in.
+    let mut index: Vec<Option<usize>> = Vec::with_capacity(loops.len());
+    let mut kept = Vec::new();
+    for (mut found, joined) in loops.into_iter().zip(repeats) {
+        found.parent = found.parent.and_then(|parent| index.get(parent).copied().flatten());
+        if joined {
+            index.push(found.parent);
+        } else {
+            index.push(Some(kept.len()));
+            kept.push(found);
+        }
+    }
+    kept
+}
+
+fn bit(reg: Reg) -> u64 {
+    1 << (reg.0 & 63)
+}
+
+/// Whether the inner loop has no start of its own: the registers it hands from turn to turn hold on entry what it left
+/// there on an earlier way round the outer loop, and it reads nothing that the outer loop makes anew.
+///
+/// A loop that calls, uses vector registers or stores to the frame is left alone: it can have state that is not followed.
+fn only_repeats(cfg: &Cfg, place: &[usize], outer: &Loop, inner: &Loop) -> bool {
+    if outer.blocks.len() > LOOKED_AT || !outer.other_entries.is_empty() || !inner.other_entries.is_empty() {
+        return false;
+    }
+    let mut written = 0;
+    for insn in inner.blocks.iter().flat_map(|&block| cfg.insns_of(block)) {
+        let facts = &insn.facts;
+        let to_frame = facts.mem.is_some_and(|mem| mem.write && matches!(mem.base, Some(Reg::SP | Reg::BP)));
+        let vectors = facts.vectors_read != VecSet::default() || facts.vectors_written != VecSet::default();
+        if to_frame || vectors || matches!(insn.flow, Flow::Call(_)) {
+            return false;
+        }
+        written |= facts.writes.0;
+    }
+    let live = read_first(cfg, inner) & !bit(Reg::SP);
+    let carried = live & written;
+    let entry = entered(cfg, place, outer, inner, written);
+    carried != 0 && carried & !entry.carried == 0 && live & !(entry.carried | entry.same) == 0
+}
+
+/// The registers that the loop can read, from its header on, before it writes them.
+fn read_first(cfg: &Cfg, inner: &Loop) -> u64 {
+    let mut before = vec![0_u64; inner.blocks.len()];
+    let position = |block: &usize| inner.blocks.binary_search(block).ok();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (at, &block) in inner.blocks.iter().enumerate().rev() {
+            let after = next_of(cfg, block).iter().filter_map(position);
+            let mut live = after.fold(0, |all, to| all | before.get(to).copied().unwrap_or(0));
+            for insn in cfg.insns_of(block).iter().rev() {
+                live = (live & !insn.facts.writes.0) | insn.facts.reads.0;
+            }
+            if let Some(slot) = before.get_mut(at)
+                && *slot != live
+            {
+                *slot = live;
+                changed = true;
+            }
+        }
+    }
+    position(&inner.header).and_then(|at| before.get(at)).copied().unwrap_or(0)
+}
+
+/// What the registers hold where the outer loop enters the inner one, whose registers `written` are. The first turn of
+/// the outer loop is not looked at.
+fn entered(cfg: &Cfg, place: &[usize], outer: &Loop, inner: &Loop, written: u64) -> Values {
+    let within = |block: usize| inner.blocks.binary_search(&block).is_ok();
+    let compares: Vec<u64> = outer
+        .blocks
+        .iter()
+        .flat_map(|&block| cfg.insns_of(block))
+        .filter(|insn| insn.facts.class == Class::Compare)
+        .map(|insn| insn.facts.reads.0)
+        .collect();
+    // The inner loop stands for itself by its header.
+    let mut blocks: Vec<usize> =
+        outer.blocks.iter().copied().filter(|&block| block == inner.header || !within(block)).collect();
+    blocks.sort_unstable_by_key(|&block| at(place, block));
+    // What the outer loop writes itself, as its counter, is another value in each turn.
+    let steps =
+        outer.blocks.iter().flat_map(|&block| cfg.insns_of(block)).fold(0, |all, insn| all | insn.facts.writes.0);
+
+    let mut after: Vec<Option<Values>> = vec![None; outer.blocks.len()];
+    let mut entry = Values { carried: written, same: u64::MAX };
+    // Values only get lost from one round to the next, so this ends.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &block in &blocks {
+            let mut values: Option<Values> = None;
+            for &from in before_of(cfg, block) {
+                let come = if within(from) {
+                    if block == inner.header {
+                        continue;
+                    }
+                    Some(Values { carried: entry.carried | written, same: entry.same & !written })
+                } else {
+                    outer.blocks.binary_search(&from).ok().and_then(|i| after.get(i).copied().flatten())
+                };
+                values = match (values, come) {
+                    (Some(a), Some(b)) => Some(a.meet(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+            let Some(mut values) = values else {
+                continue;
+            };
+            if block == outer.header {
+                values.same &= !steps;
+            }
+            if block == inner.header {
+                changed |= entry != values;
+                entry = values;
+                continue;
+            }
+            for insn in cfg.insns_of(block) {
+                pass(&mut values, insn, &compares);
+            }
+            if let Ok(i) = outer.blocks.binary_search(&block)
+                && let Some(slot) = after.get_mut(i)
+                && *slot != Some(values)
+            {
+                *slot = Some(values);
+                changed = true;
+            }
+        }
+    }
+    entry
+}
+
+/// What the registers hold after the instruction. `compares`: what each compare of the outer loop reads.
+fn pass(values: &mut Values, insn: &Insn, compares: &[u64]) {
+    let facts = &insn.facts;
+    let written = facts.writes.0;
+    if written == 0 {
+        return;
+    }
+    let anew = matches!(insn.flow, Flow::Call(_)) || facts.sp_change != 0 || facts.mem.is_some_and(|mem| mem.read);
+    let sources = match facts.sets {
+        Some(sum) => [sum.base, sum.index].into_iter().flatten().fold(0, |all, reg| all | bit(reg)),
+        None => facts.reads.0,
+    };
+    // A copy of a bound that the register is compared with puts it where a loop up to that bound leaves it.
+    let plain = facts.sets.filter(|sum| sum.index.is_none());
+    let copy = plain.filter(|sum| sum.disp == 0).and_then(|sum| sum.base);
+    // What is worked out from what the inner loop left is a start of its own, as the first child of the best node is.
+    let goes_on = plain.is_some_and(|sum| sum.base.is_some());
+    let to_bound = copy.is_some_and(|from| {
+        let both = written | bit(from);
+        values.same & bit(from) != 0 && both != bit(from) && compares.iter().any(|&read| read & both == both)
+    });
+    let (carried, same) = if to_bound {
+        (true, false)
+    } else if anew || sources & !(values.carried | values.same) != 0 {
+        (false, false)
+    } else {
+        let carried = sources & values.carried != 0;
+        (carried && goes_on, !carried)
+    };
+    values.carried = if carried { values.carried | written } else { values.carried & !written };
+    values.same = if same { values.same | written } else { values.same & !written };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Block, Class, Facts, Flow, Insn, RegSet, VecSet};
+    use crate::model::{Block, Facts, Mem, Sum};
 
     /// One instruction in each block, at the given address.
     fn graph_at(addresses: &[u64], edges: &[(usize, usize)]) -> Cfg {
-        let facts = Facts {
-            class: Class::Other,
-            packed: 0,
-            mem: None,
-            reads: RegSet::default(),
-            writes: RegSet::default(),
-            sets: None,
-            frame_address: None,
-            vectors_read: VecSet::default(),
-            vectors_written: VecSet::default(),
-            sp_change: 0,
-            kind: 0,
-        };
+        let facts = Facts::nothing(Class::Other);
         let insns =
             addresses.iter().map(|&address| Insn { address, len: 1, flow: Flow::Next, facts: facts.clone() }).collect();
         let mut blocks: Vec<Block> = (0..addresses.len())
@@ -368,6 +555,65 @@ mod tests {
 
     fn a_loop(header: usize, blocks: &[usize], parent: Option<usize>, other_entries: &[usize]) -> Loop {
         Loop { header, blocks: blocks.to_vec(), parent, other_entries: other_entries.to_vec() }
+    }
+
+    fn facts(class: Class, reads: &[u8], writes: &[u8]) -> Facts {
+        let mut facts = Facts::nothing(class);
+        reads.iter().for_each(|&reg| facts.reads.add(Reg(reg)));
+        writes.iter().for_each(|&reg| facts.writes.add(Reg(reg)));
+        facts
+    }
+
+    fn sets(to: u8, base: Option<u8>, disp: i64) -> Facts {
+        let reads: Vec<u8> = base.into_iter().collect();
+        let mut facts = facts(Class::Move, &reads, &[to]);
+        facts.sets = Some(Sum { to: Reg(to), base: base.map(Reg), index: None, scale: 1, disp });
+        facts
+    }
+
+    /// An outer loop of blocks 1 to 3 around the loop of block 2, which steps r2 up to r3 and copies it to r1.
+    fn around(head: Vec<Facts>, latch: Vec<Facts>) -> Vec<Loop> {
+        let inner = vec![facts(Class::Compare, &[2, 3], &[]), sets(2, Some(2), 1), sets(1, Some(2), 0)];
+        let mut cfg = Cfg::default();
+        for (block, list) in [Vec::new(), head, inner, latch, Vec::new()].into_iter().enumerate() {
+            let first = cfg.insns.len();
+            for facts in list {
+                let address = cfg.insns.len() as u64;
+                cfg.insns.push(Insn { address, len: 1, flow: Flow::Next, facts });
+            }
+            let next = [&[1][..], &[2], &[2, 3], &[1, 4], &[]][block].to_vec();
+            let before = [&[][..], &[0, 3], &[1, 2], &[2], &[3]][block].to_vec();
+            cfg.blocks.push(Block { first, end: cfg.insns.len(), next, before, never_returns: false });
+        }
+        find(&cfg)
+    }
+
+    #[test]
+    fn a_way_round_that_takes_up_where_it_stood_is_no_inner_loop() {
+        let one = [a_loop(1, &[1, 2, 3], None, &[])];
+        assert_eq!(around(vec![sets(2, Some(1), 0)], Vec::new()), one);
+        // Put at its bound at the end of the outer turn.
+        let bound = vec![sets(2, Some(3), 0), facts(Class::Compare, &[2, 3], &[])];
+        assert_eq!(around(Vec::new(), bound), one);
+    }
+
+    #[test]
+    fn a_loop_that_the_outer_turn_sets_up_stays() {
+        let both = [a_loop(1, &[1, 2, 3], None, &[]), a_loop(2, &[2], Some(0), &[])];
+        assert_eq!(around(vec![sets(2, None, 0)], Vec::new()), both);
+        assert_eq!(around(Vec::new(), vec![sets(2, None, 0)]), both);
+        // Twice what the inner loop left.
+        let mut twice = facts(Class::Move, &[1], &[2]);
+        twice.sets = Some(Sum { to: Reg(2), base: Some(Reg(1)), index: Some(Reg(1)), scale: 1, disp: 0 });
+        assert_eq!(around(vec![twice], Vec::new()), both);
+        // The outer loop's own counter.
+        assert_eq!(around(vec![sets(2, Some(4), 0)], vec![sets(4, Some(4), 1)]), both);
+        // A copy of a register that stays, which nothing compares it with.
+        assert_eq!(around(vec![sets(2, Some(4), 0)], Vec::new()), both);
+        // The bound is loaded anew in each turn.
+        let mut load = facts(Class::Move, &[5], &[3]);
+        load.mem = Some(Mem { base: Some(Reg(5)), index: None, scale: 1, disp: 0, size: 8, read: true, write: false });
+        assert_eq!(around(vec![load], Vec::new()), both);
     }
 
     #[test]
