@@ -1,8 +1,543 @@
-use crate::model::{Body, LoopGroup};
+//! Which loops of one build come from one source loop, and which of them are the same in the other build.
+//!
+//! Two loops of one level are neighbours when control gets from one to the other without passing through a third loop
+//! of that level.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use crate::model::{Body, CheckKind, Class, LoopFamily, LoopGroup, Shape};
+use crate::names;
 
 /// Every loop of both sides once.
 #[must_use]
 pub fn loops(old: &Body, new: &Body) -> Vec<LoopGroup> {
-    let _ = (old, new);
-    Vec::new()
+    let old_families = families(old);
+    let new_families = families(new);
+    let old_children = children(&old_families);
+    let new_children = children(&new_families);
+
+    let mut groups = Vec::new();
+    let mut levels = VecDeque::from([(roots(&old_families), roots(&new_families))]);
+    let mut old_seen = BTreeSet::new();
+    let mut new_seen = BTreeSet::new();
+    while let Some((mut olds, mut news)) = levels.pop_front() {
+        // A parent chain that goes in a circle must not bring a family back.
+        olds.retain(|&id| old_seen.insert(id));
+        news.retain(|&id| new_seen.insert(id));
+        for group in level(&old_families, &new_families, &olds, &news) {
+            let inner_old = below(&old_families, &old_children, &group.old);
+            let inner_new = below(&new_families, &new_children, &group.new);
+            if !inner_old.is_empty() || !inner_new.is_empty() {
+                levels.push_back((inner_old, inner_new));
+            }
+            groups.push(group);
+        }
+    }
+    // Loops in such a circle hang under no loop of the top level.
+    groups.extend(
+        (0..old_families.len()).filter(|id| !old_seen.contains(id)).map(|id| Group { old: vec![id], new: Vec::new() }),
+    );
+    groups.extend(
+        (0..new_families.len()).filter(|id| !new_seen.contains(id)).map(|id| Group { old: Vec::new(), new: vec![id] }),
+    );
+
+    let place = |body: &Body, families: &[Family], ids: &[usize]| {
+        ids.iter()
+            .filter_map(|&id| families.get(id))
+            .map(|f| (body.loops.get(f.main).map_or(0, |l| l.header), f.main))
+            .min()
+    };
+    groups.sort_by_key(|g| match place(new, &new_families, &g.new) {
+        Some(at) => (false, Some(at)),
+        None => (true, place(old, &old_families, &g.old)),
+    });
+    let side = |families: &[Family], mut ids: Vec<usize>| -> Vec<LoopFamily> {
+        ids.sort_by_key(|&id| families.get(id).map(|f| f.first));
+        ids.iter()
+            .filter_map(|&id| families.get(id))
+            .map(|f| LoopFamily { main: f.main, rest: f.rest.clone() })
+            .collect()
+    };
+    groups.into_iter().map(|g| LoopGroup { old: side(&old_families, g.old), new: side(&new_families, g.new) }).collect()
+}
+
+/// Indexes into the families of each side.
+struct Group {
+    old: Vec<usize>,
+    new: Vec<usize>,
+}
+
+struct Family {
+    main: usize,
+    rest: Vec<usize>,
+    /// The loop around all of them.
+    parent: Option<usize>,
+    /// The lowest header, for the order among the families of a level.
+    first: (usize, usize),
+    /// Bits of [`kind`].
+    kinds: u8,
+    checks: BTreeSet<CheckKind>,
+    /// By `names::key`, so that two builds agree.
+    calls: BTreeSet<String>,
+    loads: bool,
+    stores: bool,
+    /// Instructions of the main loop that have a kind.
+    work: u64,
+    advance: u64,
+    copies: u64,
+}
+
+/// Coarser than `Class`: a division by a constant becomes multiplies and shifts.
+fn kind(class: Class) -> u8 {
+    match class {
+        Class::IntMul | Class::IntDiv | Class::Shift => 1,
+        Class::Logic => 2,
+        Class::FloatAdd
+        | Class::FloatMul
+        | Class::FloatDiv
+        | Class::FloatFused
+        | Class::FloatOther
+        | Class::Convert => 4,
+        Class::Block => 8,
+        Class::Other => 16,
+        Class::Move | Class::IntAdd | Class::Compare | Class::Shuffle | Class::Control | Class::Nothing => 0,
+    }
+}
+
+fn work_classes(shape: &Shape) -> BTreeSet<Class> {
+    shape.classes.iter().filter(|&(&class, &count)| count > 0 && kind(class) != 0).map(|(&class, _)| class).collect()
+}
+
+/// How far a turn gets. Without a stride: every copy handles at least one vector, or one 4-byte value.
+fn advance(shape: &Shape) -> u64 {
+    shape.stride.unwrap_or_else(|| u64::from(shape.copies.max(1)) * u64::from(shape.packed.max(4)))
+}
+
+/// Whether `small` can be what runs before or after `big` for the elements that `big` does not take.
+fn serves(small: &Shape, big: &Shape) -> bool {
+    let less = advance(small) < advance(big);
+    let fits = match (small.stride, big.stride) {
+        (Some(s), Some(b)) => less && b.checked_rem(s) == Some(0),
+        _ => less,
+    };
+    if !fits {
+        return false;
+    }
+    let ours = work_classes(small);
+    let theirs = work_classes(big);
+    if ours.is_empty() {
+        return theirs.is_empty();
+    }
+    ours.intersection(&theirs).count() * 2 > ours.len()
+}
+
+/// For each loop of `siblings`, the positions in `siblings` of the loops that control gets to next.
+fn neighbours(body: &Body, parent: Option<usize>, siblings: &[usize]) -> Vec<BTreeSet<usize>> {
+    let mut owner = BTreeMap::new();
+    for (at, &id) in siblings.iter().enumerate() {
+        for &block in body.loops.get(id).map(|l| l.blocks.as_slice()).unwrap_or_default() {
+            owner.insert(block, at);
+        }
+    }
+    // The way back around the outer loop would make the last loop a neighbour of the first.
+    let around = parent.and_then(|p| body.loops.get(p)).map(|l| l.header);
+    let next = |block: usize| body.cfg.blocks.get(block).map(|b| b.next.as_slice()).unwrap_or_default();
+    siblings
+        .iter()
+        .enumerate()
+        .map(|(at, &id)| {
+            let mut reached = BTreeSet::new();
+            let mut seen = BTreeSet::new();
+            let mut todo: Vec<usize> = body.loops.get(id).map(|l| l.blocks.clone()).unwrap_or_default();
+            while let Some(block) = todo.pop() {
+                for &to in next(block) {
+                    if Some(to) == around || !seen.insert(to) {
+                        continue;
+                    }
+                    match owner.get(&to) {
+                        Some(&other) if other != at => {
+                            reached.insert(other);
+                        }
+                        Some(_) => {}
+                        None => todo.push(to),
+                    }
+                }
+            }
+            reached
+        })
+        .collect()
+}
+
+fn root(up: &[usize], mut at: usize) -> usize {
+    while let Some(&next) = up.get(at) {
+        if next == at {
+            break;
+        }
+        at = next;
+    }
+    at
+}
+
+fn families(body: &Body) -> Vec<Family> {
+    let count = body.loops.len();
+    let mut levels: BTreeMap<Option<usize>, Vec<usize>> = BTreeMap::new();
+    for (id, l) in body.loops.iter().enumerate() {
+        levels.entry(l.parent.filter(|&p| p < count && p != id)).or_default().push(id);
+    }
+    let empty = Shape::default();
+    let shape = |id: usize| body.shapes.get(id).unwrap_or(&empty);
+    let header = |id: usize| body.loops.get(id).map_or(0, |l| l.header);
+
+    let mut families = Vec::new();
+    for (parent, mut siblings) in levels {
+        siblings.sort_by_key(|&id| (header(id), id));
+        let reach = neighbours(body, parent, &siblings);
+        let mut up: Vec<usize> = (0..siblings.len()).collect();
+        for (at, (&id, reached)) in siblings.iter().zip(&reach).enumerate() {
+            let serving = |other: usize| siblings.get(other).is_some_and(|&big| serves(shape(id), shape(big)));
+            // What is left over mostly follows its main loop, so a loop before this one is asked first; the nearest
+            // one, so that the rest of one source loop does not go to the one before it.
+            let before = (0..siblings.len())
+                .rev()
+                .find(|&other| other != at && reach.get(other).is_some_and(|r| r.contains(&at)) && serving(other));
+            let Some(big) = before.or_else(|| reached.iter().copied().find(|&other| serving(other))) else {
+                continue;
+            };
+            let (from, to) = (root(&up, at), root(&up, big));
+            if let Some(slot) = up.get_mut(from) {
+                *slot = to;
+            }
+        }
+        let mut members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (at, &id) in siblings.iter().enumerate() {
+            members.entry(root(&up, at)).or_default().push(id);
+        }
+        for ids in members.into_values() {
+            let main = ids.iter().copied().max_by_key(|&id| {
+                let s = shape(id);
+                (advance(s), s.packed, s.insns, Reverse((header(id), id)))
+            });
+            let Some(main) = main else { continue };
+            let head = shape(main);
+            let all: Vec<&Shape> = ids.iter().map(|&id| shape(id)).collect();
+            families.push(Family {
+                main,
+                rest: ids.iter().copied().filter(|&id| id != main).collect(),
+                parent,
+                first: ids.first().map_or((0, 0), |&id| (header(id), id)),
+                kinds: all.iter().flat_map(|s| work_classes(s)).fold(0, |bits, class| bits | kind(class)),
+                checks: all.iter().flat_map(|s| s.checks.iter().map(|c| c.kind)).collect(),
+                calls: all
+                    .iter()
+                    .flat_map(|s| s.calls.iter().filter_map(|c| c.name.as_deref()))
+                    .map(names::key)
+                    .collect(),
+                loads: all.iter().any(|s| s.loads > 0),
+                stores: all.iter().any(|s| s.stores > 0),
+                work: head.classes.iter().filter(|&(&c, _)| kind(c) != 0).map(|(_, &n)| u64::from(n)).sum(),
+                advance: advance(head),
+                copies: u64::from(head.copies.max(1)),
+            });
+        }
+    }
+    join_inner_rests(&mut families, &shape);
+    families.sort_by_key(|f| f.first);
+    families
+}
+
+/// A loop inside a rest loop is one too, when it does the work of the main loop: the jumps of a rest that takes its
+/// elements from two places can make two loops of it.
+fn join_inner_rests<'a>(families: &mut Vec<Family>, shape: &impl Fn(usize) -> &'a Shape) {
+    let mut at = 0;
+    while let Some(inner) = families.get(at) {
+        let owner = families.iter().position(|f| {
+            inner.parent.is_some_and(|p| f.rest.contains(&p)) && serves(shape(inner.main), shape(f.main))
+        });
+        let Some(owner) = owner.filter(|&owner| owner != at) else {
+            at += 1;
+            continue;
+        };
+        let inner = families.remove(at);
+        // Everything after the removed one moved down.
+        if let Some(family) = families.get_mut(if owner > at { owner - 1 } else { owner }) {
+            family.rest.push(inner.main);
+            family.rest.extend(inner.rest);
+        }
+        // A loop looked at before may be inside this one.
+        at = 0;
+    }
+}
+
+fn roots(families: &[Family]) -> Vec<usize> {
+    families.iter().enumerate().filter(|(_, f)| f.parent.is_none()).map(|(id, _)| id).collect()
+}
+
+/// The families directly inside each loop.
+fn children(families: &[Family]) -> BTreeMap<usize, Vec<usize>> {
+    let mut children: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (id, family) in families.iter().enumerate() {
+        if let Some(parent) = family.parent {
+            children.entry(parent).or_default().push(id);
+        }
+    }
+    children
+}
+
+/// The families inside the loops of `ids`, in their order.
+fn below(families: &[Family], children: &BTreeMap<usize, Vec<usize>>, ids: &[usize]) -> Vec<usize> {
+    let mut inner: Vec<usize> = ids
+        .iter()
+        .filter_map(|&id| families.get(id))
+        .flat_map(|f| std::iter::once(&f.main).chain(&f.rest))
+        .filter_map(|l| children.get(l))
+        .flatten()
+        .copied()
+        .collect();
+    // Ids are in the order of the families.
+    inner.sort_unstable();
+    inner
+}
+
+/// `None`: nothing says that the two are the same loop.
+fn score(old: &Family, new: &Family) -> Option<u32> {
+    let shared = (old.kinds & new.kinds).count_ones();
+    let either = (old.kinds | new.kinds).count_ones();
+    let calls = u32::try_from(old.calls.intersection(&new.calls).count()).unwrap_or(u32::MAX).min(4);
+    if shared == 0 && either != 0 && calls == 0 {
+        return None;
+    }
+    let checks = u32::try_from(old.checks.intersection(&new.checks).count()).unwrap_or(u32::MAX).min(4);
+    // Per copy, cross-multiplied.
+    let ours = old.work.saturating_mul(new.copies);
+    let theirs = new.work.saturating_mul(old.copies);
+    let near = ours <= theirs.saturating_mul(2) && theirs <= ours.saturating_mul(2);
+    let kinds = (shared * 8).checked_div(either).unwrap_or(4);
+    let memory = u32::from(old.loads == new.loads) + u32::from(old.stores == new.stores);
+    Some(1 + kinds + 2 * calls + checks + memory + u32::from(near))
+}
+
+/// Whether `part` can be one of the loops that `whole` was split into: the same work, less of it for each byte.
+fn part_of(part: &Family, whole: &Family) -> bool {
+    let shared = (part.kinds & whole.kinds).count_ones();
+    let either = (part.kinds | whole.kinds).count_ones();
+    shared * 2 >= either && part.work.saturating_mul(whole.advance) < whole.work.saturating_mul(part.advance)
+}
+
+/// The order-keeping pairs of positions with the highest sum of scores.
+fn align(old: &[&Family], new: &[&Family]) -> Vec<(usize, usize)> {
+    if old.len() == 1 && new.len() == 1 {
+        return vec![(0, 0)];
+    }
+    // best[i][j]: the highest sum for `old` from i and `new` from j.
+    let mut best = vec![vec![0u64; new.len() + 1]; old.len() + 1];
+    let at = |best: &[Vec<u64>], i: usize, j: usize| best.get(i).and_then(|row| row.get(j)).copied().unwrap_or(0);
+    for (i, a) in old.iter().enumerate().rev() {
+        for (j, b) in new.iter().enumerate().rev() {
+            let paired = score(a, b).map_or(0, |s| at(&best, i + 1, j + 1) + u64::from(s));
+            let value = paired.max(at(&best, i + 1, j)).max(at(&best, i, j + 1));
+            if let Some(slot) = best.get_mut(i).and_then(|row| row.get_mut(j)) {
+                *slot = value;
+            }
+        }
+    }
+    let mut pairs = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while let (Some(a), Some(b)) = (old.get(i), new.get(j)) {
+        if score(a, b).is_some_and(|s| at(&best, i + 1, j + 1) + u64::from(s) == at(&best, i, j)) {
+            pairs.push((i, j));
+            i += 1;
+            j += 1;
+        } else if at(&best, i + 1, j) == at(&best, i, j) {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    pairs
+}
+
+/// The groups of the families that are inside the same pair of loops.
+fn level(old: &[Family], new: &[Family], olds: &[usize], news: &[usize]) -> Vec<Group> {
+    let a: Vec<&Family> = olds.iter().filter_map(|&id| old.get(id)).collect();
+    let b: Vec<&Family> = news.iter().filter_map(|&id| new.get(id)).collect();
+    let mut groups = Vec::new();
+    // The group of each position.
+    let mut in_old = vec![None; olds.len()];
+    let mut in_new = vec![None; news.len()];
+    for (i, j) in align(&a, &b) {
+        let (Some(&x), Some(&y)) = (olds.get(i), news.get(j)) else { continue };
+        if let (Some(p), Some(q)) = (in_old.get_mut(i), in_new.get_mut(j)) {
+            *p = Some(groups.len());
+            *q = Some(groups.len());
+            groups.push(Group { old: vec![x], new: vec![y] });
+        }
+    }
+    join_split(&mut groups, &mut in_new, &b, news, |g| (&mut g.new, &g.old), &a, olds);
+    join_split(&mut groups, &mut in_old, &a, olds, |g| (&mut g.old, &g.new), &b, news);
+    groups.extend(
+        olds.iter().zip(&in_old).filter(|(_, g)| g.is_none()).map(|(&id, _)| Group { old: vec![id], new: Vec::new() }),
+    );
+    groups.extend(
+        news.iter().zip(&in_new).filter(|(_, g)| g.is_none()).map(|(&id, _)| Group { old: Vec::new(), new: vec![id] }),
+    );
+    groups
+}
+
+/// A group's list of the side that gets a family, and its list of the other side.
+type Sides = fn(&mut Group) -> (&mut Vec<usize>, &Vec<usize>);
+
+/// Puts a family without a partner into the group of a neighbour, when both are parts of the one loop over there.
+fn join_split(
+    groups: &mut [Group],
+    in_group: &mut [Option<usize>],
+    families: &[&Family],
+    ids: &[usize],
+    sides: Sides,
+    others: &[&Family],
+    other_ids: &[usize],
+) {
+    for (at, (&id, &family)) in ids.iter().zip(families).enumerate() {
+        if in_group.get(at).copied().flatten().is_some() {
+            continue;
+        }
+        for near in [at.checked_sub(1), at.checked_add(1)].into_iter().flatten() {
+            let Some(group) = in_group.get(near).copied().flatten() else { continue };
+            let Some((mine, theirs)) = groups.get_mut(group).map(sides) else { continue };
+            let [whole] = theirs.as_slice() else { continue };
+            let whole = other_ids.iter().position(|x| x == whole).and_then(|p| others.get(p));
+            let neighbour = families.get(near);
+            if let (Some(&whole), Some(&neighbour)) = (whole, neighbour)
+                && score(family, whole).is_some()
+                && part_of(family, whole)
+                && part_of(neighbour, whole)
+            {
+                mine.push(id);
+                if let Some(slot) = in_group.get_mut(at) {
+                    *slot = Some(group);
+                }
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Block, Cfg, Loop};
+
+    /// Parent, stride, packed, and the number of multiplies.
+    type Spec = (Option<usize>, u64, u8, u32);
+
+    /// Loop i is block i + 1, which goes to itself and to the block after it.
+    fn body(specs: &[Spec]) -> Body {
+        let block = |next| Block { first: 0, end: 0, next, before: Vec::new(), never_returns: false };
+        let mut blocks = vec![block(vec![1])];
+        blocks.extend((1..=specs.len()).map(|i| block(vec![i, i + 1])));
+        blocks.push(block(Vec::new()));
+        let loops = specs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Loop { header: i + 1, blocks: vec![i + 1], parent: s.0, other_entries: Vec::new() })
+            .collect();
+        let shapes = specs
+            .iter()
+            .map(|&(_, stride, packed, muls)| Shape {
+                classes: BTreeMap::from([(Class::IntMul, muls)]),
+                stride: Some(stride),
+                packed,
+                copies: 1,
+                ..Shape::default()
+            })
+            .collect();
+        Body { cfg: Cfg { insns: Vec::new(), blocks }, loops, shapes, outside: Shape::default() }
+    }
+
+    fn family(main: usize, rest: &[usize]) -> LoopFamily {
+        LoopFamily { main, rest: rest.to_vec() }
+    }
+
+    fn group(old: &[LoopFamily], new: &[LoopFamily]) -> LoopGroup {
+        LoopGroup { old: old.to_vec(), new: new.to_vec() }
+    }
+
+    #[test]
+    fn vector_loop_and_its_rests_are_one_family() {
+        let old = body(&[(None, 4, 0, 1)]);
+        let new = body(&[(None, 128, 32, 4), (None, 16, 16, 1), (None, 4, 0, 1)]);
+        assert_eq!(loops(&old, &new), [group(&[family(0, &[])], &[family(0, &[1, 2])])]);
+    }
+
+    #[test]
+    fn loop_up_to_the_main_one_is_its_rest() {
+        let new = body(&[(None, 4, 0, 1), (None, 32, 0, 8)]);
+        assert_eq!(loops(&body(&[]), &new), [group(&[], &[family(1, &[0])])]);
+    }
+
+    #[test]
+    fn each_rest_stays_with_its_own_main_loop() {
+        let new = body(&[(None, 32, 0, 8), (None, 4, 0, 1), (None, 32, 0, 8), (None, 4, 0, 1)]);
+        assert_eq!(loops(&body(&[]), &new), [group(&[], &[family(0, &[1])]), group(&[], &[family(2, &[3])])]);
+    }
+
+    #[test]
+    fn split_loop_is_one_group() {
+        let old = body(&[(None, 8, 0, 16)]);
+        let new = body(&[(None, 8, 0, 8), (None, 8, 0, 8)]);
+        assert_eq!(loops(&old, &new), [group(&[family(0, &[])], &[family(0, &[]), family(1, &[])])]);
+        assert_eq!(loops(&new, &old), [group(&[family(0, &[]), family(1, &[])], &[family(0, &[])])]);
+    }
+
+    #[test]
+    fn a_second_loop_with_as_much_work_is_new() {
+        let old = body(&[(None, 8, 0, 8)]);
+        let new = body(&[(None, 8, 0, 8), (None, 8, 0, 8)]);
+        assert_eq!(loops(&old, &new), [group(&[family(0, &[])], &[family(0, &[])]), group(&[], &[family(1, &[])])]);
+    }
+
+    #[test]
+    fn inner_loops_match_inside_their_parents() {
+        let side = body(&[(None, 64, 0, 1), (Some(0), 4, 0, 1)]);
+        assert_eq!(
+            loops(&side, &side),
+            [group(&[family(0, &[])], &[family(0, &[])]), group(&[family(1, &[])], &[family(1, &[])])]
+        );
+    }
+
+    #[test]
+    fn a_loop_inside_a_rest_is_a_rest() {
+        let new = body(&[(None, 256, 32, 8), (None, 8, 0, 1), (Some(1), 4, 0, 1)]);
+        assert_eq!(loops(&body(&[]), &new), [group(&[], &[family(0, &[1, 2])])]);
+        let other = body(&[(None, 256, 32, 8), (None, 8, 0, 1), (Some(1), 512, 0, 1)]);
+        assert_eq!(loops(&body(&[]), &other), [group(&[], &[family(0, &[1])]), group(&[], &[family(2, &[])])]);
+    }
+
+    #[test]
+    fn a_loop_that_is_gone_comes_last() {
+        let mut old = body(&[(None, 4, 0, 1), (None, 4, 0, 1)]);
+        if let Some(shape) = old.shapes.first_mut() {
+            shape.classes = BTreeMap::from([(Class::FloatAdd, 1)]);
+        }
+        let new = body(&[(None, 4, 0, 1)]);
+        assert_eq!(loops(&old, &new), [group(&[family(1, &[])], &[family(0, &[])]), group(&[family(0, &[])], &[])]);
+    }
+
+    #[test]
+    fn damaged_input_keeps_every_loop_once() {
+        let mut odd = body(&[(Some(1), 0, 0, 1), (Some(0), 0, 0, 1), (Some(9), 4, 0, 1)]);
+        odd.shapes.truncate(1);
+        if let Some(l) = odd.loops.last_mut() {
+            l.header = usize::MAX;
+            l.blocks = vec![usize::MAX];
+        }
+        let groups = loops(&odd, &body(&[]));
+        let mut seen: Vec<usize> = groups
+            .iter()
+            .flat_map(|g| &g.old)
+            .flat_map(|f| std::iter::once(f.main).chain(f.rest.iter().copied()))
+            .collect();
+        seen.sort_unstable();
+        assert_eq!(seen, [0, 1, 2]);
+    }
 }
