@@ -3,6 +3,8 @@ title: Cases built by clang
 priority: 1
 kind: feature
 area: cases
+owner: Ore U
+branch: feat/views
 ---
 
 ## Why
