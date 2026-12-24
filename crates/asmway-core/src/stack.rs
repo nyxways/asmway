@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{Cfg, Class, Facts, Flow, FrameAddress, Reg, RegSet, Spills};
 
-const CALLEE_SAVED: [u8; 8] = [3, 5, 6, 7, 12, 13, 14, 15];
+/// Of x86-64, then of AArch64. The numbers of the two do not meet, and what AArch64 has under the first ones is
+/// seldom stored unwritten in the entry block.
+const CALLEE_SAVED: RegSet = RegSet(0xf0e8 | 0x7ff8_0000);
 /// Bytes below the stack pointer that the System V ABI lets a function use.
 const RED_ZONE: i64 = 128;
 
@@ -61,6 +63,11 @@ impl State {
     }
 }
 
+/// Whether there are any and all of them are in `all`.
+fn within(some: RegSet, all: RegSet) -> bool {
+    some.0 & all.0 == some.0 && some.0 != 0
+}
+
 fn only(reg: Reg) -> RegSet {
     let mut set = RegSet::default();
     set.add(reg);
@@ -76,8 +83,8 @@ struct Slot {
     /// With the registers that the load writes, if its block leaves the function.
     loads: Vec<(usize, RegSet)>,
     moved_in: bool,
-    /// A register that the entry block puts here before changing it.
-    saved: Option<Reg>,
+    /// The registers, two for a pair, that the entry block puts here before changing them.
+    saved: Option<RegSet>,
 }
 
 #[derive(Debug)]
@@ -86,6 +93,8 @@ struct Accesses {
     /// From here up, other code or an index could reach any slot: where an array or a struct ends is not known, only
     /// where it starts. What the compiler parks itself mostly lies below them.
     open: i64,
+    /// Each access without an index, with its offset.
+    all: Vec<(usize, i64)>,
 }
 
 impl Accesses {
@@ -101,18 +110,32 @@ impl Accesses {
             return;
         }
         let Some(offset) = offset else { return };
+        self.all.push((index, offset));
         if base == Reg::SP && mem.disp < -RED_ZONE {
             return;
         }
-        let slot = self.slots.entry((offset, i64::from(mem.size))).or_default();
+        let addresses = only(Reg::SP).0 | only(base).0;
+        let value = RegSet(if mem.write { facts.reads.0 & !addresses } else { facts.writes.0 & !only(Reg::SP).0 });
+        // A store or load of a pair is two of one register: what one of them stores, a load of one register can take.
+        let pair = facts.class == Class::Move && value.0.count_ones() == 2;
+        let size = i64::from(mem.size);
+        let size = if pair { size / 2 } else { size };
+        self.add_slot(index, facts, (offset, size), value, entry, leaves);
+        if pair {
+            self.add_slot(index, facts, (offset.saturating_add(size), size), value, entry, leaves);
+        }
+    }
+
+    fn add_slot(&mut self, index: usize, facts: &Facts, key: Key, value: RegSet, entry: Option<RegSet>, leaves: bool) {
+        let Some(mem) = facts.mem else { return };
+        let slot = self.slots.entry(key).or_default();
         if mem.write {
             slot.stores.push(index);
             if facts.class == Class::Move && !mem.read {
                 slot.moved_in = true;
                 if let Some(written) = entry {
-                    let value = facts.reads.0 & !(only(Reg::SP).0 | only(base).0);
-                    let saved = CALLEE_SAVED.map(Reg).into_iter().find(|&r| value == only(r).0 && !written.has(r));
-                    slot.saved = slot.saved.or(saved);
+                    let saved = within(value, CALLEE_SAVED) && value.0 & written.0 == 0;
+                    slot.saved = slot.saved.or(saved.then_some(value));
                 }
             }
         }
@@ -146,10 +169,15 @@ impl Accesses {
     fn spills(&self) -> Spills {
         let mixed = self.mixed();
         let mut spills = Spills::default();
+        // An address that is not known says nothing about which slots are meant.
+        if self.open > i64::MIN {
+            spills.shared.extend(self.all.iter().filter(|(_, offset)| *offset >= self.open).map(|(index, _)| index));
+        }
         for (key, slot) in &self.slots {
             let &(offset, size) = key;
             let end = offset.saturating_add(size);
-            let restore_only = slot.saved.is_some_and(|r| slot.loads.iter().all(|(_, restored)| restored.has(r)));
+            let restore_only =
+                slot.saved.is_some_and(|saved| slot.loads.iter().all(|&(_, restored)| within(saved, restored)));
             if end <= 0
                 && slot.moved_in
                 && !slot.loads.is_empty()
@@ -213,7 +241,7 @@ fn entry_states(cfg: &Cfg) -> Vec<Option<State>> {
 
 #[must_use]
 pub fn spills(cfg: &Cfg) -> Spills {
-    let mut accesses = Accesses { slots: BTreeMap::new(), open: i64::MAX };
+    let mut accesses = Accesses { slots: BTreeMap::new(), open: i64::MAX, all: Vec::new() };
     for (block, (b, state)) in cfg.blocks.iter().zip(entry_states(cfg)).enumerate() {
         let Some(mut state) = state else { continue };
         let insns = cfg.insns_of(block);
@@ -370,6 +398,19 @@ mod tests {
             indexed(8),
         ]);
         assert_eq!(got, (vec![1], vec![2]));
+    }
+
+    #[test]
+    fn a_pair_is_two_slots() {
+        let pair = |write: bool, a: Reg, b: Reg| {
+            let (reads, writes): (&[Reg], &[Reg]) = if write { (&[Reg::SP, a, b], &[]) } else { (&[Reg::SP], &[a, b]) };
+            Facts { mem: Some(mem(Reg::SP, 0, 16, !write, write)), ..facts(Class::Move, reads, writes) }
+        };
+        let got = line(vec![sp(-24), pair(true, AX, CX), load(Reg::SP, 8, 8, AX), load(Reg::SP, 0, 8, CX)]);
+        assert_eq!(got, (vec![1], vec![2, 3]));
+        // Two registers of the caller.
+        let kept = line(vec![sp(-24), pair(true, Reg(19), Reg(20)), pair(false, Reg(19), Reg(20)), sp(24)]);
+        assert_eq!(kept, (vec![], vec![]));
     }
 
     #[test]

@@ -96,14 +96,18 @@ fn in_words(code: u8, image: &Image, setter: &Insn, written: &str) -> Option<(St
             let (a, b) = (shown(second)?, shown(third)?);
             Some(if sign { of_one(&format!("{a} - {b}")) } else { both(&a, &b) })
         }
-        // The borrow of a subtraction is the unsigned comparison of what it started with.
-        Opcode::SUBS if !(sign || equality || signed) => {
+        // The borrow and the signed overflow of a subtraction make these the comparison of what it started with.
+        Opcode::SUBS if !(sign || equality) => {
             let (yes, no) = both(&shown(second)?, &shown(third)?);
             Some((format!("{yes} (before `{written}`)"), format!("{no} (before `{written}`)")))
         }
         Opcode::ADDS if discarded && (sign || equality) => {
             let sum = format!("{} + {}", shown(second)?, shown(third)?);
             Some(if sign { of_one(&sum) } else { both(&sum, "0") })
+        }
+        // Compilers compare with a negative number by adding its opposite, which gives the same flags unless it is 0.
+        Opcode::ADDS if discarded && matches!(third, Operand::Immediate(1..) | Operand::ImmShift(1.., _)) => {
+            Some(both(&shown(second)?, &format!("-{}", shown(third)?)))
         }
         // `tst` clears the carry and the overflow, so these compare the result with 0.
         Opcode::ANDS if discarded && (sign || equality || signed) => {
@@ -215,6 +219,19 @@ mod tests {
             words(subs, B_LO),
             pair("x15 < 4 (before `subs x15, x15, #4`)", "x15 >= 4 (before `subs x15, x15, #4`)")
         );
+        assert_eq!(
+            words(subs, B_GT),
+            pair("x15 > 4 (signed) (before `subs x15, x15, #4`)", "x15 <= 4 (signed) (before `subs x15, x15, #4`)")
+        );
+    }
+
+    #[test]
+    fn a_negative_number() {
+        // cmn w0, #1
+        let cmn = Some(0x3100_041F);
+        assert_eq!(words(cmn, B_GT), pair("w0 > -1 (signed)", "w0 <= -1 (signed)"));
+        assert_eq!(words(cmn, B_LO), pair("w0 < -1", "w0 >= -1"));
+        assert_eq!(words(cmn, B_EQ), pair("w0 + 1 == 0", "w0 + 1 != 0"));
     }
 
     #[test]

@@ -9,8 +9,8 @@ use crate::model::{Function, Image, Insn, Reg};
 use crate::names::display;
 use crate::values::Holder;
 
-/// How many instructions back the `adrp` of a low part is looked for. Compilers put other work between the two.
-const PAGE_REACH: usize = 16;
+/// How many instructions back the `adrp` of a low part is looked for. A hoisted one lies before the whole loop.
+const PAGE_REACH: usize = 256;
 
 /// See `isa::text`.
 pub fn text(image: &Image, function: &Function, insn: &Insn, labels: &BTreeMap<u64, String>) -> String {
@@ -85,7 +85,7 @@ fn with_low_part(
     instruction: &Instruction,
 ) -> Option<String> {
     let target = |register: u16, offset: u64| {
-        let page = page_in(image, function, labels, address, register)?;
+        let page = page_in(image, function, address, register)?;
         Some(page.wrapping_add(offset))
     };
     let inner = |target: u64| name_of(image, function, labels, target);
@@ -106,24 +106,16 @@ fn with_low_part(
     })
 }
 
-/// The page that an `adrp` of the same block put into the register, when nothing wrote the register since.
-fn page_in(
-    image: &Image,
-    function: &Function,
-    labels: &BTreeMap<u64, String>,
-    address: u64,
-    register: u16,
-) -> Option<u64> {
+/// The page that an `adrp` before the instruction put into the register, when nothing wrote the register since. It is
+/// looked for past the start of the block, because compilers move an `adrp` out of a loop and leave the low part in it.
+fn page_in(image: &Image, function: &Function, address: u64, register: u16) -> Option<u64> {
     // As a base, 31 is the stack pointer.
     if register == 31 {
         return None;
     }
+    let wanted = u8::try_from(register).ok().and_then(|number| super::facts::register(number, false))?;
     let mut at = address;
     for _ in 0..PAGE_REACH {
-        // A label starts a block.
-        if labels.contains_key(&at) {
-            return None;
-        }
         at = at.checked_sub(4).filter(|&at| at >= function.address)?;
         let before = decoded(image, at)?;
         if before.opcode == Opcode::ADRP
@@ -132,40 +124,33 @@ fn page_in(
         {
             return Some((at & !0xfff).wrapping_add_signed(offset));
         }
-        if ends_block(before.opcode) || may_write(&before, register) {
+        // A call writes what a callee may overwrite, which leaves x19 to x28.
+        if does_not_go_on(before.opcode) || super::facts::facts(&before, at).writes.has(wanted) {
             return None;
         }
     }
     None
 }
 
-fn ends_block(opcode: Opcode) -> bool {
+/// What comes after these is reached from elsewhere, with other contents in the registers.
+fn does_not_go_on(opcode: Opcode) -> bool {
     matches!(
         opcode,
         Opcode::B
-            | Opcode::BL
             | Opcode::BR
-            | Opcode::BLR
+            | Opcode::BRAA
+            | Opcode::BRAAZ
+            | Opcode::BRAB
+            | Opcode::BRABZ
             | Opcode::RET
-            | Opcode::CBZ
-            | Opcode::CBNZ
-            | Opcode::TBZ
-            | Opcode::TBNZ
-            | Opcode::Bcc(_)
-            | Opcode::BCcc(_)
+            | Opcode::RETAA
+            | Opcode::RETAB
+            | Opcode::ERET
+            | Opcode::ERETAA
+            | Opcode::ERETAB
+            | Opcode::BRK
+            | Opcode::UDF
     )
-}
-
-/// Errs towards yes: a store counts its first register too.
-fn may_write(instruction: &Instruction, register: u16) -> bool {
-    let is =
-        |operand: Operand| matches!(operand, Operand::Register(_, n) | Operand::RegisterOrSP(_, n) if n == register);
-    let [first, second, ..] = instruction.operands;
-    let pair = matches!(instruction.opcode, Opcode::LDP | Opcode::LDPSW | Opcode::LDNP | Opcode::LDXP | Opcode::LDAXP);
-    let written_back = instruction.operands.into_iter().any(
-        |operand| matches!(operand, Operand::RegPreIndex(n, _, true) | Operand::RegPostIndex(n, _) if n == register),
-    );
-    is(first) || (pair && is(second)) || written_back
 }
 
 fn name_of(image: &Image, function: &Function, labels: &BTreeMap<u64, String>, address: u64) -> Option<String> {
@@ -259,8 +244,28 @@ mod tests {
         assert_eq!(line(&[0xF940_0509], &[], &[]), "ldr x9, [x8, #8]");
         // x8 is written in between.
         assert_eq!(line(&[adrp, 0x9100_4108, 0xF940_0509], &[], &[]), "ldr x9, [x8, #8]");
-        // Another block.
-        assert_eq!(line(&[adrp, 0xF940_0509], &[], &[(0x1004, "b1")]), "ldr x9, [x8, #8]");
+        // After a `ret` or a `b` the code is reached from elsewhere.
+        assert_eq!(line(&[adrp, 0xD65F_03C0, 0xF940_0509], &[], &[]), "ldr x9, [x8, #8]");
+        assert_eq!(line(&[adrp, 0x1400_0001, 0xF940_0509], &[], &[]), "ldr x9, [x8, #8]");
+        // A callee may overwrite x8.
+        assert_eq!(line(&[adrp, 0x9400_0400, 0xF940_0509], &[], &[]), "ldr x9, [x8, #8]");
+    }
+
+    #[test]
+    fn a_page_hoisted_out_of_a_loop() {
+        // adrp x8, 0x2000; loop: add x9, x9, #1; ldr x9, [x8, #8]
+        let words = [0xB000_0008, 0x9100_0529, 0xF940_0509];
+        assert_eq!(line(&words, &[(0x2008, "table")], &[(0x1004, "b1")]), "ldr x9, [x8, table]");
+        // adrp x20, 0x2000; bl; ldr x9, [x20, #8]: a callee keeps x20.
+        assert_eq!(line(&[0xB000_0014, 0x9400_0400, 0xF940_0689], &[], &[]), "ldr x9, [x20, data]");
+        // str x8, [sp] and b.ne only read.
+        let words = [0xB000_0008, 0xF900_03E8, 0x5400_0001, 0xF940_0509];
+        assert_eq!(line(&words, &[], &[]), "ldr x9, [x8, data]");
+        // Further back than the block.
+        let mut words = vec![0x9100_0529; 40];
+        words.insert(0, 0xB000_0008);
+        words.push(0xF940_0509);
+        assert_eq!(line(&words, &[], &[]), "ldr x9, [x8, data]");
     }
 
     #[test]

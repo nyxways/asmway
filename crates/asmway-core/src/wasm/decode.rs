@@ -11,7 +11,7 @@ use wasmparser::{
     SubType,
 };
 
-use crate::model::{Class, Facts, Flow, Function, Image, Insn, Mem, Reg, RegSet, Signature, Step};
+use crate::model::{Class, Facts, Flow, FrameAddress, Function, Image, Insn, Mem, Reg, RegSet, Signature, Step};
 use crate::names::check_kind;
 
 /// A higher operand stack is taken for damage: only calls with huge signatures, which no module has, grow one this
@@ -19,6 +19,8 @@ use crate::names::check_kind;
 const MAX_HEIGHT: usize = 100_000;
 /// Stack places below this depth have a register.
 const PLACES: usize = 16;
+/// Stands in a `Term` for global 0, which is the stack pointer of what LLVM links. No module has a local this high.
+const STACK: u32 = u32::MAX;
 /// A target that is not known yet.
 const UNSET: u64 = u64::MAX;
 
@@ -42,6 +44,7 @@ pub fn decode(image: &Image, function: &Function) -> Vec<Insn> {
         frames: vec![Frame::new(Kind::Block, 0, Signature { takes: 0, gives: own.gives })],
         stack: Vec::new(),
         versions: BTreeMap::new(),
+        frame_locals: BTreeSet::new(),
         live: true,
     };
     while !walk.frames.is_empty() && !ops.eof() {
@@ -309,6 +312,8 @@ struct Walk<'a> {
     stack: Vec<Value>,
     /// How often each local has been written so far in the code.
     versions: BTreeMap<u32, u32>,
+    /// The locals that hold the frame on the shadow stack.
+    frame_locals: BTreeSet<u32>,
     /// Whether the next operator can be reached.
     live: bool,
 }
@@ -597,6 +602,12 @@ impl Walk<'_> {
                 facts.step = Some(Step { reg, by: constant });
             }
         }
+        match value {
+            Some(Sum { terms: [Some(Term { local: STACK, scale: 1, .. }), None], .. }) => {
+                self.frame_locals.insert(local)
+            }
+            _ => self.frame_locals.remove(&local),
+        };
         let version = version.wrapping_add(1);
         self.versions.insert(local, version);
         if keep {
@@ -628,11 +639,21 @@ impl Walk<'_> {
         let result = match *op {
             Operator::I32Const { value } => Some(Sum::constant(value.into())),
             Operator::I64Const { value } => Some(Sum::constant(value)),
+            Operator::GlobalGet { global_index: 0 } => {
+                Some(Sum { terms: [Some(Term { local: STACK, version: 0, scale: 1 }), None], constant: 0 })
+            }
             _ => match self.stack.get(low..) {
                 Some(&[first, second]) => combine(op, first, second),
                 _ => None,
             },
         };
+        // The frame plus a constant is mostly an address for a call: LLVM puts the offset of an access into the access.
+        if let (Operator::I32Add, Some(Sum { terms: [Some(term), None], constant })) = (op, result)
+            && self.frame_locals.contains(&term.local)
+            && term.scale == 1
+        {
+            facts.frame_address = Some(FrameAddress { base: Reg::SP, offset: Some(constant) });
+        }
         self.replace(low, pushes)?;
         facts.writes = places(low, self.stack.len());
         if let (1, Some(top)) = (pushes, self.stack.last_mut()) {
@@ -640,6 +661,10 @@ impl Walk<'_> {
         }
         self.emit(at, after, Flow::Next, facts);
         Some(())
+    }
+
+    fn on_stack(&self, local: u32) -> bool {
+        local == STACK || self.frame_locals.contains(&local)
     }
 
     /// `depth` is the place of the address. `None` when neither locals nor a register can say where the access goes:
@@ -652,11 +677,15 @@ impl Walk<'_> {
         let known = self.stack.get(depth).copied().flatten().and_then(|sum| {
             let mut base = None;
             let mut index = None;
-            for term in sum.terms.into_iter().flatten() {
+            // The stack is the base also when it is added last.
+            let [first, second] = sum.terms;
+            let swapped = second.is_some_and(|term| self.on_stack(term.local));
+            let terms = if swapped { [second, first] } else { [first, second] };
+            for term in terms.into_iter().flatten() {
                 if term.version != self.version(term.local) {
                     return None;
                 }
-                let reg = local_register(term.local)?;
+                let reg = if self.on_stack(term.local) { Reg::SP } else { local_register(term.local)? };
                 if term.scale == 1 && base.is_none() {
                     base = Some(reg);
                 } else if index.is_none() {
@@ -866,6 +895,38 @@ mod tests {
         // The local is written after it was read: local.get 0; i32.const 0; local.set 0; i32.load; drop; end
         let found = of(&[0x20, 0x00, 0x41, 0x00, 0x21, 0x00, 0x28, 0x02, 0x00, 0x1A, 0x0B]);
         assert_eq!(at(&found, 0x106).mem.map(|mem| (mem.base, mem.disp)), Some((Some(Reg(63)), 0)));
+    }
+
+    #[test]
+    fn the_shadow_stack() {
+        let code = [
+            0x23, 0x00, // 100 global.get 0
+            0x41, 0x10, // 102 i32.const 16
+            0x6B, // 104 i32.sub
+            0x22, 0x03, // 105 local.tee 3
+            0x24, 0x00, // 107 global.set 0
+            0x20, 0x03, // 109 local.get 3
+            0x20, 0x01, // 10b local.get 1
+            0x36, 0x02, 0x0C, // 10d i32.store offset=12
+            0x20, 0x01, // 110 local.get 1
+            0x20, 0x03, // 112 local.get 3
+            0x6A, // 114 i32.add
+            0x28, 0x02, 0x04, // 115 i32.load offset=4
+            0x1A, // 118 drop
+            0x20, 0x00, // 119 local.get 0
+            0x21, 0x03, // 11b local.set 3
+            0x20, 0x03, // 11d local.get 3
+            0x28, 0x02, 0x00, // 11f i32.load
+            0x1A, // 122 drop
+            0x0B, // 123 end
+        ];
+        let found = of(&code);
+        let store = Mem { base: Some(Reg::SP), index: None, scale: 1, disp: 12, size: 4, read: false, write: true };
+        assert_eq!(at(&found, 0x10D).mem, Some(store));
+        let load = Mem { index: Some(Reg(1)), disp: 4, read: true, write: false, ..store };
+        assert_eq!(at(&found, 0x115).mem, Some(load));
+        // The local holds something else now.
+        assert_eq!(at(&found, 0x11F).mem.map(|mem| mem.base), Some(Some(Reg(3))));
     }
 
     #[test]

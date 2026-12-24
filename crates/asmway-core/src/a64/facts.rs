@@ -558,7 +558,8 @@ fn transfer(insn: &Instruction) -> Option<(u16, bool, bool)> {
         | O::LDSMIN(_)
         | O::LDUMAX(_)
         | O::LDUMIN(_) => update(width(first)),
-        O::CASP(_) => update(width(first) * 2),
+        // The width of a pair is already that of both registers.
+        O::CASP(_) => update(width(first)),
         _ => None,
     }
 }
@@ -659,6 +660,7 @@ fn class(insn: &Instruction) -> Class {
         | O::FMINP
         | O::FMAXNMP
         | O::FMINMNP
+        | O::FMINNMP
             if across =>
         {
             Class::Shuffle
@@ -947,7 +949,7 @@ fn class(insn: &Instruction) -> Class {
         | O::UQRSHRN
         | O::UQRSHRN2 => Class::Shift,
 
-        O::FADD | O::FSUB | O::FADDP | O::FABD => Class::FloatAdd,
+        O::FADD | O::FSUB | O::FADDP | O::FABD | O::FCADD => Class::FloatAdd,
         O::FMUL | O::FNMUL | O::FMULX => Class::FloatMul,
         O::FDIV => Class::FloatDiv,
         O::FMADD
@@ -1038,6 +1040,7 @@ fn class(insn: &Instruction) -> Class {
         | O::FMINP
         | O::FMAXNMP
         | O::FMINMNP
+        | O::FMINNMP
         | O::LDSMAX(_)
         | O::LDSMAXB(_)
         | O::LDSMAXH(_)
@@ -1321,6 +1324,29 @@ mod tests {
         let insert = one(0x4e0c_1c20);
         assert_eq!((insert.class, insert.packed, insert.reads), (Class::Shuffle, 16, regs(&[1])));
         assert_eq!((insert.vectors_read, insert.vectors_written), (vecs(&[0]), vecs(&[0])));
+    }
+
+    #[test]
+    fn a_pair_compare_and_swap_moves_two_registers() {
+        // casp x0, x1, x2, x3, [x4]
+        let wide = one(0x4820_7c82);
+        assert!(wide.mem.is_some_and(|mem| mem.read && mem.write && mem.size == 16));
+        assert_eq!((wide.reads, wide.writes), (regs(&[0, 1, 2, 3, 4]), regs(&[0, 1])));
+        // casp w0, w1, w2, w3, [x4]
+        assert_eq!(one(0x0820_7c82).mem.map(|mem| mem.size), Some(8));
+    }
+
+    #[test]
+    fn minimum_number_pairs_and_complex_add() {
+        // fminnmp v0.4s, v1.4s, v2.4s
+        let pairs = one(0x6ea2_c420);
+        assert_eq!((pairs.class, pairs.packed), (Class::Compare, 16));
+        // fminnmp s0, v1.2s
+        let across = one(0x7eb0_c820);
+        assert_eq!((across.class, across.packed, across.vectors_read), (Class::Shuffle, 8, vecs(&[1])));
+        // fcadd v0.4s, v1.4s, v2.4s, #90
+        let complex = one(0x6e82_e420);
+        assert_eq!((complex.class, complex.packed), (Class::FloatAdd, 16));
     }
 
     #[test]

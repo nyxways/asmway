@@ -6,8 +6,10 @@
 
 mod condition;
 mod decode;
+mod expression;
 mod text;
 
 pub use condition::{condition, sets_flags};
 pub use decode::decode;
+pub use expression::statements;
 pub use text::{register, text};

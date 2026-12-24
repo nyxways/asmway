@@ -4,13 +4,9 @@ use std::collections::BTreeMap;
 
 use wasmparser::Operator;
 
-use super::text::{constant, function_name, mnemonic, operator, text};
+use super::expression::{MAX_BEFORE, Machine, relation};
+use super::text::{mnemonic, operator, text};
 use crate::model::{Flow, Function, Image, Insn};
-
-/// How deep operators are put into words inside each other.
-const MAX_DEPTH: u32 = 4;
-/// How many operators before the jump are looked at.
-const MAX_BEFORE: usize = 64;
 
 /// See `isa::condition`.
 pub fn condition(
@@ -38,8 +34,7 @@ pub fn condition(
 
     // `if` jumps past its body when the value is 0.
     let inverted = matches!(operator(image, function, jump), Some(Operator::If { .. }));
-    let stack = Stack { image, ops: &before };
-    match stack.test(before.len()) {
+    match test(image, &before) {
         Some((yes, no)) if inverted => (no, yes),
         Some(words) => words,
         None => {
@@ -50,6 +45,13 @@ pub fn condition(
             (format!("{name}{after}"), format!("not {name}{after}"))
         }
     }
+}
+
+/// When the value on top after the straight code is not 0 and when it is.
+fn test(image: &Image, ops: &[Operator]) -> Option<(String, String)> {
+    let mut machine = Machine::new(image, ops, true);
+    (0..ops.len()).for_each(|at| machine.step(at));
+    machine.test()
 }
 
 /// See `isa::sets_flags`.
@@ -76,282 +78,11 @@ fn is_control(operator: &Operator) -> bool {
             .any(|start| name.starts_with(start))
 }
 
-/// The sign of a comparison, its opposite, and whether it reads the numbers as signed.
-fn relation(name: &str) -> Option<(&'static str, &'static str, bool)> {
-    let (name, signed) = match name.split_once('_') {
-        Some((name, "s")) => (name, true),
-        Some((name, "u")) => (name, false),
-        Some(_) => return None,
-        None => (name, false),
-    };
-    let (yes, no) = match name {
-        "eq" => ("==", "!="),
-        "ne" => ("!=", "=="),
-        "lt" => ("<", ">="),
-        "ge" => (">=", "<"),
-        "le" => ("<=", ">"),
-        "gt" => (">", "<="),
-        _ => return None,
-    };
-    Some((yes, no, signed))
-}
-
-fn arithmetic(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "add" => "+",
-        "sub" => "-",
-        "mul" => "*",
-        "div" | "div_s" | "div_u" => "/",
-        "rem_s" | "rem_u" => "%",
-        "and" => "&",
-        "or" => "|",
-        "xor" => "^",
-        "shl" => "<<",
-        "shr_s" | "shr_u" => ">>",
-        _ => return None,
-    })
-}
-
-/// A value on the operand stack, in words.
-enum Value {
-    /// A name or a number.
-    Atom(String),
-    /// An operation.
-    Compound(String),
-    /// A comparison: when it holds and when it does not.
-    Test(String, String),
-}
-
-impl Value {
-    /// As an operand of arithmetic.
-    fn inner(self) -> String {
-        match self {
-            Self::Atom(text) => text,
-            Self::Compound(text) | Self::Test(text, _) => format!("({text})"),
-        }
-    }
-
-    /// As a side of a comparison, which binds less than arithmetic.
-    fn side(self) -> String {
-        match self {
-            Self::Atom(text) | Self::Compound(text) => text,
-            Self::Test(text, _) => format!("({text})"),
-        }
-    }
-
-    /// When it is not 0 and when it is.
-    fn test(self) -> (String, String) {
-        match self {
-            Self::Atom(text) | Self::Compound(text) => (format!("{text} != 0"), format!("{text} == 0")),
-            Self::Test(yes, no) => (yes, no),
-        }
-    }
-}
-
-/// The operand stack after straight code. A position is the number of operators before it.
-struct Stack<'a> {
-    image: &'a Image,
-    ops: &'a [Operator<'a>],
-}
-
-impl Stack<'_> {
-    /// When the value on top at `end` is not 0 and when it is.
-    fn test(&self, end: usize) -> Option<(String, String)> {
-        self.value(end, 0).map(|(value, _)| value.test())
-    }
-
-    /// How many values an operator takes and gives. `None`: not known here.
-    fn arity(&self, one: &Operator) -> Option<(u32, u32)> {
-        let wasm = self.image.wasm.as_ref();
-        let signature = |index: usize| wasm.and_then(|wasm| wasm.types.get(index));
-        match *one {
-            Operator::Call { function_index } => {
-                let index = usize::try_from(function_index).ok()?;
-                let &(kind, _) = wasm?.functions.get(index)?;
-                signature(kind).map(|found| (found.takes, found.gives))
-            }
-            Operator::CallIndirect { type_index, .. } => {
-                let found = signature(usize::try_from(type_index).ok()?)?;
-                Some((found.takes.checked_add(1)?, found.gives))
-            }
-            Operator::LocalGet { .. }
-            | Operator::GlobalGet { .. }
-            | Operator::I32Const { .. }
-            | Operator::I64Const { .. }
-            | Operator::F32Const { .. }
-            | Operator::F64Const { .. }
-            | Operator::V128Const { .. }
-            | Operator::MemorySize { .. } => Some((0, 1)),
-            Operator::LocalSet { .. } | Operator::GlobalSet { .. } | Operator::Drop => Some((1, 0)),
-            Operator::LocalTee { .. } => Some((1, 1)),
-            Operator::Select | Operator::TypedSelect { .. } | Operator::V128Bitselect => Some((3, 1)),
-            Operator::I8x16Shuffle { .. } => Some((2, 1)),
-            Operator::Nop => Some((0, 0)),
-            _ => {
-                let name = mnemonic(one);
-                let (_, rest) = name.split_once('.')?;
-                if rest.contains("atomic") {
-                    return None;
-                }
-                if rest.starts_with("load") {
-                    Some((if rest.ends_with("_lane") { 2 } else { 1 }, 1))
-                } else if rest.starts_with("store") {
-                    Some((2, 0))
-                } else if relation(rest).is_some()
-                    || arithmetic(rest).is_some()
-                    || matches!(rest, "rotl" | "rotr" | "min" | "max" | "pmin" | "pmax" | "copysign")
-                    || rest.starts_with("replace_lane")
-                {
-                    Some((2, 1))
-                } else if ["eqz", "clz", "ctz", "popcnt", "abs", "neg", "ceil", "floor", "nearest", "sqrt", "not"]
-                    .contains(&rest)
-                    || ["wrap_", "extend", "trunc", "convert_", "demote_", "promote_", "reinterpret_", "splat"]
-                        .iter()
-                        .any(|start| rest.starts_with(start))
-                    || rest.starts_with("extract_lane")
-                    || matches!(rest, "any_true" | "all_true" | "bitmask")
-                {
-                    Some((1, 1))
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    /// Where the operators start that make what the operator at `at` takes.
-    fn start_of(&self, mut at: usize) -> Option<usize> {
-        let (mut need, _) = self.arity(self.ops.get(at)?)?;
-        while need > 0 {
-            at = at.checked_sub(1)?;
-            let (takes, gives) = self.arity(self.ops.get(at)?)?;
-            need = need.checked_sub(gives)?.checked_add(takes)?;
-        }
-        Some(at)
-    }
-
-    /// A local that is written after `at` no longer names what was read or made there.
-    fn local(&self, index: u32, at: usize) -> Option<Value> {
-        let written = self.ops.get(at.checked_add(1)?..).unwrap_or_default().iter().any(|one| {
-            matches!(*one, Operator::LocalSet { local_index } | Operator::LocalTee { local_index }
-                if local_index == index)
-        });
-        (!written).then(|| Value::Atom(format!("l{index}")))
-    }
-
-    /// The value on top at `end`, and where the operators that make it start.
-    fn value(&self, mut end: usize, depth: u32) -> Option<(Value, usize)> {
-        if depth >= MAX_DEPTH {
-            return None;
-        }
-        // Stores and other operators that give nothing can stand between the value and its use.
-        let (at, one) = loop {
-            let at = end.checked_sub(1)?;
-            let one = self.ops.get(at)?;
-            match self.arity(one)?.1 {
-                0 => end = self.start_of(at)?,
-                1 => break (at, one),
-                _ => return None,
-            }
-        };
-        let deeper = depth.saturating_add(1);
-        let atom = |text: String| Some(Value::Atom(text));
-        let value = match *one {
-            Operator::LocalGet { local_index } | Operator::LocalTee { local_index } => self.local(local_index, at),
-            Operator::GlobalGet { global_index } => atom(format!("g{global_index}")),
-            Operator::I32Const { value } => atom(constant(self.image, i64::from(value))),
-            Operator::I64Const { value } => atom(constant(self.image, value)),
-            Operator::F32Const { value } => atom(f32::from_bits(value.bits()).to_string()),
-            Operator::F64Const { value } => atom(f64::from_bits(value.bits()).to_string()),
-            Operator::Call { function_index } => {
-                function_name(self.image, function_index).and_then(|name| atom(format!("{name}()")))
-            }
-            _ => return self.operation(at, one, deeper),
-        };
-        Some((value?, self.start_of(at)?))
-    }
-
-    /// The value of an operator that works on other values.
-    fn operation(&self, at: usize, one: &Operator, depth: u32) -> Option<(Value, usize)> {
-        let name = mnemonic(one);
-        let (kind, rest) = name.split_once('.')?;
-        let takes = self.arity(one)?.0;
-        let (top, start) = self.value(at, depth)?;
-        if takes == 1 {
-            let value = if rest == "eqz" {
-                match top {
-                    Value::Test(yes, no) => Value::Test(no, yes),
-                    other => {
-                        let (yes, no) = other.test();
-                        Value::Test(no, yes)
-                    }
-                }
-            } else if rest.starts_with("load") {
-                let address = top.side();
-                let offset = match *one {
-                    Operator::I32Load { memarg }
-                    | Operator::I64Load { memarg }
-                    | Operator::F32Load { memarg }
-                    | Operator::F64Load { memarg }
-                    | Operator::I32Load8S { memarg }
-                    | Operator::I32Load8U { memarg }
-                    | Operator::I32Load16S { memarg }
-                    | Operator::I32Load16U { memarg }
-                    | Operator::I64Load8S { memarg }
-                    | Operator::I64Load8U { memarg }
-                    | Operator::I64Load16S { memarg }
-                    | Operator::I64Load16U { memarg }
-                    | Operator::I64Load32S { memarg }
-                    | Operator::I64Load32U { memarg } => memarg.offset,
-                    _ => return None,
-                };
-                let offset = match i64::try_from(offset).ok()? {
-                    0 => String::new(),
-                    offset => format!(" + {}", constant(self.image, offset)),
-                };
-                Value::Atom(format!("[{address}{offset}]"))
-            } else if rest.starts_with("wrap_") || rest.starts_with("extend") {
-                top
-            } else {
-                return None;
-            };
-            return Some((value, start));
-        }
-        if takes != 2 {
-            return None;
-        }
-        let (under, start) = self.value(start, depth)?;
-        let value = if let Some((yes, no, signed)) = relation(rest) {
-            let (a, b) = (under.side(), top.side());
-            let note = if signed { " (signed)" } else { "" };
-            let holds = format!("{a} {yes} {b}{note}");
-            // With a NaN, neither an order nor its opposite holds.
-            let fails = if kind.starts_with('f') && !matches!(yes, "==" | "!=") {
-                format!("not {holds}")
-            } else {
-                format!("{a} {no} {b}{note}")
-            };
-            Value::Test(holds, fails)
-        } else {
-            let mut sign = arithmetic(rest)?;
-            let a = under.inner();
-            let mut b = top.inner();
-            if sign == "+"
-                && let Some(number) = b.strip_prefix('-')
-            {
-                sign = "-";
-                b = number.to_owned();
-            }
-            Value::Compound(format!("{a} {sign} {b}"))
-        };
-        Some((value, start))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use wasmparser::MemArg;
 
+    use super::super::expression::MAX_DEPTH;
     use super::*;
     use crate::model::{Signature, Wasm};
 
@@ -361,7 +92,7 @@ mod tests {
             wasm: Some(Wasm { types: vec![Signature { takes: 1, gives: 1 }], functions: vec![(0, 0x500)] }),
             ..Image::default()
         };
-        Stack { image: &image, ops }.test(ops.len())
+        test(&image, ops)
     }
 
     fn pair(yes: &str, no: &str) -> Option<(String, String)> {
@@ -404,7 +135,7 @@ mod tests {
     #[test]
     fn values_that_are_tested_against_zero() {
         assert_eq!(words(&[get(1)]), pair("l1 != 0", "l1 == 0"));
-        assert_eq!(words(&[get(0), load(8)]), pair("[l0 + 8] != 0", "[l0 + 8] == 0"));
+        assert_eq!(words(&[get(0), load(8)]), pair("load32(l0 + 8) != 0", "load32(l0 + 8) == 0"));
         let counter = [get(14), number(-4), Operator::I32Add, tee(14)];
         assert_eq!(words(&counter), pair("l14 != 0", "l14 == 0"));
         assert_eq!(words(&[get(2), Operator::Call { function_index: 0 }]), pair("mix() != 0", "mix() == 0"));
@@ -418,6 +149,20 @@ mod tests {
         let set = Operator::LocalSet { local_index: 7 };
         let ops = [get(0), get(2), set, get(2), get(3), store, get(1), Operator::I32Eq];
         assert_eq!(words(&ops), pair("l0 == l1", "l0 != l1"));
+    }
+
+    #[test]
+    fn signs_and_widths_are_said() {
+        let shifted = [get(0), number(4), Operator::I32ShrS];
+        assert_eq!(words(&shifted), pair("l0 >>s 4 != 0", "l0 >>s 4 == 0"));
+        // Sign extension of the low byte changes the value, and so does a wrap.
+        assert_eq!(words(&[get(0), Operator::I32Extend8S]), pair("sext8(l0) != 0", "sext8(l0) == 0"));
+        assert_eq!(words(&[get(0), Operator::I32WrapI64, Operator::I32Eqz]), pair("low32(l0) == 0", "low32(l0) != 0"));
+        let masked = [get(0), get(1), Operator::I32And, load(4)];
+        assert_eq!(words(&masked), pair("load32((l0 & l1) + 4) != 0", "load32((l0 & l1) + 4) == 0"));
+        // A load is not said after a store that can change it.
+        let store = Operator::I32Store { memarg: zero() };
+        assert_eq!(words(&[get(0), load(0), get(1), get(2), store, Operator::I32Eqz]), None);
     }
 
     #[test]

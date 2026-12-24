@@ -394,9 +394,6 @@ fn class(insn: &Instruction) -> Class {
         | M::Movntdq
         | M::Movntdqa
         | M::Lddqu
-        | M::Movddup
-        | M::Movshdup
-        | M::Movsldup
         | M::Movmskps
         | M::Movmskpd
         | M::Pmovmskb
@@ -426,9 +423,6 @@ fn class(insn: &Instruction) -> Class {
         | M::Vmovntdq
         | M::Vmovntdqa
         | M::Vlddqu
-        | M::Vmovddup
-        | M::Vmovshdup
-        | M::Vmovsldup
         | M::Vmovmskps
         | M::Vmovmskpd
         | M::Vpmovmskb
@@ -1100,6 +1094,9 @@ fn class(insn: &Instruction) -> Class {
         | M::Psrldq
         | M::Movlhps
         | M::Movhlps
+        | M::Movddup
+        | M::Movshdup
+        | M::Movsldup
         | M::Vshufps
         | M::Vshufpd
         | M::Vpshufb
@@ -1144,6 +1141,9 @@ fn class(insn: &Instruction) -> Class {
         | M::Vpsrldq
         | M::Vmovlhps
         | M::Vmovhlps
+        | M::Vmovddup
+        | M::Vmovshdup
+        | M::Vmovsldup
         | M::Vpermd
         | M::Vpermq
         | M::Vpermps

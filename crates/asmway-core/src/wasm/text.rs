@@ -71,7 +71,7 @@ fn visitor_name(operator: &Operator) -> &'static str {
 }
 
 /// The memory operand and the lane number, which many operators have under the same field names.
-fn immediates(operator: &Operator) -> (Option<MemArg>, Option<u8>) {
+pub(super) fn immediates(operator: &Operator) -> (Option<MemArg>, Option<u8>) {
     let mut memory = None;
     let mut number = None;
     macro_rules! field {
@@ -115,6 +115,24 @@ pub(super) fn constant(image: &Image, value: i64) -> String {
     }
 }
 
+/// The number of a `const` operator.
+pub(super) fn literal(image: &Image, operator: &Operator) -> Option<String> {
+    Some(match *operator {
+        Operator::I32Const { value } => constant(image, i64::from(value)),
+        Operator::I64Const { value } => constant(image, value),
+        Operator::F32Const { value } => {
+            let number = f32::from_bits(value.bits());
+            if number.is_nan() { format!("nan:0x{:08x}", value.bits()) } else { number.to_string() }
+        }
+        Operator::F64Const { value } => {
+            let number = f64::from_bits(value.bits());
+            if number.is_nan() { format!("nan:0x{:016x}", value.bits()) } else { number.to_string() }
+        }
+        Operator::V128Const { value } => format!("0x{:032x}", u128::from_le_bytes(*value.bytes())),
+        _ => return None,
+    })
+}
+
 /// The display name of the function with this index.
 pub(super) fn function_name(image: &Image, index: u32) -> Option<String> {
     let index = usize::try_from(index).ok()?;
@@ -145,17 +163,11 @@ fn operand(image: &Image, insn: &Insn, labels: &BTreeMap<u64, String>, operator:
         | Operator::LocalTee { local_index: index }
         | Operator::GlobalGet { global_index: index }
         | Operator::GlobalSet { global_index: index } => Some(index.to_string()),
-        Operator::I32Const { value } => Some(constant(image, i64::from(value))),
-        Operator::I64Const { value } => Some(constant(image, value)),
-        Operator::F32Const { value } => {
-            let number = f32::from_bits(value.bits());
-            Some(if number.is_nan() { format!("nan:0x{:08x}", value.bits()) } else { number.to_string() })
-        }
-        Operator::F64Const { value } => {
-            let number = f64::from_bits(value.bits());
-            Some(if number.is_nan() { format!("nan:0x{:016x}", value.bits()) } else { number.to_string() })
-        }
-        Operator::V128Const { value } => Some(format!("0x{:032x}", u128::from_le_bytes(*value.bytes()))),
+        Operator::I32Const { .. }
+        | Operator::I64Const { .. }
+        | Operator::F32Const { .. }
+        | Operator::F64Const { .. }
+        | Operator::V128Const { .. } => literal(image, operator),
         Operator::I8x16Shuffle { lanes } => Some(lanes.map(|lane| lane.to_string()).join(" ")),
         Operator::Call { function_index }
         | Operator::ReturnCall { function_index }

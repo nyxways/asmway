@@ -95,9 +95,10 @@ fn shape(image: &Image, cfg: &Cfg, around: Option<&Loop>, own: &[usize], spills:
                 shape.spill_loads.push(insn.address);
             }
             let Some(mem) = facts.mem else { continue };
+            let stack =
+                !spills.shared.contains(&index) && (mem.base == Some(Reg::SP) || (framed && mem.base == Some(Reg::BP)));
             if mem.read && !spill_load {
                 shape.loads = shape.loads.saturating_add(1);
-                let stack = mem.base == Some(Reg::SP) || (framed && mem.base == Some(Reg::BP));
                 let constant = mem.base.is_none() && mem.index.is_none();
                 if around.is_some() && !stack && !constant && invariant(&mem, &written) {
                     shape.fixed_loads.push(insn.address);
@@ -105,7 +106,7 @@ fn shape(image: &Image, cfg: &Cfg, around: Option<&Loop>, own: &[usize], spills:
             }
             if mem.write && !spill_store {
                 shape.stores = shape.stores.saturating_add(1);
-                if around.is_some() && mem.base != Some(Reg::SP) && invariant(&mem, &written) {
+                if around.is_some() && !stack && invariant(&mem, &written) {
                     shape.fixed_stores.push(insn.address);
                 }
             }
@@ -244,7 +245,9 @@ fn writes(cfg: &Cfg, around: &Loop) -> [u32; 64] {
     let mut counts = [0_u32; 64];
     for insn in around.blocks.iter().flat_map(|&block| cfg.insns_of(block)) {
         for (number, count) in (0..).zip(counts.iter_mut()) {
-            if insn.facts.writes.has(Reg(number)) {
+            // A call leaves the stack pointer as it was.
+            let kept = Reg(number) == Reg::SP && matches!(insn.flow, Flow::Call(_));
+            if insn.facts.writes.has(Reg(number)) && !kept {
                 *count = count.saturating_add(1);
             }
         }
@@ -490,7 +493,7 @@ mod tests {
             jump_back(),
         ];
         let cfg = cfg(vec![(body, vec![0], false)]);
-        let spills = Spills { stores: BTreeSet::from([1]), loads: BTreeSet::from([2]) };
+        let spills = Spills { stores: BTreeSet::from([1]), loads: BTreeSet::from([2]), ..Spills::default() };
         let (loops, _) = shapes(&Image::default(), &cfg, &[lone(0, vec![0])], &spills);
         let shape = &loops[0];
         assert_eq!(shape.fixed_stores, [0]);
@@ -531,6 +534,18 @@ mod tests {
     }
 
     #[test]
+    fn a_store_through_the_frame_pointer_is_to_the_stack() {
+        let mut frame = plain(Class::IntAdd);
+        frame.facts.writes.add(Reg::BP);
+        frame.facts.frame_address = Some(FrameAddress { base: Reg::SP, offset: Some(64) });
+        let body = vec![access(Class::Move, Reg::BP, -8, true), jump_back()];
+        let cfg = cfg(vec![(body, vec![0, 1], false), (vec![frame], vec![], false)]);
+        let (loops, _) = shapes(&Image::default(), &cfg, &[lone(0, vec![0])], &Spills::default());
+        assert!(loops[0].fixed_stores.is_empty());
+        assert_eq!(loops[0].stores, 1);
+    }
+
+    #[test]
     fn branches_that_choose_within_a_turn() {
         // The guard of an inner loop, then a branch round one block, then the way back.
         let cfg = cfg(vec![
@@ -566,6 +581,17 @@ mod tests {
         };
         assert_eq!(copies_of([1, 2]), 1);
         assert_eq!(copies_of([1, 1]), 2);
+    }
+
+    #[test]
+    fn a_call_does_not_move_a_variable_on_the_stack() {
+        let mut call = insn(Class::Control, Flow::Call(None));
+        call.facts.writes.add(Reg::SP);
+        let body = vec![access(Class::Move, Reg::SP, 40, true), call, jump_back()];
+        let cfg = cfg(vec![(body, vec![0], false)]);
+        let of = |spills| shapes(&Image::default(), &cfg, &[lone(0, vec![0])], &spills).0[0].fixed_stores.clone();
+        assert_eq!(of(Spills { shared: BTreeSet::from([0]), ..Spills::default() }), [0]);
+        assert!(of(Spills::default()).is_empty());
     }
 
     #[test]

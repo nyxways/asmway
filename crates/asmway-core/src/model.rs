@@ -305,6 +305,8 @@ pub struct Loop {
 pub struct Spills {
     pub stores: BTreeSet<usize>,
     pub loads: BTreeSet<usize>,
+    /// Accesses to stack memory whose address other code was given: a variable of the program, and no spill.
+    pub shared: BTreeSet<usize>,
 }
 
 /// What a set of instructions does: a loop without its inner loops, or a function without its loops.

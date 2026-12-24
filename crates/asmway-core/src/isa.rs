@@ -36,6 +36,18 @@ pub fn text(image: &Image, function: &Function, insn: &Insn, labels: &BTreeMap<u
     }
 }
 
+/// The instructions of one block as lines of text, each with the address of the instruction that it is about. In
+/// WebAssembly, operators that only compute are folded into the line of the one that uses them.
+#[must_use]
+pub fn lines(image: &Image, function: &Function, insns: &[Insn], labels: &BTreeMap<u64, String>) -> Vec<(u64, String)> {
+    match image.arch {
+        Arch::X86_64 | Arch::Aarch64 => {
+            insns.iter().map(|insn| (insn.address, text(image, function, insn, labels))).collect()
+        }
+        Arch::Wasm => wasm::statements(image, function, insns, labels),
+    }
+}
+
 /// When a conditional jump is taken and when it is not, in words. `setter` is the last instruction before it for which
 /// `sets_flags` holds.
 #[must_use]

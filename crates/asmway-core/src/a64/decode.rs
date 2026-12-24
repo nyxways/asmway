@@ -1,5 +1,7 @@
 //! The instructions of a function, found by following its control flow.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use yaxpeax_arch::{Decoder, U8Reader};
 use yaxpeax_arm::armv8::a64::{InstDecoder, Instruction, Opcode, Operand, ShiftStyle, SizeCode};
 
@@ -10,6 +12,8 @@ use crate::names::check_kind;
 const MAX_TABLE_ENTRIES: u64 = 4096;
 /// How many instructions before an indirect jump or call are searched for what made its register.
 const LOOKBACK: usize = 32;
+/// How many edges are followed, over all paths, to find the address that a register holds.
+const MAX_STEPS: u32 = 1024;
 
 /// The instructions that can be reached, sorted by address. See `isa::decode`.
 #[must_use]
@@ -23,6 +27,7 @@ pub fn decode(image: &Image, function: &Function) -> Vec<Insn> {
         insns: Vec::new(),
         work: vec![0],
         indirect: Vec::new(),
+        jumps: BTreeMap::new(),
     };
     loop {
         while let Some(slot) = walk.work.pop() {
@@ -61,13 +66,24 @@ struct Walk<'a> {
     work: Vec<usize>,
     /// Indexes into `insns` of jumps that may go through a table.
     indirect: Vec<usize>,
+    /// For each word that is jumped to, the words that jump to it.
+    jumps: BTreeMap<usize, Vec<usize>>,
 }
 
-/// An instruction that runs straight into a later one.
+/// An instruction that runs into a later one.
 struct Earlier {
     instruction: Instruction,
     address: u64,
     writes: RegSet,
+    /// Control leaves it by its jump, not by going on to the next word.
+    jumped: bool,
+}
+
+/// How an instruction makes an address.
+enum Source {
+    Made(u64),
+    /// The sum of what a register holds and a constant.
+    Sum(Reg, u64),
 }
 
 struct Table {
@@ -117,9 +133,15 @@ impl Walk<'_> {
             }
             let next = slot.saturating_add(1);
             let then = match flow {
-                Flow::Jump(target) => self.slot_of(target),
+                Flow::Jump(target) => {
+                    let to = self.slot_of(target);
+                    self.jumps_to(to, slot);
+                    to
+                }
                 Flow::Branch(target) => {
-                    self.work.extend(self.slot_of(target));
+                    let to = self.slot_of(target);
+                    self.jumps_to(to, slot);
+                    self.work.extend(to);
                     Some(next)
                 }
                 Flow::Next | Flow::Call(_) | Flow::TailBranch(_) => Some(next),
@@ -128,6 +150,12 @@ impl Walk<'_> {
             self.insns.push(Insn { address, len: u8::try_from(left.min(4)).unwrap_or(4), flow, facts });
             let Some(then) = then else { return };
             slot = then;
+        }
+    }
+
+    fn jumps_to(&mut self, to: Option<usize>, from: usize) {
+        if let Some(to) = to {
+            self.jumps.entry(to).or_default().push(from);
         }
     }
 
@@ -195,7 +223,7 @@ impl Walk<'_> {
         let Some(slot) = self.insns.get(index).and_then(|insn| self.slot_of(insn.address)) else { return };
         let Some(jump) = self.word(slot) else { return };
         let [first, ..] = jump.operands;
-        let Some(table) = gpr(first).and_then(|register| table_of(register, &self.before(slot))) else { return };
+        let Some(table) = gpr(first).and_then(|register| self.table_of(register, slot)) else { return };
         // Without a bound, narrow entries would nearly all look like places in the function.
         let unbounded = if table.width >= 4 { MAX_TABLE_ENTRIES } else { 0 };
         let count = table.bound.unwrap_or(unbounded).min(MAX_TABLE_ENTRIES);
@@ -207,6 +235,9 @@ impl Walk<'_> {
             return;
         }
         let slots: Vec<usize> = targets.iter().rev().filter_map(|&target| self.slot_of(target)).collect();
+        for &to in &slots {
+            self.jumps_to(Some(to), slot);
+        }
         self.work.extend(slots);
         if let Some(insn) = self.insns.get_mut(index) {
             insn.flow = Flow::Switch(targets);
@@ -229,21 +260,125 @@ impl Walk<'_> {
         })
     }
 
-    /// The instructions that run straight into the one at `slot`, the nearest first.
+    fn insn(&self, slot: usize) -> Option<&Insn> {
+        self.decoded.get(slot).copied().flatten().and_then(|at| self.insns.get(at))
+    }
+
+    /// The word before `slot`, when control goes on from it.
+    fn above(&self, slot: usize) -> Option<usize> {
+        let previous = slot.checked_sub(1)?;
+        let flow = &self.insn(previous)?.flow;
+        matches!(flow, Flow::Next | Flow::Branch(_) | Flow::TailBranch(_) | Flow::Call(_)).then_some(previous)
+    }
+
+    /// The instructions that run into the one at `slot`, the nearest first: those above it, and, where nothing comes
+    /// from above, the only jump that leads there.
     fn before(&self, slot: usize) -> Vec<Earlier> {
         let mut found = Vec::new();
-        for previous in (0..slot).rev().take(LOOKBACK) {
-            let Some(insn) = self.decoded.get(previous).copied().flatten().and_then(|at| self.insns.get(at)) else {
-                break;
+        let mut at = slot;
+        while found.len() < LOOKBACK {
+            let (previous, jumped) = match (self.above(at), self.jumps.get(&at).map(Vec::as_slice)) {
+                (Some(previous), _) => (previous, false),
+                (None, Some(&[previous])) => (previous, true),
+                _ => break,
             };
-            let goes_on = matches!(insn.flow, Flow::Next | Flow::Branch(_) | Flow::TailBranch(_) | Flow::Call(_));
-            if !goes_on {
-                break;
-            }
+            let Some(insn) = self.insn(previous) else { break };
             let Some(instruction) = self.word(previous) else { break };
-            found.push(Earlier { instruction, address: insn.address, writes: insn.facts.writes });
+            found.push(Earlier { instruction, address: insn.address, writes: insn.facts.writes, jumped });
+            at = previous;
         }
         found
+    }
+
+    /// The address that `register` holds before `slot`, when every known path there made the same one. A compiler can
+    /// make the address of a table before the loop that the jump is in.
+    fn address_at(&self, slot: usize, register: Reg) -> Option<u64> {
+        let mut states = vec![(slot, register, 0u64)];
+        let mut seen = BTreeSet::new();
+        let mut found = None;
+        let mut steps = MAX_STEPS;
+        while let Some((at, register, added)) = states.pop() {
+            if !seen.insert((at, register.0, added)) {
+                continue;
+            }
+            // The function can be entered with anything in the register.
+            if at == 0 {
+                return None;
+            }
+            for previous in self.above(at).into_iter().chain(self.jumps.get(&at).into_iter().flatten().copied()) {
+                steps = steps.checked_sub(1)?;
+                let insn = self.insn(previous)?;
+                if !insn.facts.writes.has(register) {
+                    states.push((previous, register, added));
+                    continue;
+                }
+                match source(&self.word(previous)?, insn.address)? {
+                    Source::Made(address) => {
+                        let address = address.wrapping_add(added);
+                        if found.replace(address).is_some_and(|other| other != address) {
+                            return None;
+                        }
+                    }
+                    Source::Sum(from, more) => states.push((previous, from, added.wrapping_add(more))),
+                }
+            }
+        }
+        found
+    }
+
+    /// The table that the jump at `slot` goes through: its register is loaded from it, or is the sum of an entry and
+    /// the address that the entries are relative to.
+    fn table_of(&self, register: Reg, slot: usize) -> Option<Table> {
+        let before = self.before(slot);
+        let (writer, rest) = writer_of(&before, register)?;
+        match writer.instruction.opcode {
+            Opcode::LDR => self.loaded(writer, 8, false, None),
+            Opcode::ADD => {
+                let [_, first, second, _] = writer.instruction.operands;
+                let extension = match second {
+                    Operand::RegShift(style, ..) => Some(style),
+                    _ => None,
+                };
+                let first = gpr(first)?;
+                let (second, shift) = shifted(second)?;
+                let swapped = (shift == 0).then_some((first, second));
+                [Some((second, first)), swapped].into_iter().flatten().find_map(|(entry, base)| {
+                    let (load, _) = writer_of(rest, entry)?;
+                    let (width, signed) = match load.instruction.opcode {
+                        Opcode::LDRB => (1, false),
+                        Opcode::LDRSB => (1, true),
+                        Opcode::LDRH => (2, false),
+                        Opcode::LDRSH => (2, true),
+                        Opcode::LDR if matches!(load.instruction.operands, [Operand::Register(SizeCode::W, _), ..]) => {
+                            (4, false)
+                        }
+                        Opcode::LDRSW => (4, true),
+                        _ => return None,
+                    };
+                    // GCC loads an entry without its sign and extends it in the addition.
+                    let signed = signed
+                        || matches!(
+                            (extension, width),
+                            (Some(ShiftStyle::SXTB), 1) | (Some(ShiftStyle::SXTH), 2) | (Some(ShiftStyle::SXTW), 4)
+                        );
+                    let relative = self.address_at(self.slot_of(writer.address)?, base)?;
+                    self.loaded(load, width, signed, Some((relative, shift)))
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The table that `load` reads an entry of, at `[table, index]` scaled by the width of an entry.
+    fn loaded(&self, load: &Earlier, width: u8, signed: bool, relative: Option<(u64, u8)>) -> Option<Table> {
+        let [_, Operand::RegRegOffset(base, index, _, _, amount), ..] = load.instruction.operands else { return None };
+        if 1u8.checked_shl(u32::from(amount)) != Some(width) {
+            return None;
+        }
+        let slot = self.slot_of(load.address)?;
+        let address = self.address_at(slot, numbered_or_sp(base))?;
+        let bound = numbered(index).and_then(|index| bound_of(&self.before(slot), index));
+        Some(Table { address, width, signed, relative, bound })
     }
 
     /// Makes control that would go on past the decoded instructions stop.
@@ -322,79 +457,56 @@ fn writer_of(before: &[Earlier], register: Reg) -> Option<(&Earlier, &[Earlier])
     before.get(at..)?.split_first()
 }
 
-/// The address in `register`, when `adr` or `adrp`, with additions and moves after it, made it.
-fn value_of(mut before: &[Earlier], mut register: Reg) -> Option<u64> {
-    let mut added = 0u64;
-    loop {
-        let (writer, rest) = writer_of(before, register)?;
-        let [_, second, third, _] = writer.instruction.operands;
-        match writer.instruction.opcode {
-            Opcode::ADR => return Some(target_of(second, writer.address)?.wrapping_add(added)),
-            Opcode::ADRP => return Some(target_of(second, writer.address & !0xFFF)?.wrapping_add(added)),
-            Opcode::ADD => {
-                added = added.wrapping_add(immediate(third)?);
-                register = gpr(second)?;
-            }
-            Opcode::ORR if matches!(second, Operand::Register(_, 31)) => {
-                register = shifted(third).filter(|&(_, amount)| amount == 0)?.0;
-            }
-            _ => return None,
-        }
-        before = rest;
-    }
-}
-
-/// The table that the jump through `register` goes through: the register is loaded from it, or is the sum of an entry
-/// and the address that the entries are relative to.
-fn table_of(register: Reg, before: &[Earlier]) -> Option<Table> {
-    let (writer, rest) = writer_of(before, register)?;
-    match writer.instruction.opcode {
-        Opcode::LDR => loaded(writer, rest, 8, false, None),
-        Opcode::ADD => {
-            let [_, first, second, _] = writer.instruction.operands;
-            let first = gpr(first)?;
-            let (second, shift) = shifted(second)?;
-            let swapped = (shift == 0).then_some((first, second));
-            [Some((second, first)), swapped].into_iter().flatten().find_map(|(entry, base)| {
-                let (load, older) = writer_of(rest, entry)?;
-                let (width, signed) = match load.instruction.opcode {
-                    Opcode::LDRB => (1, false),
-                    Opcode::LDRSB => (1, true),
-                    Opcode::LDRH => (2, false),
-                    Opcode::LDRSH => (2, true),
-                    Opcode::LDRSW => (4, true),
-                    _ => return None,
-                };
-                loaded(load, older, width, signed, Some((value_of(rest, base)?, shift)))
-            })
+/// What `instruction` puts into the register that it writes, when that is part of making an address.
+fn source(instruction: &Instruction, address: u64) -> Option<Source> {
+    let [_, second, third, _] = instruction.operands;
+    match instruction.opcode {
+        Opcode::ADR => target_of(second, address).map(Source::Made),
+        Opcode::ADRP => target_of(second, address & !0xFFF).map(Source::Made),
+        Opcode::ADD => Some(Source::Sum(gpr(second)?, immediate(third)?)),
+        Opcode::ORR if matches!(second, Operand::Register(_, 31)) => {
+            shifted(third).filter(|&(_, amount)| amount == 0).map(|(from, _)| Source::Sum(from, 0))
         }
         _ => None,
     }
 }
 
-/// The table that `load` reads an entry of, at `[table, index]` scaled by the width of an entry.
-fn loaded(load: &Earlier, before: &[Earlier], width: u8, signed: bool, relative: Option<(u64, u8)>) -> Option<Table> {
-    let [_, Operand::RegRegOffset(base, index, _, _, amount), ..] = load.instruction.operands else { return None };
-    if 1u8.checked_shl(u32::from(amount)) != Some(width) {
-        return None;
+/// The address in `register`, when `adr` or `adrp`, with additions and moves after it, made it.
+fn value_of(mut before: &[Earlier], mut register: Reg) -> Option<u64> {
+    let mut added = 0u64;
+    loop {
+        let (writer, rest) = writer_of(before, register)?;
+        match source(&writer.instruction, writer.address)? {
+            Source::Made(address) => return Some(address.wrapping_add(added)),
+            Source::Sum(from, more) => {
+                added = added.wrapping_add(more);
+                register = from;
+            }
+        }
+        before = rest;
     }
-    let address = value_of(before, numbered_or_sp(base))?;
-    let bound = numbered(index).and_then(|index| bound_of(before, index));
-    Some(Table { address, width, signed, relative, bound })
 }
 
-/// The number of entries, from `cmp index, n` and the `b.hi` or `b.hs` to the default case after it.
+/// The number of entries, from a compare of the index with a constant and the branch after it that leads here only when
+/// the index is in range, or else from a mask of the index.
 fn bound_of(before: &[Earlier], index: Reg) -> Option<u64> {
     let mut register = index;
     // What to add to the constant of the compare, when the branch after it has been seen.
     let mut guard = None;
+    let mut mask = None;
     for earlier in before {
         let [first, second, third, _] = earlier.instruction.operands;
         let writes = earlier.writes.has(register);
         match earlier.instruction.opcode {
-            Opcode::Bcc(8) => guard = Some(1),
-            Opcode::Bcc(2) => guard = Some(0),
-            Opcode::Bcc(_) | Opcode::CBZ | Opcode::CBNZ | Opcode::TBZ | Opcode::TBNZ => guard = None,
+            // `hi` and `hs` are passed by, `ls` and `lo` are taken.
+            Opcode::Bcc(condition) => {
+                guard = match (condition, earlier.jumped) {
+                    (8, false) | (9, true) => Some(1),
+                    (2, false) | (3, true) => Some(0),
+                    _ => None,
+                };
+            }
+            Opcode::CBZ | Opcode::CBNZ | Opcode::TBZ | Opcode::TBNZ => guard = None,
             Opcode::SUBS if matches!(first, Operand::Register(_, 31)) => {
                 if gpr(second) == Some(register)
                     && let Some(extra) = guard
@@ -405,17 +517,34 @@ fn bound_of(before: &[Earlier], index: Reg) -> Option<u64> {
                 guard = None;
             }
             // A move or an extension of the index.
-            Opcode::ORR if writes && matches!(second, Operand::Register(_, 31)) => register = shifted(third)?.0,
-            Opcode::AND if writes && matches!(third, Operand::Immediate(_) | Operand::Imm64(_)) => {
-                register = gpr(second)?;
+            Opcode::ORR if writes && matches!(second, Operand::Register(_, 31)) => match shifted(third) {
+                Some((from, _)) => register = from,
+                None => break,
+            },
+            Opcode::AND if writes => {
+                let bits = match third {
+                    Operand::Immediate(value) => u64::from(value),
+                    Operand::Imm64(value) => value,
+                    _ => break,
+                };
+                if bits & bits.wrapping_add(1) == 0 {
+                    mask = mask.or(Some(bits.saturating_add(1)));
+                }
+                match gpr(second) {
+                    Some(from) => register = from,
+                    None => break,
+                }
             }
-            Opcode::UBFM if writes && matches!(third, Operand::Immediate(0)) => register = gpr(second)?,
-            _ if writes => return None,
-            Opcode::SUBS | Opcode::ADDS | Opcode::ANDS => guard = None,
+            Opcode::UBFM | Opcode::SBFM if writes && matches!(third, Operand::Immediate(0)) => match gpr(second) {
+                Some(from) => register = from,
+                None => break,
+            },
+            _ if writes => break,
+            Opcode::SUBS | Opcode::ADDS | Opcode::ANDS | Opcode::CCMP | Opcode::CCMN | Opcode::FCMP => guard = None,
             _ => {}
         }
     }
-    None
+    mask
 }
 
 #[cfg(test)]
@@ -563,5 +692,66 @@ mod tests {
         let found = flows_in(vec![segment(0x1000, bytes(&code)), segment(0x2010, vec![0; 4])], 44, &[]);
         assert_eq!(found.get(7), Some(&(0x101C, Flow::TailCall(None))));
         assert_eq!(of(&[BR_X8]), [(0x1000, Flow::TailCall(None))]);
+    }
+    #[test]
+    fn a_table_as_gcc_writes_it() {
+        // ldrb w11, [x9, w8, uxtw]; adr x10, 0x1024; add x10, x10, w11, sxtb #2
+        let mut code = SWITCH;
+        code[4] = 0x3868_492B;
+        code[5] = 0x1000_008A;
+        code[6] = 0x8B2B_894A;
+        let table = vec![0xFF, 0, 1];
+        let found = flows_in(vec![segment(0x1000, bytes(&code)), segment(0x2010, table)], 44, &[]);
+        assert_eq!(found.get(7), Some(&(0x101C, Flow::Switch(vec![0x1020, 0x1024, 0x1028]))));
+        // ldr w11, [x9, w8, uxtw #2]; add x10, x10, w11, sxtw #2
+        code[4] = 0xB868_592B;
+        code[6] = 0x8B2B_C94A;
+        let table = bytes(&[u32::MAX, 0, 1]);
+        let found = flows_in(vec![segment(0x1000, bytes(&code)), segment(0x2010, table)], 44, &[]);
+        assert_eq!(found.get(7), Some(&(0x101C, Flow::Switch(vec![0x1020, 0x1024, 0x1028]))));
+    }
+
+    #[test]
+    fn a_table_behind_a_taken_branch() {
+        // cmp w8, #2; b.ls 0x100c; ret; the table block; three returns
+        let mut code = vec![0x7100_091F, 0x5400_0049, RET, 0xB000_0009, 0x9100_4129, 0x1000_008A];
+        code.extend([0x3868_692B, 0x8B0B_094A, BR_X8 | 0x40, RET, RET, RET]);
+        let found = flows_in(vec![segment(0x1000, bytes(&code)), segment(0x2010, vec![0, 1, 2, 0])], 48, &[]);
+        assert_eq!(
+            found.iter().find(|(at, _)| *at == 0x1020),
+            Some(&(0x1020, Flow::Switch(vec![0x1024, 0x1028, 0x102C])))
+        );
+    }
+
+    #[test]
+    fn a_table_address_made_before_the_loop() {
+        // adrp x9; add x9; b 0x1010; ret; cmp w8, #2; b.hi 0x102c; ldrb; adr x10, 0x1028; add; br x10;
+        // b 0x1010; ret
+        let code = [
+            0xB000_0009,
+            0x9100_4129,
+            b(8),
+            RET,
+            0x7100_091F,
+            0x5400_00C8,
+            0x3868_692B,
+            0x1000_006A,
+            0x8B0B_094A,
+            BR_X8 | 0x40,
+            b(-0x18),
+            RET,
+        ];
+        let found = flows_in(vec![segment(0x1000, bytes(&code)), segment(0x2010, vec![0, 1, 1])], 48, &[]);
+        assert_eq!(found.iter().find(|(at, _)| *at == 0x1024), Some(&(0x1024, Flow::Switch(vec![0x1028, 0x102C]))));
+    }
+
+    #[test]
+    fn a_mask_bounds_a_table_without_a_compare() {
+        // and w8, w0, #3
+        let mut code = SWITCH;
+        code[0] = 0x1200_0408;
+        code[1] = NOP;
+        let found = flows_in(vec![segment(0x1000, bytes(&code)), segment(0x2010, vec![0, 1, 2, 0])], 44, &[]);
+        assert_eq!(found.get(7), Some(&(0x101C, Flow::Switch(vec![0x1020, 0x1024, 0x1028]))));
     }
 }
