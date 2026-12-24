@@ -4,6 +4,8 @@ priority: 2
 kind: feature
 area: reasons
 parent: #ASM-11
+owner: Ore U
+branch: feat/views
 ---
 
 ## Why
