@@ -3,7 +3,6 @@ title: diff for AArch64
 priority: 4
 kind: feature
 area: aarch64
-waits-on: #ASM-2
 ---
 
 ## Why
