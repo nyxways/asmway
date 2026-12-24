@@ -33,6 +33,14 @@ pub(crate) struct Known {
     pub name: Option<String>,
 }
 
+/// The most bytes of symbol names. Many entries of a damaged table can name the same long string.
+const MAX_NAMES: usize = 1 << 26;
+
+fn name(bytes: &[u8], budget: &mut usize) -> Result<String, LoadError> {
+    *budget = budget.checked_sub(bytes.len().saturating_add(1)).ok_or(LoadError::Damaged("symbol names"))?;
+    Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
 /// `debug` is the bytes of the PDB that belongs to a PE file.
 ///
 /// # Errors

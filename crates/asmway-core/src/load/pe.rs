@@ -5,13 +5,11 @@ use std::collections::BTreeMap;
 use object::read::pe::{ImageNtHeaders, ImageOptionalHeader, Import, PeFile64};
 use object::{Architecture, LittleEndian as LE, Object, pe};
 
-use super::{Known, LoadError, a64_stubs, functions, pdb, u32_at};
+use super::{Known, LoadError, MAX_NAMES, a64_stubs, functions, name, pdb, u32_at};
 use crate::model::{Arch, Image, Segment};
 
 /// The most memory that the sections of one image may ask for.
 const MAX_IMAGE: u64 = 1 << 29;
-/// The most bytes of export and import names. Many entries of a damaged table can name the same long string.
-const MAX_NAMES: usize = 1 << 26;
 /// In the flags of `UNWIND_INFO`, which are above the 3 bits of its version.
 const UNW_FLAG_CHAININFO: u8 = 4;
 
@@ -97,11 +95,6 @@ fn segments(parsed: &PeFile64, file: &[u8], base: u64) -> Result<Vec<Segment>, L
         return Err(LoadError::Damaged("section address"));
     }
     Ok(segments)
-}
-
-fn name(bytes: &[u8], budget: &mut usize) -> Result<String, LoadError> {
-    *budget = budget.checked_sub(bytes.len().saturating_add(1)).ok_or(LoadError::Damaged("symbol names"))?;
-    Ok(String::from_utf8_lossy(bytes).into_owned())
 }
 
 /// Exported data too: it is dropped from the functions, and code can refer to its name.

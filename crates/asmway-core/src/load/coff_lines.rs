@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use object::{Object, ObjectSection, ObjectSymbol, Relocation, RelocationKind, RelocationTarget, SectionFlags, pe};
+use object::{Object, ObjectSection, ObjectSymbol, Relocation, RelocationKind, RelocationTarget};
 
 use super::LoadError;
+use super::object_file::protection;
 use super::pdb_lines::{C13, Reader, Records, procedures, subsections};
 use crate::model::{Image, Lines};
 
@@ -68,14 +69,7 @@ pub(super) fn lines(file: &[u8], image: &Image) -> Result<Lines, LoadError> {
 /// The address of each section that is in the image, by its number.
 fn bases(object: &object::File<'_>, image: &Image) -> BTreeMap<usize, u64> {
     // The segments are the sections that are in memory, in the order of the file.
-    let in_memory = object.sections().filter(|section| match section.flags() {
-        SectionFlags::Coff { characteristics } => {
-            let left_out = pe::IMAGE_SCN_LNK_INFO | pe::IMAGE_SCN_LNK_REMOVE | pe::IMAGE_SCN_MEM_DISCARDABLE;
-            let debug = section.name_bytes().is_ok_and(|name| name.starts_with(b".debug"));
-            !characteristics.intersects(left_out) && !debug
-        }
-        _ => false,
-    });
+    let in_memory = object.sections().filter(|section| protection(section).is_some());
     in_memory.zip(&image.segments).map(|(section, segment)| (section.index().0, segment.address)).collect()
 }
 

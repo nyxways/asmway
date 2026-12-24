@@ -1,13 +1,14 @@
 //! Object files before linking: COFF `.obj` and ELF `.o`.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use object::{
     Architecture, FileKind, Object, ObjectKind, ObjectSection, ObjectSymbol, Relocation, RelocationFlags,
     RelocationKind, RelocationTarget, SectionFlags, SymbolKind, SymbolSection, elf, pe,
 };
 
-use super::{Known, LoadError, adr_immediate};
+use super::{Known, LoadError, MAX_NAMES, adr_immediate};
 use crate::model::{Arch, Image, Segment};
 
 const BASE: u64 = 0x1_0000;
@@ -52,8 +53,10 @@ enum Fix {
     GotPage,
     /// The load of that slot.
     GotLow,
-    /// The offset of the symbol in its section, as data.
-    SectionOffset,
+    /// The low 12 bits of the offset of the symbol in its section, as `Low`. Windows reaches thread locals this way.
+    SectionLow { scale: Option<u32> },
+    /// The 12 bits above those, in an `add` that shifts them.
+    SectionHigh,
 }
 
 /// Where a section of the file is in the image.
@@ -107,9 +110,10 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
     let mut targets = BTreeMap::new();
     let mut names = BTreeMap::new();
     let mut functions = Vec::new();
+    let mut names_left = MAX_NAMES;
     for symbol in object.symbols() {
         let name = symbol.name_bytes().ok().filter(|name| !name.is_empty());
-        let name = name.map(|name| String::from_utf8_lossy(name).into_owned());
+        let name = name.map(|name| super::name(name, &mut names_left)).transpose()?;
         let section = symbol.section();
         // A weak external of COFF has no section that the object crate knows.
         let external = matches!(section, SymbolSection::Undefined | SymbolSection::Common)
@@ -146,6 +150,8 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
 
     // Past everything else, so that the sections stay the first segments, in the order of the file.
     let mut got = Got { address: outside, slots: BTreeMap::new(), bytes: Vec::new() };
+    // Any number of headers can name the same relocations.
+    let mut relocations_left = file.len();
     for section in object.sections() {
         let Some(place) = placed.get(&section.index().0) else {
             continue;
@@ -154,38 +160,40 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
             continue;
         };
         for (offset, relocation) in section.relocations() {
-            let target = match relocation.target() {
-                RelocationTarget::Symbol(index) => targets.get(&index.0).copied(),
-                RelocationTarget::Section(index) => placed.get(&index.0).map(|place| place.address),
-                _ => None,
-            };
-            let Some(target) = target else {
-                continue;
-            };
-            let fix = a64_fix(relocation.flags()).filter(|_| arch == Arch::Aarch64);
-            let Some(fix) = fix else {
-                apply(segment, offset, &relocation, target);
-                continue;
-            };
+            relocations_left = relocations_left.checked_sub(1).ok_or(LoadError::Damaged("relocations"))?;
             let symbol = match relocation.target() {
                 RelocationTarget::Symbol(index) => object.symbol_by_index(index).ok(),
                 _ => None,
             };
+            let fix = a64_fix(relocation.flags()).filter(|_| arch == Arch::Aarch64);
+            let target = if relocation.kind() == RelocationKind::SectionOffset
+                || matches!(fix, Some(Fix::SectionLow { .. } | Fix::SectionHigh))
+            {
+                // A section of an unlinked file is at 0, so the address of a symbol is its offset.
+                symbol.as_ref().map(|symbol| symbol.address())
+            } else {
+                match relocation.target() {
+                    RelocationTarget::Symbol(index) => targets.get(&index.0).copied(),
+                    RelocationTarget::Section(index) => placed.get(&index.0).map(|place| place.address),
+                    _ => None,
+                }
+            };
+            let Some(target) = target else {
+                continue;
+            };
+            let Some(fix) = fix else {
+                apply(segment, offset, &relocation, target);
+                continue;
+            };
             let mut value = target.wrapping_add_signed(relocation.addend());
             if matches!(fix, Fix::GotPage | Fix::GotLow) {
                 value = got.slot(value);
-                if let Some(name) = symbol.as_ref().and_then(|symbol| symbol.name_bytes().ok())
+                if let Entry::Vacant(slot) = names.entry(value)
+                    && let Some(name) = symbol.as_ref().and_then(|symbol| symbol.name_bytes().ok())
                     && !name.is_empty()
                 {
-                    names.entry(value).or_insert_with(|| String::from_utf8_lossy(name).into_owned());
+                    slot.insert(super::name(name, &mut names_left)?);
                 }
-            }
-            // A section of an unlinked file is at 0, so the address of a symbol is its offset.
-            if matches!(fix, Fix::SectionOffset) {
-                let Some(symbol) = &symbol else {
-                    continue;
-                };
-                value = symbol.address();
             }
             apply_a64(segment, offset, fix, value, relocation.has_implicit_addend());
         }
@@ -199,7 +207,7 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
 }
 
 /// (executable, writable) of a section that is in memory when the program runs. `None` for the others.
-fn protection(section: &object::Section<'_, '_>) -> Option<(bool, bool)> {
+pub(super) fn protection(section: &object::Section<'_, '_>) -> Option<(bool, bool)> {
     match section.flags() {
         SectionFlags::Elf { sh_flags, .. } => sh_flags
             .contains(elf::SHF_ALLOC)
@@ -220,7 +228,7 @@ fn protection(section: &object::Section<'_, '_>) -> Option<(bool, bool)> {
 fn apply(segment: &mut Segment, offset: u64, relocation: &Relocation, target: u64) {
     let relative = match relocation.kind() {
         // The image base of an object file is taken to be 0.
-        RelocationKind::Absolute | RelocationKind::ImageOffset => false,
+        RelocationKind::Absolute | RelocationKind::ImageOffset | RelocationKind::SectionOffset => false,
         // A GOTPCREL instruction reads the address of the symbol from a slot of the GOT. There is no GOT here, so the
         // operand names the symbol itself: `call [rip+x]` then has the address that carries the symbol's name.
         RelocationKind::Relative | RelocationKind::PltRelative | RelocationKind::GotRelative => true,
@@ -279,7 +287,9 @@ fn a64_fix(flags: RelocationFlags) -> Option<Fix> {
             pe::IMAGE_REL_ARM64_PAGEBASE_REL21 => Fix::Page,
             pe::IMAGE_REL_ARM64_PAGEOFFSET_12A => Fix::Low { scale: Some(0) },
             pe::IMAGE_REL_ARM64_PAGEOFFSET_12L => Fix::Low { scale: None },
-            pe::IMAGE_REL_ARM64_SECREL => Fix::SectionOffset,
+            pe::IMAGE_REL_ARM64_SECREL_LOW12A => Fix::SectionLow { scale: Some(0) },
+            pe::IMAGE_REL_ARM64_SECREL_HIGH12A => Fix::SectionHigh,
+            pe::IMAGE_REL_ARM64_SECREL_LOW12L => Fix::SectionLow { scale: None },
             _ => return None,
         },
         _ => return None,
@@ -325,9 +335,9 @@ fn fixed(word: u32, fix: Fix, value: u64, place: u64, implicit: bool) -> Option<
             let bits = distance as u32;
             fits(distance, 21).then_some(word & !0x60ff_ffe0 | (bits & 3) << 29 | ((bits >> 2) & 0x7_ffff) << 5)
         }
-        Fix::Low { .. } | Fix::GotLow => {
+        Fix::Low { .. } | Fix::SectionLow { .. } | Fix::GotLow => {
             let scale = match fix {
-                Fix::Low { scale: Some(scale) } => scale,
+                Fix::Low { scale: Some(scale) } | Fix::SectionLow { scale: Some(scale) } => scale,
                 Fix::GotLow => 3,
                 // A vector register of 16 bytes has the size bits of a byte and one more bit.
                 _ => (word >> 30) + if word & 0x0480_0000 == 0x0480_0000 { 4 } else { 0 },
@@ -340,10 +350,10 @@ fn fixed(word: u32, fix: Fix, value: u64, place: u64, implicit: bool) -> Option<
             let number = (held + (low >> scale)) & (0xfff_u32 >> scale);
             Some(word & !(0xfff << 10) | number << 10)
         }
-        // The low half of a field of data.
-        Fix::SectionOffset => {
-            let addend = if implicit { word } else { 0 };
-            Some((value as u32).wrapping_add(addend))
+        Fix::SectionHigh => {
+            let held = if implicit { (word >> 10) & 0xfff } else { 0 };
+            let number = (held + ((value >> 12) & 0xfff) as u32) & 0xfff;
+            Some(word & !(0xfff << 10) | number << 10)
         }
     }
 }
@@ -536,6 +546,79 @@ mod tests {
         let code = words(&[0x9407_c000, 0x9000_0f88, 0xb940_1500, 0x9100_4109, 0xd65f_03c0]);
         assert_eq!(image.read(0x1_0000, 20), Some(&code[..]));
         assert_eq!(names(&image), [(0x1_0000, "kernel"), (0x20_0000, "helper"), (0x20_0010, "counter")]);
+    }
+
+    /// Makes `counter`, the last symbol of `coff`, a symbol at `offset` in the code section.
+    fn define_counter(file: &mut [u8], offset: u32) {
+        // Its record of 18 bytes and the length of the string table end the file.
+        let record = file.len() - 4 - 18;
+        file[record + 8..record + 12].copy_from_slice(&offset.to_le_bytes());
+        file[record + 12..record + 14].copy_from_slice(&1u16.to_le_bytes());
+    }
+
+    #[test]
+    fn a_section_offset_is_that_of_the_symbol() {
+        // mov eax, [rax+counter@secrel+4]; ret
+        let mut file = coff(0x8664, &[0x8b, 0x80, 4, 0, 0, 0, 0xc3], &[(2, 2, 0xb)]);
+        define_counter(&mut file, 0x1234);
+        let image = load(&file).unwrap();
+        assert_eq!(image.read(0x1_0000, 7), Some(&[0x8b, 0x80, 0x38, 0x12, 0, 0, 0xc3][..]));
+
+        // add x9, x8, :secrel_hi12:counter; add x9, x9, :secrel_lo12:counter; ldr w0, [x9, :secrel_lo12:counter];
+        // .secrel32 counter+4
+        let code = words(&[0x9140_0109, 0x9100_0129, 0xb940_0120, 4]);
+        let mut file = coff(0xaa64, &code, &[(0, 2, 0xa), (4, 2, 9), (8, 2, 0xb), (12, 2, 8)]);
+        define_counter(&mut file, 0x1234);
+        let image = load(&file).unwrap();
+        let code = words(&[0x9140_0509, 0x9108_d129, 0xb942_3520, 0x1238]);
+        assert_eq!(image.read(0x1_0000, 16), Some(&code[..]));
+    }
+
+    #[test]
+    fn many_headers_of_one_relocation_table_are_damage() {
+        let (sections, relocations) = (20u32, 100u16);
+        let table_at = 20 + sections * 40;
+        let mut file = Vec::new();
+        file.extend(0x8664u16.to_le_bytes());
+        file.extend((sections as u16).to_le_bytes());
+        for word in [0, table_at + u32::from(relocations) * 10, 0, 0] {
+            file.extend(u32::to_le_bytes(word));
+        }
+        for _ in 0..sections {
+            file.extend(b".text\0\0\0");
+            for word in [0, 0, 4, 0, table_at, 0] {
+                file.extend(u32::to_le_bytes(word));
+            }
+            file.extend(relocations.to_le_bytes());
+            file.extend(0u16.to_le_bytes());
+            // Code with no data in the file.
+            file.extend(0x6000_0080u32.to_le_bytes());
+        }
+        file.resize(file.len() + usize::from(relocations) * 10, 0);
+        file.extend(4u32.to_le_bytes());
+        assert_eq!(load(&file), Err(LoadError::Damaged("relocations")));
+    }
+
+    #[test]
+    fn many_symbols_with_one_long_name_are_damage() {
+        let (symbols, length) = (1100u32, 1u32 << 16);
+        let mut file = Vec::new();
+        file.extend(0x8664u16.to_le_bytes());
+        file.extend(0u16.to_le_bytes());
+        for word in [0, 20, symbols, 0] {
+            file.extend(u32::to_le_bytes(word));
+        }
+        for _ in 0..symbols {
+            // The name at offset 4 of the string table; undefined and external.
+            for word in [0, 4, 0, 0] {
+                file.extend(u32::to_le_bytes(word));
+            }
+            file.extend([2, 0]);
+        }
+        file.extend((4 + length + 1).to_le_bytes());
+        file.resize(file.len() + length as usize, b'a');
+        file.push(0);
+        assert_eq!(load(&file), Err(LoadError::Damaged("symbol names")));
     }
 
     #[test]

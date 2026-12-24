@@ -7,7 +7,7 @@ use object::{
     RelocationTarget, SectionFlags, SymbolKind, elf,
 };
 
-use super::{Known, LoadError, a64_stubs};
+use super::{Known, LoadError, MAX_NAMES, a64_stubs};
 use crate::model::{Arch, Image, Segment};
 
 /// A section header can claim any size for memory that the file does not hold.
@@ -30,18 +30,22 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
     // One limit for all, as many headers can name the same bytes of the file.
     let segments = segments(&object, file.len().saturating_add(ZERO_LIMIT))?;
 
-    let symbols = functions_of(object.symbols());
-    let dynamic = functions_of(object.dynamic_symbols());
+    let mut budget = MAX_NAMES;
+    let symbols = functions_of(object.symbols(), &mut budget)?;
+    let dynamic = functions_of(object.dynamic_symbols(), &mut budget)?;
     let mut names = BTreeMap::new();
     for known in symbols.iter().chain(&dynamic) {
         if let Some(name) = &known.name {
             names.entry(known.address).or_insert_with(|| name.clone());
         }
     }
-    let slots = import_slots(&object, arch);
+    // Any number of headers can name the same bytes of the file, as relocations and as stubs.
+    let slots = import_slots(&object, arch, file.len(), &mut budget)?;
+    let mut room = file.len();
     for section in object.sections() {
         if matches!(section.name_bytes(), Ok(b".plt" | b".plt.sec" | b".plt.got")) {
             let code = section.data().map_err(|_| LoadError::Damaged("ELF section"))?;
+            room = room.checked_sub(code.len()).ok_or(LoadError::Damaged("ELF section"))?;
             if arch == Arch::Aarch64 {
                 for (address, name) in a64_stubs(section.address(), code, &slots) {
                     names.entry(address).or_insert(name);
@@ -98,46 +102,64 @@ fn segments(object: &object::File<'_>, mut budget: usize) -> Result<Vec<Segment>
     Ok(segments)
 }
 
-fn name_of<'data>(symbol: &impl ObjectSymbol<'data>) -> Option<String> {
-    let name = symbol.name_bytes().ok().filter(|name| !name.is_empty())?;
-    Some(String::from_utf8_lossy(name).into_owned())
+fn name_of<'data>(symbol: &impl ObjectSymbol<'data>, budget: &mut usize) -> Result<Option<String>, LoadError> {
+    let name = symbol.name_bytes().ok().filter(|name| !name.is_empty());
+    name.map(|name| super::name(name, budget)).transpose()
 }
 
-fn functions_of<'data, S: ObjectSymbol<'data>>(symbols: impl Iterator<Item = S>) -> Vec<Known> {
+fn functions_of<'data, S: ObjectSymbol<'data>>(
+    symbols: impl Iterator<Item = S>,
+    budget: &mut usize,
+) -> Result<Vec<Known>, LoadError> {
     symbols
         .filter(|symbol| symbol.kind() == SymbolKind::Text && symbol.is_definition() && symbol.address() != 0)
-        .map(|symbol| Known {
-            address: symbol.address(),
-            size: Some(symbol.size()).filter(|&size| size != 0),
-            name: name_of(&symbol),
+        .map(|symbol| {
+            Ok(Known {
+                address: symbol.address(),
+                size: Some(symbol.size()).filter(|&size| size != 0),
+                name: name_of(&symbol, budget)?,
+            })
         })
         .collect()
 }
 
 /// The GOT slots that the dynamic linker fills, each with the name of what it puts there.
-fn import_slots(object: &object::File<'_>, arch: Arch) -> BTreeMap<u64, String> {
+fn import_slots(
+    object: &object::File<'_>,
+    arch: Arch,
+    limit: usize,
+    budget: &mut usize,
+) -> Result<BTreeMap<u64, String>, LoadError> {
     let filled = if arch == Arch::Aarch64 {
         [elf::R_AARCH64_GLOB_DAT, elf::R_AARCH64_JUMP_SLOT]
     } else {
         [elf::R_X86_64_GLOB_DAT, elf::R_X86_64_JUMP_SLOT]
     };
+    let mut slots = BTreeMap::new();
     let (Some(table), Some(relocations)) = (object.dynamic_symbol_table(), object.dynamic_relocations()) else {
-        return BTreeMap::new();
+        return Ok(slots);
     };
-    relocations
-        .filter_map(|(slot, relocation)| {
-            let RelocationFlags::Elf { r_type } = relocation.flags() else {
-                return None;
-            };
-            if !filled.contains(&r_type) {
-                return None;
-            }
-            let RelocationTarget::Symbol(index) = relocation.target() else {
-                return None;
-            };
-            Some((slot, name_of(&table.symbol_by_index(index).ok()?)?))
-        })
-        .collect()
+    for (count, (slot, relocation)) in relocations.enumerate() {
+        if count >= limit {
+            return Err(LoadError::Damaged("relocations"));
+        }
+        let RelocationFlags::Elf { r_type } = relocation.flags() else {
+            continue;
+        };
+        if !filled.contains(&r_type) {
+            continue;
+        }
+        let RelocationTarget::Symbol(index) = relocation.target() else {
+            continue;
+        };
+        let Ok(symbol) = table.symbol_by_index(index) else {
+            continue;
+        };
+        if let Some(name) = name_of(&symbol, budget)? {
+            slots.insert(slot, name);
+        }
+    }
+    Ok(slots)
 }
 
 /// A stub is `jmp [rip+slot]` (FF 25), perhaps with a bnd prefix, perhaps after `endbr64`.
@@ -342,6 +364,33 @@ pub(super) mod tests {
         assert_eq!(image.arch, Arch::Aarch64);
         let names: Vec<(u64, &str)> = image.names.iter().map(|(&a, n)| (a, n.as_str())).collect();
         assert_eq!(names, [(0x2000, "puts"), (0x2014, "free"), (0x3000, "puts"), (0x3008, "free")]);
+    }
+
+    #[test]
+    fn many_symbols_with_one_long_name_are_damage() {
+        let (mut symtab, _) = symbols(&[]);
+        for _ in 0..1100 {
+            // st_name 1, a global function at the start of section 1.
+            symtab.extend(1u32.to_le_bytes());
+            symtab.extend([0x12, 0]);
+            symtab.extend(1u16.to_le_bytes());
+            symtab.extend(0x1000u64.to_le_bytes());
+            symtab.extend(1u64.to_le_bytes());
+        }
+        let mut strtab = vec![b'a'; 1 << 16];
+        strtab[0] = 0;
+        strtab.push(0);
+        let bytes = file(
+            3,
+            62,
+            0,
+            &[
+                section(".text", PROGBITS, 6, 0x1000, vec![0xc3], 0),
+                section(".symtab", SYMTAB, 0, 0, symtab, 3),
+                section(".strtab", STRTAB, 0, 0, strtab, 0),
+            ],
+        );
+        assert_eq!(load(&bytes), Err(LoadError::Damaged("symbol names")));
     }
 
     #[test]

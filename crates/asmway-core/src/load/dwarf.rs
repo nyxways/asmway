@@ -46,7 +46,8 @@ pub(super) fn lines(file: &[u8], image: &Image) -> Result<Lines, LoadError> {
     }
     // There is nothing here that could decompress.
     let compressed = object.sections().any(|section| {
-        section.name_bytes().is_ok_and(|name| name.starts_with(b".debug_"))
+        // `.zdebug_` is the older GNU form of a compressed section.
+        section.name_bytes().is_ok_and(|name| name.starts_with(b".debug_") || name.starts_with(b".zdebug_"))
             && section.compressed_data().is_ok_and(|data| data.format != CompressionFormat::None)
     });
     if compressed {
@@ -54,9 +55,8 @@ pub(super) fn lines(file: &[u8], image: &Image) -> Result<Lines, LoadError> {
     }
 
     let bases = if object.kind() == ObjectKind::Relocatable { bases(&object, image) } else { BTreeMap::new() };
-    let sections = gimli::DwarfSections::load(|id| section(&object, id.name(), &bases))?;
-    let dwarf = sections.borrow(|data| gimli::EndianSlice::new(data, gimli::LittleEndian));
-    resolve(dwarf, &image.functions, 0)
+    let sections = gimli::DwarfSections::load(|id| Ok::<_, LoadError>((id, section(&object, id.name(), &bases)?)))?;
+    resolve_live(&sections, &image.functions, 0)
 }
 
 /// The same for a WebAssembly module, whose debug sections are custom sections. Their addresses count from the start of
@@ -74,24 +74,38 @@ pub(super) fn wasm_lines(file: &[u8], image: &Image) -> Result<Lines, LoadError>
             sections.entry(section.name()).or_insert(section.data());
         }
     }
-    let data = |id: gimli::SectionId| {
-        gimli::EndianSlice::new(sections.get(id.name()).copied().unwrap_or_default(), gimli::LittleEndian)
-    };
+    let sections = gimli::DwarfSections::load(|id| {
+        Ok::<_, LoadError>((id, Cow::Borrowed(sections.get(id.name()).copied().unwrap_or_default())))
+    })?;
+    resolve_live(&sections, &image.functions, code.address)
+}
 
-    let dead = dead_entries(&gimli::Dwarf::load(|id| Ok::<_, LoadError>(data(id)))?)?;
-    let dwarf = gimli::Dwarf::load(|id| {
+/// `resolve`, without what the DWARF still has of code that the linker left out and gave the address 0.
+fn resolve_live(
+    sections: &gimli::DwarfSections<(gimli::SectionId, Cow<'_, [u8]>)>,
+    functions: &[Function],
+    code: u64,
+) -> Result<Lines, LoadError> {
+    let plain = sections.borrow(|(_, data)| gimli::EndianSlice::new(data, gimli::LittleEndian));
+    // Where code can be at 0, as in an image without headers, 0 is an address like any other.
+    if code == 0 && functions.first().is_some_and(|function| function.address == 0) {
+        return resolve(plain, functions, code);
+    }
+    let dead = dead_entries(&plain)?;
+    let dwarf = sections.borrow(|(id, data)| {
         let zeros = match id {
-            gimli::SectionId::DebugLine => Zeros::Dead,
+            gimli::SectionId::DebugLine | gimli::SectionId::DebugAddr => Zeros::Dead,
             gimli::SectionId::DebugInfo => Zeros::DeadAt(&dead),
             _ => Zeros::Kept,
         };
-        Ok::<_, LoadError>(gimli::RelocateReader::new(data(id), zeros))
-    })?;
-    resolve(dwarf, &image.functions, code.address)
+        gimli::RelocateReader::new(gimli::EndianSlice::new(data, gimli::LittleEndian), zeros)
+    });
+    resolve(dwarf, functions, code)
 }
 
-/// Which addresses of 0 in a section of a module belong to code that the linker left out. No code is at 0, where the
-/// code section has its number of functions, but the root of a unit has 0 as the base of its ranges.
+/// Which addresses of 0 in a section belong to code that the linker left out. No code is at 0 (a module has the number
+/// of its functions there, a linked file its headers, an object file nothing), but the root of a unit can have 0 as the
+/// base of its ranges.
 #[derive(Debug, Clone, Copy)]
 enum Zeros<'a> {
     Kept,
@@ -477,9 +491,9 @@ mod tests {
         );
     }
 
-    /// A module with one function of 16 bytes, at 3 in the code section and at 23 in the file: lines 10 and 11 of
-    /// `a.rs`, with `inner` inlined at line 7. The linker left out another one, which its DWARF still has at 0.
-    fn module() -> Vec<u8> {
+    /// The DWARF of a function `outer` of 16 bytes at `base`: lines 10 and 11 of `a.rs`, with `inner` inlined at line 7.
+    /// The linker left out `dead`, of so many bytes, which the DWARF still has at 0.
+    fn debug_sections(base: u32, dead: u32) -> [(&'static str, Vec<u8>); 3] {
         let abbreviations = vec![
             // Compile unit: stmt_list, low_pc, high_pc.
             1, 0x11, 1, 0x10, 0x17, 0x11, 0x01, 0x12, 0x06, 0, 0, //
@@ -497,11 +511,11 @@ mod tests {
             info.extend(low.to_le_bytes());
             info.extend(size.to_le_bytes());
         };
-        entry(&mut info, &[1, 0, 0, 0, 0], 0, 19);
-        entry(&mut info, b"\x02dead\0", 0, 16);
+        entry(&mut info, &[1, 0, 0, 0, 0], 0, base + 16);
+        entry(&mut info, b"\x02dead\0", 0, dead);
         info.push(0);
-        entry(&mut info, b"\x02outer\0", 3, 16);
-        entry(&mut info, b"\x03inner\0", 7, 8);
+        entry(&mut info, b"\x02outer\0", base, 16);
+        entry(&mut info, b"\x03inner\0", base + 4, 8);
         info.extend([1, 7, 0, 0, 0]);
         let length = info.len() as u32 - 4;
         info[..4].copy_from_slice(&length.to_le_bytes());
@@ -511,12 +525,18 @@ mod tests {
             0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, // No directories, one file.
             0, b'a', b'.', b'r', b's', 0, 0, 0, 0, 0,
         ];
-        let program = [
-            // Line 99 for 16 bytes at 0.
-            0, 5, 2, 0, 0, 0, 0, 3, 0xe2, 0, 1, 2, 16, 0, 1, 1, //
-            // Lines 10, 20 and 11 at 3, 7 and 15; the end at 19.
-            0, 5, 2, 3, 0, 0, 0, 3, 9, 1, 2, 4, 3, 10, 1, 2, 8, 3, 0x77, 1, 2, 4, 0, 1, 1,
-        ];
+        // Line 99 for `dead` bytes at 0.
+        let mut program = vec![0, 5, 2, 0, 0, 0, 0, 3, 0xe2, 0, 1, 2];
+        let mut rest = dead;
+        while rest >= 0x80 {
+            program.push(0x80 | (rest & 0x7f) as u8);
+            rest >>= 7;
+        }
+        program.extend([rest as u8, 0, 1, 1]);
+        // Lines 10, 20 and 11 at `base`, `base + 4` and `base + 12`; the end at `base + 16`.
+        program.extend([0, 5, 2]);
+        program.extend(base.to_le_bytes());
+        program.extend([3, 9, 1, 2, 4, 3, 10, 1, 2, 8, 3, 0x77, 1, 2, 4, 0, 1, 1]);
         let mut line = Vec::new();
         line.extend((2 + 4 + header.len() as u32 + program.len() as u32).to_le_bytes());
         line.extend(4u16.to_le_bytes());
@@ -524,6 +544,11 @@ mod tests {
         line.extend(header);
         line.extend(program);
 
+        [(".debug_abbrev", abbreviations), (".debug_info", info), (".debug_line", line)]
+    }
+
+    /// A module with one function, `outer` of `debug_sections`, at 3 in the code section and at 23 in the file.
+    fn module() -> Vec<u8> {
         let mut code = vec![1, 17, 0];
         code.extend([1; 15]);
         code.push(0x0b);
@@ -538,7 +563,7 @@ mod tests {
         section(1, &[1, 0x60, 0, 0]);
         section(3, &[1, 0]);
         section(10, &code);
-        for (name, data) in [(".debug_abbrev", abbreviations), (".debug_info", info), (".debug_line", line)] {
+        for (name, data) in debug_sections(3, 16) {
             let mut content = vec![name.len() as u8];
             content.extend(name.as_bytes());
             content.extend(data);
@@ -564,6 +589,41 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_file_gives_nothing_of_dead_code_that_reaches_into_its_code() {
+        let text = Section {
+            name: ".text",
+            kind: PROGBITS,
+            flags: 6,
+            address: 0x1000,
+            data: vec![0x90; 16],
+            link: 0,
+            info: 0,
+        };
+        let (symtab, strtab) = symbols(&[("outer", 0x12, 1, 0x1000, 16)]);
+        let section = |name, kind, data, link, info| Section { name, kind, flags: 0, address: 0, data, link, info };
+        let mut sections = vec![text];
+        // `dead` is 8 KiB long, so from 0 it reaches past the start of `outer`.
+        sections.extend(debug_sections(0x1000, 0x2000).map(|(name, data)| section(name, PROGBITS, data, 0, 0)));
+        sections.push(section(".symtab", SYMTAB, symtab, 6, 1));
+        sections.push(section(".strtab", STRTAB, strtab, 0, 0));
+        let bytes = file(3, 62, 0, &sections);
+
+        let image = super::super::load(&bytes, None).unwrap();
+        let found = lines(&bytes, &image).unwrap();
+        assert_eq!(found.functions, ["outer", "inner"]);
+        let at = |line, function| Frame { file: Some(0), line, function: Some(function) };
+        let piece = |address, end, frames| LineRange { address, end, frames };
+        assert_eq!(
+            found.ranges,
+            [
+                piece(0x1000, 0x1004, vec![at(10, 0)]),
+                piece(0x1004, 0x100c, vec![at(20, 1), at(7, 0)]),
+                piece(0x100c, 0x1010, vec![at(11, 0)]),
+            ]
+        );
+    }
+
+    #[test]
     fn damaged_and_unreadable_debug_information() {
         let bytes = object(MAX_INLINE_DEPTH);
         let image = super::super::load(&bytes, None).unwrap();
@@ -575,6 +635,11 @@ mod tests {
         header[0] = 1;
         let section =
             Section { name: ".debug_info", kind: PROGBITS, flags: 0x800, address: 0, data: header, link: 0, info: 0 };
+        assert_eq!(lines(&file(1, 62, 0, &[section]), &Image::default()), Ok(Lines::default()));
+
+        // The GNU form: `ZLIB`, four zero bytes, the size in big-endian.
+        let data = b"ZLIB\0\0\0\0\0\0\0\x10\x78\x9c".to_vec();
+        let section = Section { name: ".zdebug_info", kind: PROGBITS, flags: 0, address: 0, data, link: 0, info: 0 };
         assert_eq!(lines(&file(1, 62, 0, &[section]), &Image::default()), Ok(Lines::default()));
     }
 }
