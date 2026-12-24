@@ -3,6 +3,8 @@ title: asmway show: the values of a loop, and what is carried to the next turn
 priority: 2
 kind: feature
 area: view
+owner: Ore U
+branch: feat/views
 ---
 
 ## Why
