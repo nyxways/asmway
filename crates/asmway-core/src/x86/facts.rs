@@ -9,6 +9,8 @@ use crate::model::{Class, Facts, FrameAddress, Mem, Reg, RegSet, Step, VecSet};
 
 /// What the System V and the Windows convention both let a callee overwrite: rax, rcx, rdx, r8 to r11.
 const CALL_WRITES: RegSet = RegSet(0x0f07);
+/// The same for vector registers: xmm0 to xmm5.
+const CALL_VECTOR_WRITES: VecSet = VecSet(0x3f);
 
 pub(super) fn facts(insn: &Instruction) -> Facts {
     let clears = clears_itself(insn);
@@ -40,8 +42,18 @@ pub(super) fn facts(insn: &Instruction) -> Facts {
     let info = factory.info_options(insn, InstructionInfoOptions::NO_MEMORY_USAGE);
     for used in info.used_registers() {
         let register = used.register();
-        let Some(reg) = general(register) else { continue };
         let (read, write) = access(used.access());
+        if register.is_vector_register() {
+            let Ok(number) = u8::try_from(register.number()) else { continue };
+            if write {
+                facts.vectors_written.add(number);
+            }
+            if read || used.access() == OpAccess::CondWrite {
+                facts.vectors_read.add(number);
+            }
+            continue;
+        }
+        let Some(reg) = general(register) else { continue };
         if write {
             facts.writes.add(reg);
         }
@@ -52,6 +64,11 @@ pub(super) fn facts(insn: &Instruction) -> Facts {
     }
     if insn.mnemonic() == Mnemonic::Call {
         facts.writes = facts.writes.union(CALL_WRITES);
+        facts.vectors_written = CALL_VECTOR_WRITES;
+    }
+    // With a mask, the elements it leaves out keep their old value.
+    if clears && !insn.has_op_mask() {
+        facts.vectors_read = VecSet::default();
     }
 
     facts.mem = mem(insn, info);
@@ -1223,6 +1240,31 @@ mod tests {
             set.add(Reg(number));
         }
         set
+    }
+
+    fn vectors(numbers: &[u8]) -> VecSet {
+        let mut set = VecSet::default();
+        for &number in numbers {
+            set.add(number);
+        }
+        set
+    }
+
+    fn used(facts: Facts) -> (VecSet, VecSet) {
+        (facts.vectors_read, facts.vectors_written)
+    }
+
+    #[test]
+    fn vector_registers() {
+        assert_eq!(used(one(|a| a.addss(xmm0, xmm1))), (vectors(&[0, 1]), vectors(&[0])));
+        assert_eq!(used(one(|a| a.vaddps(ymm2, ymm3, ymm4))), (vectors(&[3, 4]), vectors(&[2])));
+        assert_eq!(used(one(|a| a.vpaddd(zmm31, zmm17, zmm1))), (vectors(&[1, 17]), vectors(&[31])));
+        assert_eq!(used(one(|a| a.vcvtsi2ss(xmm0, xmm1, eax))), (vectors(&[1]), vectors(&[0])));
+        assert_eq!(used(one(|a| a.vmovdqu(ymmword_ptr(rax), ymm9))), (vectors(&[9]), vectors(&[])));
+        assert_eq!(used(one(|a| a.xorps(xmm1, xmm1))), (vectors(&[]), vectors(&[1])));
+        assert_eq!(used(one(|a| a.vpxor(xmm0, xmm2, xmm2))), (vectors(&[]), vectors(&[0])));
+        assert_eq!(used(one(|a| a.call(rax))), (vectors(&[]), vectors(&[0, 1, 2, 3, 4, 5])));
+        assert_eq!(used(one(|a| a.add(rax, rcx))), (vectors(&[]), vectors(&[])));
     }
 
     #[test]
