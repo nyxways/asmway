@@ -4,7 +4,6 @@ priority: 1
 kind: feature
 area: diff
 parent: #ASM-2
-waits-on: #ASM-5, #ASM-6, #ASM-7
 refs: cases/README.md
 ---
 
