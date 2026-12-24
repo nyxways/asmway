@@ -20,7 +20,8 @@ In `show`, the values that a loop carries bound its speed: a long chain from one
 
 - "main loop" does the most work. "loop for the rest" handles what is left over; it matters for short inputs. "outside the loops" runs once.
 - `(inferred)` is a pattern and may be wrong: check it with `show --full`.
-- No findings can be right: other registers or other loop control is no difference (`same-loop-new-shape`, `cpp-quiet-span`). A check that was already before the loop costs nothing in it (`bounds-check-already-hoisted`).
+- No findings can be right: other registers or other loop control is no difference (`same-loop-new-shape`, `cpp-quiet-span`). A check that was already before the loop costs nothing in it: a change to it is reported "outside the loops" (`bounds-check-already-hoisted`).
+- Of a loop that holds other loops in both builds, the width, unrolling, shuffles and branches are not reported; look at the inner loops.
 
 ## Findings
 
@@ -38,8 +39,11 @@ In `show`, the values that a loop carries bound its speed: a long chain from one
 | division | a slow instruction | a constant divisor becomes multiplies and shifts; an `assert!` that goes with it shows as "other check" | `division-by-constant` |
 | spill loads or stores | more values live at once than registers | split the loop, or carry fewer values | `spill`, `c-loop-split` |
 | store to a fixed address | memory is written in every turn | keep the value in a local and store it after the loop | `store-in-loop`, `c-store-to-local` |
-| early exit | a branch leaves the middle of the loop, which stops vectorizing | finish all elements and decide after the loop | `early-exit`, `c-early-exit-removed` |
-| vector width | bytes per instruction | remove checks, exits and calls; for float sums, keep lanes yourself, as the order of adds is fixed | `float-sum-lanes`, `early-exit` |
+| branch | a condition inside the loop picks what a turn does | compute both values and select one; a type with no separate tag, such as `Option<NonZeroU32>` | `c-branch-to-select`, `option-nonzero` |
+| shuffles | elements are moved within or between vectors | keep each field in its own array, not an array of structs | `cpp-struct-of-arrays`, `float-to-byte-unchecked` |
+| load from a fixed address | the same memory is read in every turn | read it into a local before the loop; do not clone an `Arc` in each turn | `c-load-out-of-loop`, `arc-clone-in-loop` |
+| early exit | a branch leaves the middle of the loop, which stops vectorizing | finish all elements and decide after the loop; sum in a wider type and test it once | `early-exit`, `c-early-exit-removed`, `checked-sum-widened` |
+| vector width | bytes per instruction | remove checks, exits and calls; walk memory in order; a prefetch in the loop can stop it; for float sums, keep lanes yourself or allow the compiler to reorder the adds | `float-sum-lanes`, `early-exit`, `c-loop-interchange`, `c-prefetch-blocks-vectors`, `c-float-reassociate` |
 | unrolled by n | copies of the body in one turn | often lost when the loop's end is harder to count: a `v != end` loop over an index loop | `c-end-pointer` |
 | loops | the number of source loops | splitting a loop to lower register pressure shows as 1 -> 2 | `spill` |
 
@@ -48,9 +52,8 @@ In `show`, the values that a loop carries bound its speed: a long chain from one
 | Change | What happens | Case |
 |---|---|---|
 | `restrict`, or two `&mut` that cannot overlap | overlap tests before the loops go away | `c-restrict` |
-| array of structs to struct of arrays | the shuffles that gather fields go away | `cpp-struct-of-arrays` |
 
-Loads that move out of a loop show through what follows from it, such as vector width (`c-load-out-of-loop`). Compare `show --full` for the rest.
+Compare `show --full` for these.
 
 ## When nothing changed
 

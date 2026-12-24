@@ -2,7 +2,7 @@
 
 Compares the machine code of two builds and says what the source change did to it. It also shows one build and watches a run.
 
-It reads x86-64 PE, COFF and ELF. The `pdb` of a PE file is taken from beside it. Design: [`docs/design.md`](docs/design.md). How to get faster code with it: [`docs/reading.md`](docs/reading.md).
+It reads x86-64 and AArch64 PE, COFF objects and ELF, and WebAssembly modules. The `pdb` of a PE file is taken from beside it. Design: [`docs/design.md`](docs/design.md). How to get faster code with it: [`docs/reading.md`](docs/reading.md).
 
 ## Build
 
@@ -45,7 +45,7 @@ Where the values that an instruction reads come from. The offset is one that `sh
 asmway why target/cases/spill/after/kernel.dll kernel @0
 ```
 
-A file for each function, into a folder that is new or empty:
+An index and a file for each function, with its outline and assembly, into a folder that is new or empty. With debug information, a function with no line in your own source is only counted:
 
 ```sh
 asmway export target/cases/spill/after/kernel.dll target/export
@@ -58,7 +58,7 @@ asmway passes kernel --save target/before.passes -- clang -O3 -march=x86-64-v3 -
 asmway passes kernel --old target/before.passes -- clang -O3 -march=x86-64-v3 -ffreestanding -c -o target/kernel.o cases/c-store-to-local/after.c
 ```
 
-The next three run a program, on Windows. `app.exe` stands for yours; arguments go after `--`.
+The next three run a program, on Windows; `cache` needs x86-64. `app.exe` stands for yours; arguments go after `--`.
 
 Where the time of a run goes:
 

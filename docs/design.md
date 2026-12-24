@@ -1,6 +1,6 @@
 # Design
 
-Status: layers 1 to 4, except `--counters`, work for x86-64 PE, COFF and ELF, as do `show`, `why`, `export` and `passes`. AArch64 and wasm for the commands that only read files are in work.
+Status: layers 1 to 4 work, except `--counters`. `diff`, `show`, `why` and `export` read x86-64 and AArch64 PE, COFF objects and ELF, and WebAssembly modules.
 
 ## Purpose
 
@@ -10,7 +10,7 @@ Someone changes source code to get better machine code. asmway says what appeare
 
 Each layer works without the ones after it.
 
-1. **Static diff.** Pairs functions and loops of two builds and reports findings: checks, calls, divisions, spills, stores to a fixed address, early exits, vector width, unrolling and the number of loops. A finding is in the main loop, in a loop for the rest, or outside the loops.
+1. **Static diff.** Pairs functions and loops of two builds and reports findings: checks, calls, divisions, spills, loads and stores at a fixed address, branches, shuffles, early exits, vector width, unrolling and the number of loops. A finding is in the main loop, in a loop for the rest, or outside the loops; outside them only checks and calls count. Of a main loop that holds other loops in both builds, the width, unrolling, shuffles and branches are not reported; the inner loops are compared.
 2. **Reasons.** Joins findings with debug information (line, inlined function) and the compiler's optimization remarks.
 3. **Profile.** Puts samples of a real run on functions and loops.
 4. **Trace and cache.** Records the instructions and addresses of one call of one function, and simulates the caches on them: the path taken, hits and misses for each load and store, working set, stride.
@@ -39,7 +39,7 @@ Measured and simulated are never mixed in one number. A cache model does not kno
 | time of each function and loop | stop the threads of the program at intervals and read where they are | time inside the kernel is not split up; stopping slows the program |
 | did the change help | the cycles of a process, over repeated runs of both builds | a short function has to be repeated by the program |
 | the path that ran, and the address of each load and store | the debugger interface, one instruction at a time | very slow: one call, at most 200,000 instructions of the function itself |
-| L1, L2 and L3 misses | a simulation over that trace | a model; the cache sizes are those of a current desktop core, not of the machine at hand |
+| L1, L2 and L3 misses | a simulation over that trace | a model; the cache sizes are those of the machine, or of a current desktop core where the system does not give them |
 
 ### Sampling
 
@@ -61,7 +61,7 @@ The two builds run in turn, 15 times each unless `--runs` says otherwise, so tha
 | values | for each loop, what one turn hands to the next: a step, or the longest chain of instructions, which bounds how fast the loop can go; and what is only read. `why` follows a value back to where it was written. |
 | chart | the function as a Mermaid flowchart. Above 60 nodes only the loops and the ways between them. |
 
-`show` prints the structure with the values (`--full` adds the instructions), `export` writes a file for each function with all three.
+`show` prints the structure with the values: the outline. It has lines such as `check if <condition>: <kind>`, `memory: loads 4 bytes [..]` and `N spill loads and stores`. `--full` adds the instructions; in WebAssembly, stack code is folded into statements such as `l2 = rotl(l2, 7)`. `--chart` gives the chart instead. `export` writes a file for each function with the outline and the assembly, and no chart; a short function without loops has only the assembly.
 
 ## Passes
 
@@ -79,17 +79,21 @@ Only passes that change something worth saying get a line. With two builds, they
 - Rust. `asmway-core` is pure (bytes in, findings out); `asmway` does files and processes. `asmway-watch` calls the system to watch a program, and is the only crate that may use `unsafe`.
 - The core is a row of stages that only share the types of `model.rs`: load, decode, blocks and loops, stack, shape, pairing, findings, report.
 - `isa.rs` is the one place that asks which instruction set the code has: decoding, instruction text, the condition of a jump, what sets flags, register names. The stages after it know none. Each set keeps its own instruction meaning; control flow, loops, data flow and pairing are shared.
-- Decoders from crates: `iced-x86`, `yaxpeax-arm`, `wasmparser`; `object` and `pdb` for the containers and debug information. Vector instructions are decoded.
+- Decoders from crates: `iced-x86`, `yaxpeax-arm`, `wasmparser`; `object` and `pdb` for the containers, `addr2line` for DWARF. Vector instructions are decoded.
 - Rust and clang (C and C++) come first. Another language, such as Zig, is added when it is needed or asked for. What a language needs of its own: how its names read, which of its functions never return, and how its compiler is asked for remarks and passes.
 - Output for people, and JSON (`diff --json`) for agents that edit, build and compare in a loop.
 
 ## Not built
 
-- AArch64 and wasm for the commands that only read files (in work).
 - `--counters`: hardware cache and branch misses through ETW. It needs the system profiling right, few counters can be read at once, and virtual machines often give none.
-- Cache sizes read from the machine.
 - Watching programs on Linux. It has the same split: `ptrace` for the trace, and `perf_event_open` where the system allows it.
 - Which load missed in hardware (Intel PEBS, AMD IBS) is not looked into.
+
+## Not read
+
+- 32-bit x86 and ARM, ARM64EC, big-endian ELF, Mach-O and WebAssembly components.
+- Source lines of a PE file without its `pdb`.
+- Compressed DWARF sections.
 
 ## Not now
 
