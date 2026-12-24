@@ -4,6 +4,8 @@ priority: 3
 kind: feature
 area: run
 parent: #ASM-14
+owner: Ore U
+branch: feat/views
 ---
 
 ## Why
