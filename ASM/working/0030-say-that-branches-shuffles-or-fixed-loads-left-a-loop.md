@@ -3,6 +3,8 @@ title: Say that branches, shuffles or fixed loads left a loop
 priority: 2
 kind: feature
 area: diff
+owner: Ore U
+branch: feat/views
 ---
 
 ## Why
