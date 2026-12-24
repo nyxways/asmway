@@ -92,29 +92,45 @@ fn shells(old: &Side, new: &Side, olds: &[usize], news: &[usize]) -> (BTreeSet<u
     let b: Vec<&Family> = news.iter().filter_map(|&id| new.families.get(id)).collect();
     let mut old_shells = BTreeSet::new();
     let mut new_shells = BTreeSet::new();
-    for (i, j) in align(&a, &b, &held(old, olds), &held(new, news)) {
+    let (held_old, held_new) = (held(old, olds), held(new, news));
+    for (i, j) in align(&a, &b, &held_old, &held_new) {
         let (Some(&x), Some(&y)) = (olds.get(i), news.get(j)) else { continue };
         let (Some(&before), Some(&after)) = (a.get(i), b.get(j)) else { continue };
-        if shell(old, x, after) {
+        let (Some(in_before), Some(in_after)) = (held_old.get(i), held_new.get(j)) else { continue };
+        if shell(old, x, after, in_after) {
             old_shells.insert(x);
-        } else if shell(new, y, before) {
+        } else if shell(new, y, before, in_before) {
             new_shells.insert(y);
         }
     }
     (old_shells, new_shells)
 }
 
-fn shell(side: &Side, outer: usize, flat: &Family) -> bool {
+/// `parts` are the loops directly inside `flat`.
+fn shell(side: &Side, outer: usize, flat: &Family, parts: &[&Family]) -> bool {
     let Some(around) = side.families.get(outer) else { return false };
     if flat.height >= around.height {
         return false;
     }
     let as_it_is = score(around, flat).unwrap_or(0);
-    below(side.families, side.children, &[outer]).iter().filter_map(|&id| side.families.get(id)).any(|inner| {
+    let inside = below(side.families, side.children, &[outer]);
+    inside.iter().any(|&id| {
+        let Some(inner) = side.families.get(id) else { return false };
         // A loop that took in all turns of the loop inside it gets further in a turn than that one did.
         flat.advance <= inner.advance
             && (score(inner, flat).is_some_and(|s| s >= as_it_is.saturating_add(3)) || moved_in(around, inner, flat))
+            && !left_beside(side, &inside, id, parts)
     })
+}
+
+/// Whether a loop of `parts` is found among the loops beside `inner` and not inside it. A loop that is the same as
+/// `inner` has what was inside it inside `inner`, so then the two are not the same, however alike their own work.
+fn left_beside(side: &Side, beside: &[usize], inner: usize, parts: &[&Family]) -> bool {
+    let within = below(side.families, side.children, &[inner]);
+    let found = |part: &Family, ids: &[usize]| {
+        ids.iter().filter(|&&id| id != inner).filter_map(|&id| side.families.get(id)).any(|one| alike(part, one))
+    };
+    parts.iter().any(|part| found(part, beside) && !found(part, &within))
 }
 
 /// Whether the checks and the vectors of `flat` are all in the inner loop, and none in the one around it. That says
@@ -1024,6 +1040,23 @@ mod tests {
                 group(&[family(0, &[])], &[family(0, &[])]),
                 group(&[], &[family(1, &[])]),
                 group(&[family(1, &[])], &[family(2, &[])]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_loop_whose_inner_loops_stay_beside_its_like_is_no_level_that_is_new() {
+        // An inner loop of the new build does the work of the old outer loop, and has a small loop of its own. What
+        // was inside the old outer loop is beside it, not inside.
+        let old = body(&[(None, 4, 0, 4), (Some(0), 4, 0, 2)]);
+        let new = body(&[(None, 4, 0, 0), (Some(0), 4, 0, 4), (Some(1), 4, 0, 0), (Some(0), 4, 0, 2)]);
+        assert_eq!(
+            loops(&old, &new),
+            [
+                group(&[family(0, &[])], &[family(0, &[])]),
+                group(&[], &[family(1, &[])]),
+                group(&[], &[family(2, &[])]),
+                group(&[family(1, &[])], &[family(3, &[])]),
             ]
         );
     }

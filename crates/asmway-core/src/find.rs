@@ -71,6 +71,11 @@ fn compare_group(old: &Body, new: &Body, group: &LoopGroup, found: &mut Vec<Find
         was.remove(&Item::Branch);
         now.remove(&Item::Branch);
     }
+    // Where the exits of one side are not known, those of the other say nothing.
+    if !was.contains_key(&Item::EarlyExit) || !now.contains_key(&Item::EarlyExit) {
+        was.remove(&Item::EarlyExit);
+        now.remove(&Item::EarlyExit);
+    }
     compare(Place::Main, was, now, found);
 
     let old_rests = rests(&group.old);
@@ -560,6 +565,8 @@ mod tests {
             found.other_entries = vec![1];
         }
         assert_eq!(findings(&entered_twice, &new, &single()), []);
+        let early = body(vec![Shape { exits: vec![1, 2], ..shape() }], shape());
+        assert_eq!(findings(&entered_twice, &early, &single()), []);
     }
 
     #[test]
