@@ -3,6 +3,8 @@ title: diff for AArch64
 priority: 4
 kind: feature
 area: aarch64
+owner: Ore U
+branch: feat/views
 ---
 
 ## Why
