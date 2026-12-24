@@ -1,0 +1,64 @@
+# Making code faster with asmway
+
+## Order
+
+| Question | Command |
+|---|---|
+| Which function takes the time? | `profile` |
+| What did my change do to the code? | `diff` |
+| What does the loop look like now? | `show`, then `show --full` |
+| Where does this value come from, and what holds the loop back? | `why` |
+| Why did the compiler do that? | `diff` with remarks, then `passes` |
+| Are the misses the problem? | `cache` |
+| Is it faster? | `cycles` |
+
+Build both sides with the same flags and with debug information. A finding is not a speed-up until `cycles` says so.
+
+In `show`, the values that a loop carries bound its speed: a long chain from one turn to the next cannot run in parallel. Splitting it into independent chains is what `float-sum-lanes` does.
+
+## Reading a finding
+
+- "main loop" does the most work. "loop for the rest" handles what is left over; it matters for short inputs. "outside the loops" runs once.
+- `(inferred)` is a pattern and may be wrong: check it with `show --full`.
+- No findings can be right: other registers or other loop control is no difference (`same-loop-new-shape`, `cpp-quiet-span`). A check that was already before the loop costs nothing in it (`bounds-check-already-hoisted`).
+
+## Findings
+
+`-` is what you usually want, except for vector width and unrolling. Case folders are in [`cases/`](../cases/README.md).
+
+| Finding | Meaning | What removes or brings it | Case |
+|---|---|---|---|
+| bounds check | an index is compared with a length, and panics if out | iterate over the slice; index a fixed-size array with a type that fits it | `bounds-check-table` |
+| slice range check | a range is compared with a length | cutting all slices to one length before the loop trades bounds checks for this, once | `bounds-check-in-remainder` |
+| unwrap check | `unwrap` or `expect` can panic | handle the missing value, such as with `unwrap_or` | `unwrap-in-loop` |
+| arithmetic check | overflow or division by zero can panic | a divisor the compiler knows is not zero; wrapping operations where wrapping is right | |
+| allocation check, call to `grow_one` | the vector can grow in the loop | reserve before, or `collect` | `vec-growth` |
+| call | the callee was not inlined, so the loop around it often cannot be unrolled or vectorized | remove `#[inline(never)]`, add `#[inline]` across crates | `call-inlined` |
+| call to a function without a name | often a virtual or indirect call | a `final` class or a concrete type instead of `dyn` or a base class | `cpp-virtual-to-direct` |
+| division | a slow instruction | a constant divisor becomes multiplies and shifts; an `assert!` that goes with it shows as "other check" | `division-by-constant` |
+| spill loads or stores | more values live at once than registers | split the loop, or carry fewer values | `spill`, `c-loop-split` |
+| store to a fixed address | memory is written in every turn | keep the value in a local and store it after the loop | `store-in-loop`, `c-store-to-local` |
+| early exit | a branch leaves the middle of the loop, which stops vectorizing | finish all elements and decide after the loop | `early-exit`, `c-early-exit-removed` |
+| vector width | bytes per instruction | remove checks, exits and calls; for float sums, keep lanes yourself, as the order of adds is fixed | `float-sum-lanes`, `early-exit` |
+| unrolled by n | copies of the body in one turn | often lost when the loop's end is harder to count: a `v != end` loop over an index loop | `c-end-pointer` |
+| loops | the number of source loops | splitting a loop to lower register pressure shows as 1 -> 2 | `spill` |
+
+## Changes that show no finding
+
+| Change | What happens | Case |
+|---|---|---|
+| `restrict`, or two `&mut` that cannot overlap | overlap tests before the loops go away | `c-restrict` |
+| array of structs to struct of arrays | the shuffles that gather fields go away | `cpp-struct-of-arrays` |
+
+Loads that move out of a loop show through what follows from it, such as vector width (`c-load-out-of-loop`). Compare `show --full` for the rest.
+
+## When nothing changed
+
+1. `diff --old-remarks a.txt --new-remarks b.txt` puts the compiler's words under each finding.
+2. `passes --save` on the old source, `passes --old` on the new one: the first pass where they differ is where the change took effect or did not.
+
+## Proving it
+
+- `cycles old new`: run it on the input you care about. "no difference that can be told from noise" means the change is not shown to help; use `--runs` or a longer run.
+- A program that calls the function once and briefly measures mostly its start: repeat the call inside the program.
+- `cache` is a model without a prefetcher. It explains misses; it does not give time.

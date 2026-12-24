@@ -1,6 +1,6 @@
 # Design
 
-Status: layer 1 works on x86-64 PE, COFF and ELF. The rest is a plan.
+Status: layers 1 to 4, except `--counters`, work for x86-64 PE, COFF and ELF, as do `show`, `why`, `export` and `passes`. AArch64 and wasm for the commands that only read files are in work.
 
 ## Purpose
 
@@ -10,10 +10,10 @@ Someone changes source code to get better machine code. asmway says what appeare
 
 Each layer works without the ones after it.
 
-1. **Static diff.** Pairs functions and loops of two builds and reports findings: checks and panic branches, vector width, unrolling, calls, divisions, spills, loads and stores, each with "in a loop" or "outside".
+1. **Static diff.** Pairs functions and loops of two builds and reports findings: checks, calls, divisions, spills, stores to a fixed address, early exits, vector width, unrolling and the number of loops. A finding is in the main loop, in a loop for the rest, or outside the loops.
 2. **Reasons.** Joins findings with debug information (line, inlined function) and the compiler's optimization remarks.
-3. **Profile.** Puts samples of a real run on the loops of layer 1, so the findings are in the order of the time they take.
-4. **Trace and cache.** Records the instructions and addresses of a short run, and simulates the caches on them: hits and misses for each load, working set, stride, false sharing.
+3. **Profile.** Puts samples of a real run on functions and loops.
+4. **Trace and cache.** Records the instructions and addresses of one call of one function, and simulates the caches on them: the path taken, hits and misses for each load and store, working set, stride.
 
 ## Every finding says what it rests on
 
@@ -21,7 +21,7 @@ Each layer works without the ones after it.
 |---|---|
 | read | the machine code |
 | reported | the compiler's remarks |
-| measured | samples, cycles or hardware counters of a run |
+| measured | samples or cycles of a run |
 | simulated | a cache model over a trace |
 | inferred | a pattern; may be wrong |
 
@@ -29,36 +29,67 @@ Measured and simulated are never mixed in one number. A cache model does not kno
 
 ## Runs need no administrator rights
 
-- The default commands need no administrator rights and open no elevation prompt.
+- No command needs administrator rights or opens an elevation prompt.
 - asmway starts the program it looks at, and collects by itself. No other tool has to be installed.
-- `--counters` is the one exception. Without the right, only its part is left out.
+- Programs can be watched on Windows only. A trace needs x86-64.
+- The standard output of a watched program is discarded.
 
-| Need | How, on Windows | Limit |
+| Need | How | Limit |
 |---|---|---|
 | time of each function and loop | stop the threads of the program at intervals and read where they are | time inside the kernel is not split up; stopping slows the program |
-| did the change help | the cycle count of a thread, over repeated runs of both builds | a short function has to be repeated; P and E cores differ, so runs stay on one kind |
-| the path that ran, and the address of each load and store | the debugger interface, one instruction at a time | very slow: one function, a short run |
-| L1, L2, L3 and branch misses, and their cause | a simulation over that trace | a model |
-| real cache and branch misses | `--counters`: hardware counters through ETW | needs the system profiling right; few counters at once; virtual machines often give none |
+| did the change help | the cycles of a process, over repeated runs of both builds | a short function has to be repeated by the program |
+| the path that ran, and the address of each load and store | the debugger interface, one instruction at a time | very slow: one call, at most 200,000 instructions of the function itself |
+| L1, L2 and L3 misses | a simulation over that trace | a model; the cache sizes are those of a current desktop core, not of the machine at hand |
 
-Linux has the same split: `ptrace` for the trace, and `perf_event_open` where the system allows it. Which load missed in hardware (Intel PEBS, AMD IBS) is not looked into yet.
+### Sampling
+
+- A timer of high resolution ticks every millisecond. Each wait varies by a quarter each way, so that the ticks do not beat with a period of the program.
+- A thread counts only when it ran for at least one part in 20 of the time since the last tick, by its cycle count. Stopping costs a thread some cycles, so a waiting one would otherwise look as if it ran.
+- A thread is stopped, read and let go with nothing allocated or locked in between.
+- Threads are listed with `NtGetNextThread`: the documented way reads those of the whole system, which can take longer than many ticks.
+- Modules are listed while the program runs, again when an address is in none of them: once it has ended they cannot be listed.
+
+### Cycles
+
+The two builds run in turn, 15 times each unless `--runs` says otherwise, so that a machine that gets warmer or busier favours neither. The result is the change of the median and a 95 % range from resampling. Below 5 runs there is no comparison. Where the processor has kinds of cores, the program stays on the fastest.
+
+## How a function is shown
+
+| View | What it gives |
+|---|---|
+| structure | the blocks as nested loops, branches, checks and switches. What does not nest is a `goto`. Nesting stops at 64 levels, so that walking the tree can recurse. |
+| values | for each loop, what one turn hands to the next: a step, or the longest chain of instructions, which bounds how fast the loop can go; and what is only read. `why` follows a value back to where it was written. |
+| chart | the function as a Mermaid flowchart. Above 60 nodes only the loops and the ways between them. |
+
+`show` prints the structure with the values (`--full` adds the instructions), `export` writes a file for each function with all three.
+
+## Passes
+
+`asmway passes` runs the compiler with `-print-changed=quiet` and `-filter-print-funcs=<symbol>`: rustc and `cargo rustc` through `-C llvm-args`, clang through `-mllvm`. It reads LLVM IR and machine IR, and counts after each pass:
+
+| Counted | In |
+|---|---|
+| instructions, blocks, loops, widest vector, divisions, calls, loads, stores | IR and machine IR |
+| stack loads and stores of the register allocator | machine IR only |
+
+Only passes that change something worth saying get a line. With two builds, they are shown from the first pass where the builds part.
 
 ## Shape
 
-- Rust. `asmway-core` is pure (bytes in, findings out); `asmway` does files and processes. What calls the system to watch a program is a crate of its own, the only one that may use `unsafe`.
+- Rust. `asmway-core` is pure (bytes in, findings out); `asmway` does files and processes. `asmway-watch` calls the system to watch a program, and is the only crate that may use `unsafe`.
 - The core is a row of stages that only share the types of `model.rs`: load, decode, blocks and loops, stack, shape, pairing, findings, report.
-- Decoders from crates: `iced-x86` (MIT), then `wasmparser`, then an AArch64 one; `object` for the containers. Vector instructions are decoded from the first version.
+- `isa.rs` is the one place that asks which instruction set the code has: decoding, instruction text, the condition of a jump, what sets flags, register names. The stages after it know none. Each set keeps its own instruction meaning; control flow, loops, data flow and pairing are shared.
+- Decoders from crates: `iced-x86`, `yaxpeax-arm`, `wasmparser`; `object` and `pdb` for the containers and debug information. Vector instructions are decoded.
 - Rust and clang (C and C++) come first. Another language, such as Zig, is added when it is needed or asked for. What a language needs of its own: how its names read, which of its functions never return, and how its compiler is asked for remarks and passes.
-- x86-64 and wasm keep their own instruction meaning. Control flow, loops, data flow and pairing are shared.
-- Output for people, and JSON for agents that edit, build and compare in a loop.
+- Output for people, and JSON (`diff --json`) for agents that edit, build and compare in a loop.
 
-## Order
+## Not built
 
-1. `asmway diff A B` on x86-64 COFF, PE and ELF, right on every case of [`cases/`](../cases/README.md), the two quiet ones first.
-2. Lines and reasons.
-3. Sampling and cycle comparison.
-4. Trace and cache simulation, then `--counters`.
-5. wasm, then AArch64.
+- AArch64 and wasm for the commands that only read files (in work).
+- `--counters`: hardware cache and branch misses through ETW. It needs the system profiling right, few counters can be read at once, and virtual machines often give none.
+- Cache sizes read from the machine.
+- Watching programs on Linux. It has the same split: `ptrace` for the trace, and `perf_event_open` where the system allows it.
+- Which load missed in hardware (Intel PEBS, AMD IBS) is not looked into.
 
 ## Not now
 
