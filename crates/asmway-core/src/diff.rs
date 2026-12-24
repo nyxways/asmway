@@ -1,6 +1,6 @@
 //! The stages in a row.
 
-use crate::model::{Body, Function, FunctionDiff, Image};
+use crate::model::{Body, Function, FunctionDiff, Image, Lines};
 use crate::{cfg, find, isa, loops, pair, shape, stack};
 
 #[must_use]
@@ -12,9 +12,9 @@ pub fn body(image: &Image, function: &Function) -> Body {
     Body { cfg, loops, shapes, outside }
 }
 
-/// One entry for each function of either side.
+/// One entry for each function of either side. Without lines, the versions of one source loop are loops of their own.
 #[must_use]
-pub fn diff(old: &Image, new: &Image) -> Vec<FunctionDiff> {
+pub fn diff((old, old_lines): (&Image, &Lines), (new, new_lines): (&Image, &Lines)) -> Vec<FunctionDiff> {
     pair::functions(old, new)
         .into_iter()
         .map(|pair| {
@@ -23,7 +23,7 @@ pub fn diff(old: &Image, new: &Image) -> Vec<FunctionDiff> {
             let findings = match (old_function, new_function) {
                 (Some(o), Some(n)) => {
                     let (o, n) = (body(old, o), body(new, n));
-                    find::findings(&o, &n, &pair::loops(&o, &n))
+                    find::findings(&o, &n, &pair::loops(&o, old_lines, &n, new_lines))
                 }
                 _ => Vec::new(),
             };

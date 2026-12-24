@@ -1,5 +1,4 @@
 instructions 438 453
 + 1 branch in the main loop
-+ 1 loop (inferred)
 ~ 2 -> 1 bounds checks in the main loop
 ~ 2 -> 1 bounds checks in the main loop

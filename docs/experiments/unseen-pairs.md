@@ -34,4 +34,4 @@ Set 2: mostly one cause, a loop of its own taken for the loop that does what is 
 
 These causes are repaired too, after the numbers above were taken; no unseen set has measured that. Where the answers of set 2 changed, the new lines were judged again, and the wrong ones repaired. Five of its pairs are now in `cases/`, from `depth-scan-stats` on.
 
-Left as they are: a loop that a compiler wrote twice, once for a special case, counts as two; and so does the path of a `continue` that became a loop of its own.
+A loop that a compiler wrote twice, once for a special case, counted as two, and so did the path of a `continue` that became a loop of its own. ASM-38 repaired both: the first where the source lines of both builds are known, the second where the inner loop only goes on from what it left.

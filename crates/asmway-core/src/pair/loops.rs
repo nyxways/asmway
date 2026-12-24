@@ -6,18 +6,26 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::model::{Body, CheckKind, Class, Loop, LoopFamily, LoopGroup, Shape};
-use crate::names;
+use crate::model::{Body, CheckKind, Class, Lines, Loop, LoopFamily, LoopGroup, Shape};
+use crate::{names, reasons};
 
 /// Added to the score of two loops whose inner loops look like one loop. It is more than any two loops can score by
 /// their own blocks: a loop that holds the other's inner loop is that loop, rather than a copy of it without one.
 const NESTED: u32 = 64;
 
-/// Every loop of both sides once.
+/// Past this many loops of a side, none are taken for versions: every pair of them is asked about.
+const MOST_VERSIONED: usize = 256;
+
+/// Every loop of both sides once. Where the source lines of both sides are known, loops that are versions of one source
+/// loop, each for its own case, are one family. Machine code alone does not tell them from two loops in the arms of an
+/// `if`.
 #[must_use]
-pub fn loops(old: &Body, new: &Body) -> Vec<LoopGroup> {
-    let old_families = families(old);
-    let new_families = families(new);
+pub fn loops(old: &Body, old_lines: &Lines, new: &Body, new_lines: &Lines) -> Vec<LoopGroup> {
+    let none = Lines::default();
+    // With the lines of one side only, that side would have fewer loops than the other for no other reason.
+    let known = !old_lines.ranges.is_empty() && !new_lines.ranges.is_empty();
+    let old_families = families(old, if known { old_lines } else { &none });
+    let new_families = families(new, if known { new_lines } else { &none });
     let old_children = children(&old_families);
     let new_children = children(&new_families);
 
@@ -73,7 +81,7 @@ pub fn loops(old: &Body, new: &Body) -> Vec<LoopGroup> {
         ids.sort_by_key(|&id| families.get(id).map(|f| f.first));
         ids.iter()
             .filter_map(|&id| families.get(id))
-            .map(|f| LoopFamily { main: f.main, rest: f.rest.clone() })
+            .map(|f| LoopFamily { main: f.main, rest: f.rest.clone(), versions: f.versions.clone() })
             .collect()
     };
     groups.into_iter().map(|g| LoopGroup { old: side(&old_families, g.old), new: side(&new_families, g.new) }).collect()
@@ -166,6 +174,7 @@ struct Group {
 struct Family {
     main: usize,
     rest: Vec<usize>,
+    versions: Vec<usize>,
     /// The loop around all of them.
     parent: Option<usize>,
     /// The lowest header, for the order among the families of a level.
@@ -332,7 +341,113 @@ fn root(up: &[usize], mut at: usize) -> usize {
     at
 }
 
-fn families(body: &Body) -> Vec<Family> {
+/// Lines of the source, each with the calls that it was inlined through: file, line and function, innermost first.
+type Chains = BTreeSet<Vec<(Option<usize>, u32, Option<usize>)>>;
+
+/// The lines of a loop, its inner loops included. A chain without a line of the user's own code says nothing about
+/// which source loop it is in: without the call, all loops that use a library function share its lines.
+fn chains(body: &Body, lines: &Lines, users: &mut BTreeMap<usize, bool>, id: usize) -> Chains {
+    let Some(found) = body.loops.get(id) else { return Chains::new() };
+    found
+        .blocks
+        .iter()
+        .flat_map(|&block| body.cfg.insns_of(block))
+        .map(|insn| lines.at(insn.address))
+        .filter(|frames| {
+            frames.first().is_some_and(|inner| inner.line > 0)
+                && frames.iter().filter_map(|frame| frame.file).any(|at| {
+                    *users.entry(at).or_insert_with(|| {
+                        lines.files.get(at).is_some_and(|file| reasons::is_users(&reasons::normal(file)))
+                    })
+                })
+        })
+        .map(|frames| frames.iter().map(|frame| (frame.file, frame.line, frame.function)).collect())
+        .collect()
+}
+
+/// Nearly all of `small` is in `big`: a compiler gives a few instructions the line of something that it merged them with.
+fn lines_within(small: &Chains, big: &Chains) -> bool {
+    !small.is_empty() && small.difference(big).count().saturating_mul(8) <= small.len()
+}
+
+/// Whether control gets from the loop `from` to the loop `to` without going through the block `stop`.
+fn reaches(body: &Body, from: usize, to: usize, stop: Option<usize>) -> bool {
+    let (Some(from), Some(to)) = (body.loops.get(from), body.loops.get(to)) else { return false };
+    let mut todo = from.blocks.clone();
+    let mut seen = BTreeSet::new();
+    while let Some(block) = todo.pop() {
+        for &next in body.cfg.blocks.get(block).map(|b| b.next.as_slice()).unwrap_or_default() {
+            if Some(next) == stop || !seen.insert(next) {
+                continue;
+            }
+            if to.blocks.binary_search(&next).is_ok() {
+                return true;
+            }
+            todo.push(next);
+        }
+    }
+    false
+}
+
+/// Pairs of loops that are versions of one source loop: they are inside the same source loop or none, one turn of that
+/// never runs both, and the lines of the one with fewer are lines of the other.
+fn versions(body: &Body, lines: &Lines) -> Vec<(usize, usize)> {
+    let count = body.loops.len();
+    if lines.ranges.is_empty() || !(2..=MOST_VERSIONED).contains(&count) {
+        return Vec::new();
+    }
+    let mut users = BTreeMap::new();
+    let sets: Vec<Chains> = (0..count).map(|id| chains(body, lines, &mut users, id)).collect();
+    let parent = |id: usize| body.loops.get(id).and_then(|l| l.parent).filter(|&p| p < count && p != id);
+    // All loops around each one. A chain of parents can go in a circle.
+    let around: Vec<Vec<usize>> =
+        (0..count).map(|id| std::iter::successors(parent(id), |&p| parent(p)).take(count).collect()).collect();
+    let outer = |id: usize| around.get(id).map(Vec::as_slice).unwrap_or_default();
+    let apart = |a: usize, b: usize| {
+        let common = outer(a).iter().find(|&&p| outer(b).contains(&p));
+        let stop = common.and_then(|&p| body.loops.get(p)).map(|l| l.header);
+        !reaches(body, a, b, stop) && !reaches(body, b, a, stop)
+    };
+    let alike_in_lines = |a: usize, b: usize| {
+        let (Some(of_a), Some(of_b)) = (sets.get(a), sets.get(b)) else { return false };
+        let (small, big, whole) = if of_a.len() <= of_b.len() { (of_a, of_b, b) } else { (of_b, of_a, a) };
+        // A copy of a loop inside the bigger one is a version of that loop, not of the bigger one.
+        lines_within(small, big)
+            && !(0..count).any(|c| outer(c).contains(&whole) && sets.get(c).is_some_and(|s| lines_within(small, s)))
+    };
+
+    // Outer loops first: whether two loops are inside the same source loop must be known.
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by_key(|&id| (outer(id).len(), body.loops.get(id).map_or(0, |l| l.header), id));
+    let mut up: Vec<usize> = (0..count).collect();
+    let mut pairs = Vec::new();
+    for (at, &a) in order.iter().enumerate() {
+        for &b in order.iter().take(at) {
+            let (from, to) = (root(&up, a), root(&up, b));
+            let inside_one = match (parent(a), parent(b)) {
+                (None, None) => true,
+                (Some(x), Some(y)) => root(&up, x) == root(&up, y),
+                _ => false,
+            };
+            if from == to || !inside_one || outer(a).len() != outer(b).len() || !alike_in_lines(a, b) {
+                continue;
+            }
+            // Loops that run one after the other stay two, also where each is a version of a third.
+            let class = |of: usize| (0..count).filter(|&id| root(&up, id) == of).collect::<Vec<_>>();
+            let theirs = class(to);
+            if !class(from).iter().all(|&x| theirs.iter().all(|&y| apart(x, y))) {
+                continue;
+            }
+            if let Some(slot) = up.get_mut(from) {
+                *slot = to;
+            }
+            pairs.push((a, b));
+        }
+    }
+    pairs
+}
+
+fn families(body: &Body, lines: &Lines) -> Vec<Family> {
     let count = body.loops.len();
     let mut levels: BTreeMap<Option<usize>, Vec<usize>> = BTreeMap::new();
     for (id, l) in body.loops.iter().enumerate() {
@@ -372,7 +487,8 @@ fn families(body: &Body) -> Vec<Family> {
             })
     };
 
-    let mut families = Vec::new();
+    // The loops of each family, level by level.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
     for (&parent, level) in &levels {
         let mut siblings = level.clone();
         siblings.sort_by_key(|&id| (header(id), id));
@@ -403,46 +519,84 @@ fn families(body: &Body) -> Vec<Family> {
         for (at, &id) in siblings.iter().enumerate() {
             members.entry(root(&up, at)).or_default().push(id);
         }
-        for ids in members.into_values() {
-            let main = ids.iter().copied().max_by_key(|&id| {
+        groups.extend(members.into_values());
+    }
+
+    // The versions of one source loop are one family, whichever loops they are inside.
+    let mut owner = vec![0; count];
+    for (at, ids) in groups.iter().enumerate() {
+        for &id in ids {
+            if let Some(slot) = owner.get_mut(id) {
+                *slot = at;
+            }
+        }
+    }
+    let mut up: Vec<usize> = (0..groups.len()).collect();
+    for (a, b) in versions(body, lines) {
+        let (Some(&of_a), Some(&of_b)) = (owner.get(a), owner.get(b)) else { continue };
+        let (from, to) = (root(&up, of_a), root(&up, of_b));
+        if let Some(slot) = up.get_mut(from.max(to)) {
+            *slot = from.min(to);
+        }
+    }
+    let mut joined: BTreeMap<usize, Vec<Vec<usize>>> = BTreeMap::new();
+    for (at, ids) in groups.into_iter().enumerate() {
+        joined.entry(root(&up, at)).or_default().push(ids);
+    }
+
+    let mut families = Vec::new();
+    // Of the versions, the one that does more is the main loop: a nest before a loop, then as between any two.
+    let more = |id: usize| {
+        let s = shape(id);
+        let blocks = body.loops.get(id).map(|l| l.blocks.as_slice()).unwrap_or_default();
+        let whole: usize = blocks.iter().map(|&block| body.cfg.insns_of(block).len()).sum();
+        (!inside(id).is_empty(), advance(s), s.packed, whole, Reverse((header(id), id)))
+    };
+    for parts in joined.into_values() {
+        let best = |ids: &Vec<usize>| {
+            ids.iter().copied().max_by_key(|&id| {
                 let s = shape(id);
                 (advance(s), s.packed, s.insns, Reverse((header(id), id)))
-            });
-            let Some(main) = main else { continue };
-            let main = general(&ids, main, &shape);
-            let head = shape(main);
-            let all: Vec<&Shape> = ids.iter().map(|&id| shape(id)).collect();
-            families.push(Family {
-                main,
-                rest: ids.iter().copied().filter(|&id| id != main).collect(),
-                parent,
-                first: ids.first().map_or((0, 0), |&id| (header(id), id)),
-                kinds: all.iter().flat_map(|s| work_classes(s)).fold(0, |bits, class| bits | kind(class)),
-                checks: all.iter().flat_map(|s| s.checks.iter().map(|c| c.kind)).collect(),
-                calls: all
-                    .iter()
-                    .flat_map(|s| s.calls.iter().filter_map(|c| c.name.as_deref()))
-                    .map(names::key)
-                    .collect(),
-                loads: all.iter().any(|s| s.loads > 0),
-                stores: all.iter().any(|s| s.stores > 0),
-                nest: None,
-                work: head.classes.iter().filter(|&(&c, _)| kind(c) != 0).map(|(_, &n)| u64::from(n)).sum(),
-                advance: advance(head),
-                copies: u64::from(head.copies.max(1)),
-                height: 0,
-                like: Like {
-                    classes: head.classes.clone(),
-                    loads: head.loads,
-                    stores: head.stores,
-                    packed: head.packed,
-                    stride: head.stride,
-                    copies: head.copies,
-                    exits: head.exits.len(),
-                    branches: head.branches.len(),
-                },
-            });
-        }
+            })
+        };
+        let main = match parts.as_slice() {
+            [ids] => best(ids),
+            _ => parts.iter().filter_map(best).max_by_key(|&id| more(id)),
+        };
+        let Some(main) = main else { continue };
+        let ids = parts.concat();
+        let main = general(&ids, main, &shape);
+        let others = parts.iter().filter(|ids| !ids.contains(&main));
+        let versions: Vec<usize> = others.filter_map(best).collect();
+        let head = shape(main);
+        let all: Vec<&Shape> = ids.iter().map(|&id| shape(id)).collect();
+        families.push(Family {
+            main,
+            rest: ids.iter().copied().filter(|&id| id != main && !versions.contains(&id)).collect(),
+            versions,
+            parent: body.loops.get(main).and_then(|l| l.parent).filter(|&p| p < count && p != main),
+            first: ids.iter().map(|&id| (header(id), id)).min().unwrap_or_default(),
+            kinds: all.iter().flat_map(|s| work_classes(s)).fold(0, |bits, class| bits | kind(class)),
+            checks: all.iter().flat_map(|s| s.checks.iter().map(|c| c.kind)).collect(),
+            calls: all.iter().flat_map(|s| s.calls.iter().filter_map(|c| c.name.as_deref())).map(names::key).collect(),
+            loads: all.iter().any(|s| s.loads > 0),
+            stores: all.iter().any(|s| s.stores > 0),
+            nest: None,
+            work: head.classes.iter().filter(|&(&c, _)| kind(c) != 0).map(|(_, &n)| u64::from(n)).sum(),
+            advance: advance(head),
+            copies: u64::from(head.copies.max(1)),
+            height: 0,
+            like: Like {
+                classes: head.classes.clone(),
+                loads: head.loads,
+                stores: head.stores,
+                packed: head.packed,
+                stride: head.stride,
+                copies: head.copies,
+                exits: head.exits.len(),
+                branches: head.branches.len(),
+            },
+        });
     }
     join_inner_rests(&mut families, &shape);
     families.sort_by_key(|f| f.first);
@@ -473,7 +627,7 @@ fn general<'a>(ids: &[usize], main: usize, shape: &impl Fn(usize) -> &'a Shape) 
 fn mark_nests<'a>(families: &mut [Family], loops: &[Loop], shape: &impl Fn(usize) -> &'a Shape) {
     let mut owner = vec![None; loops.len()];
     for (at, family) in families.iter().enumerate() {
-        for &id in std::iter::once(&family.main).chain(&family.rest) {
+        for &id in std::iter::once(&family.main).chain(&family.rest).chain(&family.versions) {
             if let Some(slot) = owner.get_mut(id) {
                 *slot = Some(at);
             }
@@ -522,6 +676,7 @@ fn join_inner_rests<'a>(families: &mut Vec<Family>, shape: &impl Fn(usize) -> &'
         if let Some(family) = families.get_mut(if owner > at { owner - 1 } else { owner }) {
             family.rest.push(inner.main);
             family.rest.extend(inner.rest);
+            family.versions.extend(inner.versions);
         }
         // A loop looked at before may be inside this one.
         at = 0;
@@ -548,7 +703,7 @@ fn below(families: &[Family], children: &BTreeMap<usize, Vec<usize>>, ids: &[usi
     let mut inner: Vec<usize> = ids
         .iter()
         .filter_map(|&id| families.get(id))
-        .flat_map(|f| std::iter::once(&f.main).chain(&f.rest))
+        .flat_map(|f| std::iter::once(&f.main).chain(&f.rest).chain(&f.versions))
         .filter_map(|l| children.get(l))
         .flatten()
         .copied()
@@ -777,7 +932,7 @@ fn join_split(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Block, Cfg};
+    use crate::model::{Block, Cfg, Facts, Flow, Frame, Insn, LineRange};
 
     /// Parent, stride, packed, and the number of multiplies.
     type Spec = (Option<usize>, u64, u8, u32);
@@ -806,8 +961,78 @@ mod tests {
         Body { cfg: Cfg { insns: Vec::new(), blocks }, loops, shapes, outside: Shape::default() }
     }
 
+    const USERS: &str = "k.rs";
+
+    /// Loop i is block i + 1, with one instruction for each of its lines. `in_turn`: each loop goes on to the next one;
+    /// else each is in an arm of its own.
+    fn with_lines(specs: &[&[u32]], in_turn: bool, file: &str) -> (Body, Lines) {
+        let mut side = body(&vec![(None, 4, 0, 1); specs.len()]);
+        let end = specs.len() + 1;
+        if !in_turn {
+            if let Some(entry) = side.cfg.blocks.first_mut() {
+                entry.next = (1..end).collect();
+            }
+            for (i, block) in side.cfg.blocks.iter_mut().enumerate().take(end).skip(1) {
+                block.next = vec![i, end];
+            }
+        }
+        let mut lines = Lines { files: vec![file.to_owned()], ..Lines::default() };
+        for (spec, block) in specs.iter().zip(side.cfg.blocks.iter_mut().skip(1)) {
+            block.first = side.cfg.insns.len();
+            for &line in *spec {
+                let address = u64::try_from(side.cfg.insns.len()).unwrap();
+                let facts = Facts::nothing(Class::Other);
+                side.cfg.insns.push(Insn { address, len: 1, flow: Flow::Next, facts });
+                let frames = vec![Frame { file: Some(0), line, function: None }];
+                lines.ranges.push(LineRange { address, end: address + 1, frames });
+            }
+            block.end = side.cfg.insns.len();
+        }
+        (side, lines)
+    }
+
+    /// Without source lines.
+    fn loops(old: &Body, new: &Body) -> Vec<LoopGroup> {
+        super::loops(old, &Lines::default(), new, &Lines::default())
+    }
+
+    /// The families of the new side, where the old one has no loops.
+    fn alone(side: &(Body, Lines)) -> Vec<LoopGroup> {
+        super::loops(&body(&[]), &side.1, &side.0, &side.1)
+    }
+
+    fn two() -> [LoopGroup; 2] {
+        [group(&[], &[family(0, &[])]), group(&[], &[family(1, &[])])]
+    }
+
+    #[test]
+    fn a_loop_in_another_arm_with_lines_of_the_first_is_its_version() {
+        let side = with_lines(&[&[1, 2], &[1, 2, 3]], false, USERS);
+        assert_eq!(alone(&side), [group(&[], &[LoopFamily { main: 1, rest: Vec::new(), versions: vec![0] }])]);
+        // Without lines of both sides nothing says so.
+        assert_eq!(loops(&body(&[]), &side.0), two());
+        assert_eq!(super::loops(&body(&[]), &Lines::default(), &side.0, &side.1), two());
+    }
+
+    #[test]
+    fn loops_that_run_one_after_the_other_stay_two() {
+        assert_eq!(alone(&with_lines(&[&[1, 2], &[1, 2]], true, USERS)), two());
+    }
+
+    #[test]
+    fn loops_of_other_lines_or_of_library_lines_only_stay_two() {
+        assert_eq!(alone(&with_lines(&[&[1, 2], &[3, 4]], false, USERS)), two());
+        assert_eq!(alone(&with_lines(&[&[1, 2], &[1, 2]], false, "/rustc/0/library/core/src/iter.rs")), two());
+        // The same line, called from two places.
+        let mut side = with_lines(&[&[1], &[1]], false, USERS);
+        for (range, line) in side.1.ranges.iter_mut().zip([7, 8]) {
+            range.frames.push(Frame { file: Some(0), line, function: None });
+        }
+        assert_eq!(alone(&side), two());
+    }
+
     fn family(main: usize, rest: &[usize]) -> LoopFamily {
-        LoopFamily { main, rest: rest.to_vec() }
+        LoopFamily { main, rest: rest.to_vec(), versions: Vec::new() }
     }
 
     fn group(old: &[LoopFamily], new: &[LoopFamily]) -> LoopGroup {
@@ -1173,7 +1398,7 @@ mod tests {
         let mut seen: Vec<usize> = groups
             .iter()
             .flat_map(|g| &g.old)
-            .flat_map(|f| std::iter::once(f.main).chain(f.rest.iter().copied()))
+            .flat_map(|f| std::iter::once(f.main).chain(f.rest.iter().chain(&f.versions).copied()))
             .collect();
         seen.sort_unstable();
         assert_eq!(seen, [0, 1, 2]);

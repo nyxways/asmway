@@ -487,6 +487,8 @@ pub struct LoopFamily {
     pub main: usize,
     /// Does what `main` leaves over, or runs up to where `main` can start.
     pub rest: Vec<usize>,
+    /// Does all of the work in place of `main`, for a special case.
+    pub versions: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

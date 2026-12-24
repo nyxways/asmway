@@ -6,7 +6,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use asmway_core::{diff, load, model::Image, report};
+use asmway_core::model::{Image, Lines};
+use asmway_core::{diff, load, report};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -19,12 +20,15 @@ const TARGETS: [(&str, &str, Option<&str>); 3] = [
     ("expected-wasm.txt", "wasm/kernel.wasm", None),
 ];
 
-fn open(case: &str, side: &str, file: &str, pdb: Option<&str>) -> Image {
+fn open(case: &str, side: &str, file: &str, pdb: Option<&str>) -> (Image, Lines) {
     let dir = root().join("target/cases").join(case).join(side);
     let read = |name: &str| {
         fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{case}/{side}/{name}: {e}; run sh tools/build-cases.sh"))
     };
-    load::load(&read(file), pdb.map(read).as_deref()).unwrap_or_else(|e| panic!("{case}/{side}/{file}: {e:?}"))
+    let (file_bytes, debug) = (read(file), pdb.map(read));
+    let image = load::load(&file_bytes, debug.as_deref()).unwrap_or_else(|e| panic!("{case}/{side}/{file}: {e:?}"));
+    let lines = load::lines(&file_bytes, debug.as_deref(), &image).expect("the lines cannot be read");
+    (image, lines)
 }
 
 /// Instructions of `kernel` that can be reached, which tell whether the compiler still makes the code that was read.
@@ -59,8 +63,8 @@ fn cases_have_their_findings() {
 
         let (old, new) = (open(case, "before", file, pdb), open(case, "after", file, pdb));
         let case = format!("{case}, {file}");
-        let sizes = format!("instructions {} {}", size(&old), size(&new));
-        let diffs = diff::diff(&old, &new);
+        let sizes = format!("instructions {} {}", size(&old.0), size(&new.0));
+        let diffs = diff::diff((&old.0, &old.1), (&new.0, &new.1));
         let kernel = diffs.iter().find(|d| d.new_name.as_deref() == Some("kernel")).expect("kernel is not paired");
         let mut found: Vec<String> = kernel.findings.iter().map(report::line).collect();
         found.sort_unstable();
@@ -82,6 +86,6 @@ fn cases_have_their_findings() {
 /// Everything but the kernel is the same library code, so a finding there is a false one.
 #[test]
 fn the_same_file_has_no_findings() {
-    let image = open("vec-growth", "before", "kernel.dll", Some("kernel.pdb"));
-    assert_eq!(diff::diff(&image, &image).iter().map(|d| d.findings.len()).sum::<usize>(), 0);
+    let (image, lines) = open("vec-growth", "before", "kernel.dll", Some("kernel.pdb"));
+    assert_eq!(diff::diff((&image, &lines), (&image, &lines)).iter().map(|d| d.findings.len()).sum::<usize>(), 0);
 }

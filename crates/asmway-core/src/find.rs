@@ -220,24 +220,43 @@ fn loop_items(body: &Body, families: &[LoopFamily], loops: &[usize], main: bool)
         let Some(shape) = body.shapes.get(at) else { continue };
         let family = families.iter().find(|family| family.main == at);
         let copies = family.and_then(|family| scalar_turns(body, family)).unwrap_or(shape.copies);
-        let copies = usize::try_from(copies).unwrap_or(usize::MAX).max(1);
-        add_repeated(shape, copies, &mut items);
-
-        let spills = items.entry(Item::Spill).or_default();
-        spills.count = spills.count.saturating_add(saturate(shape.spill_loads.len()));
-        spills.count = spills.count.saturating_add(saturate(shape.spill_stores.len()));
-        spills.at.extend(shape.spill_loads.iter().chain(&shape.spill_stores));
-
-        // With several entries, which exit is the ordinary one is not known.
-        if main && body.loops.get(at).is_some_and(|found| found.other_entries.is_empty()) {
-            let exits = items.entry(Item::EarlyExit).or_default();
-            // Each copy of an unrolled loop has its own way out.
-            let early = shape.early_exits().div_ceil(copies);
-            // WHY: the loops of one source loop run one after the other, and each element meets the exits of one.
-            exits.count = exits.count.max(saturate(early));
-            // Which of them ends the loop is not known either, so all are named.
-            exits.at.extend(&shape.exits);
+        let mut most = items_of(body, at, shape, copies, main);
+        // One version runs, so the source loop has what the one with the most of it has.
+        for &version in family.map(|family| family.versions.as_slice()).unwrap_or_default() {
+            let Some(shape) = body.shapes.get(version) else { continue };
+            for (item, tally) in items_of(body, version, shape, shape.copies, main) {
+                let slot = most.entry(item).or_default();
+                if tally.count > slot.count {
+                    *slot = tally;
+                }
+            }
         }
+        for (item, tally) in most {
+            // WHY: the loops of one source loop run one after the other, and each element meets the exits of one.
+            let once = item == Item::EarlyExit;
+            let slot = items.entry(item).or_default();
+            slot.count = if once { slot.count.max(tally.count) } else { slot.count.saturating_add(tally.count) };
+            slot.at.extend(tally.at);
+            slot.name = slot.name.take().or(tally.name);
+        }
+    }
+    items
+}
+
+fn items_of(body: &Body, at: usize, shape: &Shape, copies: u32, main: bool) -> Items {
+    let mut items = Items::new();
+    let copies = usize::try_from(copies).unwrap_or(usize::MAX).max(1);
+    add_repeated(shape, copies, &mut items);
+
+    let spills = items.entry(Item::Spill).or_default();
+    spills.count = saturate(shape.spill_loads.len().saturating_add(shape.spill_stores.len()));
+    spills.at.extend(shape.spill_loads.iter().chain(&shape.spill_stores));
+
+    // With several entries, which exit is the ordinary one is not known.
+    if main && body.loops.get(at).is_some_and(|found| found.other_entries.is_empty()) {
+        // Each copy of an unrolled loop has its own way out. Which of them ends the loop is not known, so all are named.
+        let early = shape.early_exits().div_ceil(copies);
+        items.insert(Item::EarlyExit, Tally { count: saturate(early), at: shape.exits.clone(), name: None });
     }
     items
 }
@@ -375,7 +394,7 @@ mod tests {
     }
 
     fn family(main: usize, rest: &[usize]) -> LoopFamily {
-        LoopFamily { main, rest: rest.to_vec() }
+        LoopFamily { main, rest: rest.to_vec(), versions: Vec::new() }
     }
 
     fn group(old: Vec<LoopFamily>, new: Vec<LoopFamily>) -> Vec<LoopGroup> {
@@ -567,6 +586,16 @@ mod tests {
         assert_eq!(findings(&entered_twice, &new, &single()), []);
         let early = body(vec![Shape { exits: vec![1, 2], ..shape() }], shape());
         assert_eq!(findings(&entered_twice, &early, &single()), []);
+    }
+
+    #[test]
+    fn of_two_versions_the_one_with_more_of_it_counts() {
+        let old =
+            body(vec![Shape { divisions: vec![1], ..shape() }, Shape { divisions: vec![2, 3], ..shape() }], shape());
+        let new = body(vec![shape(), shape()], shape());
+        let versioned = || vec![LoopFamily { main: 0, rest: Vec::new(), versions: vec![1] }];
+        let gone = finding(Change::Division, Place::Main, (2, &[2, 3]), (0, &[]), Basis::Read);
+        assert_eq!(findings(&old, &new, &group(versioned(), versioned())), [gone]);
     }
 
     #[test]

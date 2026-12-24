@@ -43,7 +43,7 @@ The table is what the machine code shows with rustc 1.98.1 (LLVM 22.1.8), `-C op
 | `c-prefetch-blocks-vectors` | the 8-lane loop | nothing: a scalar loop with a prefetch |
 | `depth-scan-stats` | | four stores of the totals in each step of a loop that jumps through a table |
 | `levenshtein-row` | the bounds check of the inner loop, the store to `row[0]` in the outer one | the inner loop is unrolled by 2 on x86-64 |
-| `banded-alignment` | one of two bounds checks in the inner loop | the test of the band, a second copy of the outer loop for when the inner one is empty |
+| `banded-alignment` | one of two bounds checks in the inner loop | the test of the band |
 | `bfs-seen-bits` | | a bounds check and more stack loads for each edge, a second `memset` before the loops |
 | `bitmap-filter` | the test of each bit | a loop over the words around one over their set bits |
 
