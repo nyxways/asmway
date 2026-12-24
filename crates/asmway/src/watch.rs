@@ -9,7 +9,7 @@ use asmway_core::run::cache::{Caches, Level};
 use asmway_core::run::profile::Samples;
 use asmway_core::run::trace::Moment;
 use asmway_core::run::{cache as caches, cycles as counts, profile as places, trace as paths};
-use asmway_watch::{Program, WatchError};
+use asmway_watch::{CacheLevel, Program, WatchError};
 
 use crate::args::{Args, parse};
 use crate::files::{Build, function, open};
@@ -19,6 +19,10 @@ const FUNCTIONS: usize = 20;
 const RUNS: usize = 15;
 /// Instructions of one traced call.
 const STEPS: usize = 200_000;
+/// L1, L2 and L3 of a current desktop core, for what the system does not say.
+const LINE: u64 = 64;
+const LEVELS: [Level; 3] =
+    [Level { bytes: 48 << 10, ways: 12 }, Level { bytes: 2 << 20, ways: 16 }, Level { bytes: 36 << 20, ways: 12 }];
 
 fn program(path: &str, args: &Args) -> Program {
     // The system searches for a relative path with `/` in it and does not find it.
@@ -76,8 +80,33 @@ pub(crate) fn cycles(args: &[String]) -> Result<String, String> {
     counts::compare(&old_cycles, &new_cycles).map(|c| counts::text(&c)).ok_or_else(|| "no runs".to_owned())
 }
 
+/// The caches to simulate. All have the line size of L1.
+fn model(found: &[CacheLevel]) -> Caches {
+    let of = |number| found.iter().find(|cache| cache.level == number);
+    let line = of(1).map_or(LINE, |cache| u64::from(cache.line));
+    let levels = LEVELS
+        .iter()
+        .zip(1u8..)
+        .map(|(&fixed, number)| of(number).map_or(fixed, |cache| Level { bytes: cache.bytes, ways: cache.ways }))
+        .collect();
+    Caches { line, levels }
+}
+
+fn call_number(text: Option<&str>) -> Result<u64, String> {
+    let Some(text) = text else { return Ok(1) };
+    text.parse().ok().filter(|&number| number > 0).ok_or_else(|| "--call needs a number above 0".to_owned())
+}
+
+fn not_traced(error: &WatchError, call: u64) -> String {
+    match error {
+        WatchError::NotReached if call > 1 => format!("the program ended before call {call} of the function"),
+        _ => explain(error),
+    }
+}
+
 pub(crate) fn cache(args: &[String]) -> Result<String, String> {
-    let args = parse(args, &[], &[])?;
+    let args = parse(args, &[], &["--call"])?;
+    let call = call_number(args.value("--call"))?;
     let [path, name] = args.plain.as_slice() else {
         return Err("asmway cache needs a program and a function".to_owned());
     };
@@ -85,23 +114,43 @@ pub(crate) fn cache(args: &[String]) -> Result<String, String> {
     let function = function(&image, name)?;
     let module = file_name(Path::new(path));
     let offset = function.address.wrapping_sub(image.base);
-    let run = asmway_watch::trace(&program(path, &args), &module, offset, STEPS).map_err(|e| explain(&e))?;
+    let run =
+        asmway_watch::trace(&program(path, &args), &module, offset, call, STEPS).map_err(|e| not_traced(&e, call))?;
     let moments: Vec<Moment> = run
         .steps
         .iter()
         .map(|s| Moment { address: s.address.wrapping_sub(run.base).wrapping_add(image.base), registers: s.registers })
         .collect();
     let body = diff::body(&image, function);
-    // A current desktop core. The caches of the machine at hand are not read yet: TODO(#ASM-18).
-    let model = Caches {
-        line: 64,
-        levels: vec![
-            Level { bytes: 48 << 10, ways: 12 },
-            Level { bytes: 2 << 20, ways: 16 },
-            Level { bytes: 36 << 20, ways: 12 },
-        ],
-    };
+    let model = model(&asmway_watch::caches().unwrap_or_default());
     let cut = if run.cut { format!("only the first {} instructions\n", run.steps.len()) } else { String::new() };
     let accesses = paths::accesses(&body, &moments);
     Ok(cut + &paths::text(&image, function, &body, &moments) + "\n" + &caches::text(&model, &body, &accesses))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_system_says_replaces_the_fixed_caches() {
+        let found = [
+            CacheLevel { level: 1, bytes: 128 << 10, ways: 8, line: 128 },
+            CacheLevel { level: 3, bytes: 8 << 20, ways: 16, line: 128 },
+        ];
+        let levels = vec![Level { bytes: 128 << 10, ways: 8 }, LEVELS[1], Level { bytes: 8 << 20, ways: 16 }];
+        assert_eq!(model(&found), Caches { line: 128, levels });
+        assert_eq!(model(&[]), Caches { line: 64, levels: LEVELS.to_vec() });
+    }
+
+    #[test]
+    fn the_call_to_trace() {
+        assert_eq!(call_number(None), Ok(1));
+        assert_eq!(call_number(Some("7")), Ok(7));
+        for text in ["0", "-1", "two", "99999999999999999999"] {
+            assert_eq!(call_number(Some(text)), Err("--call needs a number above 0".to_owned()));
+        }
+        assert_eq!(not_traced(&WatchError::NotReached, 1), "the program ended without calling the function");
+        assert_eq!(not_traced(&WatchError::NotReached, 3), "the program ended before call 3 of the function");
+    }
 }

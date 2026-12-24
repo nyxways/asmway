@@ -2,12 +2,18 @@
 
 use crate::{Program, Traced, WatchError};
 
-pub(crate) fn trace(program: &Program, module: &str, offset: u64, limit: usize) -> Result<Traced, WatchError> {
+pub(crate) fn trace(
+    program: &Program,
+    module: &str,
+    offset: u64,
+    call: u64,
+    limit: usize,
+) -> Result<Traced, WatchError> {
     #[cfg(target_arch = "x86_64")]
-    return x64::trace(program, module, offset, limit);
+    return x64::trace(program, module, offset, call, limit);
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (program, module, offset, limit);
+        let _ = (program, module, offset, call, limit);
         Err(WatchError::System)
     }
 }
@@ -137,6 +143,10 @@ mod x64 {
     struct Tracer<'a> {
         module: &'a str,
         offset: u64,
+        /// The number of the call to trace, from 1.
+        call: u64,
+        /// Calls seen so far.
+        calls: u64,
         limit: usize,
         traced: Traced,
         process: HANDLE,
@@ -152,7 +162,13 @@ mod x64 {
         phase: Phase,
     }
 
-    pub(super) fn trace(program: &Program, module: &str, offset: u64, limit: usize) -> Result<Traced, WatchError> {
+    pub(super) fn trace(
+        program: &Program,
+        module: &str,
+        offset: u64,
+        call: u64,
+        limit: usize,
+    ) -> Result<Traced, WatchError> {
         let path: Vec<u16> = program.path.as_os_str().encode_wide().collect();
         let args: Vec<Vec<u16>> = program.args.iter().map(|arg| arg.encode_wide().collect()).collect();
         let mut line =
@@ -190,6 +206,8 @@ mod x64 {
         let mut tracer = Tracer {
             module,
             offset,
+            call,
+            calls: 0,
             limit,
             traced: Traced::default(),
             process: debuggee.process.0,
@@ -312,6 +330,12 @@ mod x64 {
             }
             match self.phase {
                 Phase::Entry => {
+                    self.calls += 1;
+                    if self.calls < self.call {
+                        // An earlier call: past the breakpoint at full speed, and it stays.
+                        self.step_over(id, thread, context)?;
+                        return Ok(Next::Continue(DBG_CONTINUE));
+                    }
                     self.disarm()?;
                     self.thread = Some(id);
                     self.entry_rsp = context.0.Rsp;

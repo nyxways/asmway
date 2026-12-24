@@ -19,7 +19,7 @@ pub enum WatchError {
     System,
     /// What was being done, and the error code of the system.
     Failed(&'static str, u32),
-    /// The program ended before the address was reached.
+    /// The program ended before the call that was asked for.
     NotReached,
 }
 
@@ -29,6 +29,17 @@ pub struct Module {
     /// Where it is loaded in this run.
     pub base: u64,
     pub size: u64,
+}
+
+/// A data or unified cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheLevel {
+    /// 1 is the one nearest to the core.
+    pub level: u8,
+    pub bytes: u64,
+    /// A fully associative cache has as many as it has lines.
+    pub ways: u32,
+    pub line: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -83,17 +94,31 @@ pub fn cycles(program: &Program) -> Result<u64, WatchError> {
     }
 }
 
-/// Records one call of the function at `offset` from the start of the module with the file name `module`, at most
-/// `limit` instructions of the function itself. Calls that it makes run at full speed and are not recorded.
+/// The data and unified caches of the fastest kind of core, one for each level, the nearest first.
 ///
 /// # Errors
-/// When the program cannot be started or watched, or never calls the function.
-pub fn trace(program: &Program, module: &str, offset: u64, limit: usize) -> Result<Traced, WatchError> {
+/// When the system does not say.
+pub fn caches() -> Result<Vec<CacheLevel>, WatchError> {
     #[cfg(windows)]
-    return windows::trace::trace(program, module, offset, limit);
+    return windows::caches::caches();
     #[cfg(not(windows))]
     {
-        let _ = (program, module, offset, limit);
+        Err(WatchError::System)
+    }
+}
+
+/// Records one call of the function at `offset` from the start of the module with the file name `module`: the one
+/// with the number `call`, counted from 1. At most `limit` instructions of the function itself are recorded. Calls
+/// that it makes run at full speed and are not recorded.
+///
+/// # Errors
+/// When the program cannot be started or watched, or ends before that call.
+pub fn trace(program: &Program, module: &str, offset: u64, call: u64, limit: usize) -> Result<Traced, WatchError> {
+    #[cfg(windows)]
+    return windows::trace::trace(program, module, offset, call, limit);
+    #[cfg(not(windows))]
+    {
+        let _ = (program, module, offset, call, limit);
         Err(WatchError::System)
     }
 }

@@ -18,7 +18,7 @@ usage:
   asmway passes <symbol> [--save <file>] [--old <file>] -- <compile command>
   asmway profile <program> [-- <arguments>]
   asmway cycles <old program> <new program> [--runs <number>] [-- <arguments>]
-  asmway cache <program> <function> [-- <arguments>]
+  asmway cache <program> <function> [--call <number>] [-- <arguments>]
 
 exit code of diff: 0 no findings, 1 findings; 2 when a command fails
 ";
