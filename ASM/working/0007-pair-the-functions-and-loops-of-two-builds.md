@@ -4,6 +4,8 @@ priority: 1
 kind: feature
 area: diff
 parent: #ASM-2
+owner: Ore U
+branch: feat/diff
 ---
 
 ## Why
