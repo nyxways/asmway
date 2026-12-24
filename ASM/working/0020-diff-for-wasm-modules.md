@@ -3,6 +3,8 @@ title: diff for wasm modules
 priority: 3
 kind: feature
 area: wasm
+owner: Ore U
+branch: feat/views
 ---
 
 ## Why
