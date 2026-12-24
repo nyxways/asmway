@@ -3,6 +3,8 @@ title: The same function has two names: closure$0 of the PDB and {closure#0} of 
 priority: 1
 kind: bug
 area: diff
+owner: Ore U
+branch: feat/views
 ---
 
 ## Why
