@@ -32,6 +32,7 @@ pub fn diff(old: &Image, new: &Image) -> Vec<FunctionDiff> {
                 old_name: old_function.and_then(|f| f.name.clone()),
                 new_name: new_function.and_then(|f| f.name.clone()),
                 findings,
+                reasons: Vec::new(),
             }
         })
         .collect()

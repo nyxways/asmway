@@ -1,13 +1,15 @@
 //! From the bytes of a file to an `Image`.
 
+mod dwarf;
 mod elf;
 mod object_file;
 mod pdb;
+mod pdb_lines;
 mod pe;
 
 use std::collections::BTreeMap;
 
-use crate::model::{Function, Image, Segment};
+use crate::model::{Function, Image, Lines, Segment};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadError {
@@ -38,6 +40,18 @@ pub fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError> {
         Kind::Pe => pe::load(file, debug),
         Kind::Elf => elf::load(file),
         Kind::Object => object_file::load(file),
+    }
+}
+
+/// The source of the code of `image`, which `load` gave for the same bytes. Empty without debug information.
+///
+/// # Errors
+/// When the debug information is damaged.
+pub fn lines(file: &[u8], debug: Option<&[u8]>, image: &Image) -> Result<Lines, LoadError> {
+    match (kind(file)?, debug) {
+        (Kind::Pe, Some(debug)) => pdb_lines::lines(debug, image.base),
+        (Kind::Pe, None) => Ok(Lines::default()),
+        (Kind::Elf | Kind::Object, _) => dwarf::lines(file, image),
     }
 }
 

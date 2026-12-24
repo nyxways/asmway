@@ -118,7 +118,7 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
     }
 
     let functions = super::functions(&segments, &[functions]);
-    Ok(Image { segments, functions, names })
+    Ok(Image { base: 0, segments, functions, names })
 }
 
 /// (executable, writable) of a section that is in memory when the program runs. `None` for the others.

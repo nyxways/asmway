@@ -5,7 +5,7 @@ use iced_x86::{
     OpKind, Register,
 };
 
-use crate::model::{Class, Facts, FrameAddress, Mem, Reg, RegSet, Step};
+use crate::model::{Class, Facts, FrameAddress, Mem, Reg, RegSet, Step, VecSet};
 
 /// What the System V and the Windows convention both let a callee overwrite: rax, rcx, rdx, r8 to r11.
 const CALL_WRITES: RegSet = RegSet(0x0f07);
@@ -21,6 +21,8 @@ pub(super) fn facts(insn: &Instruction) -> Facts {
         writes: RegSet::default(),
         step: None,
         frame_address: None,
+        vectors_read: VecSet::default(),
+        vectors_written: VecSet::default(),
         sp_change: 0,
     };
     // A nop or a prefetch can name registers that no later stage may count as used.

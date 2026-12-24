@@ -206,7 +206,7 @@ fn saturate(count: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Block, Callee, Cfg, Check, Class, Facts, Flow, Insn, Loop, RegSet};
+    use crate::model::{Block, Callee, Cfg, Check, Class, Facts, Flow, Insn, Loop, RegSet, VecSet};
 
     /// Loop `i` is one block with one instruction, at `0x100 * (i + 1)`.
     fn body(shapes: Vec<Shape>, outside: Shape) -> Body {
@@ -221,6 +221,8 @@ mod tests {
                 writes: RegSet::default(),
                 step: None,
                 frame_address: None,
+                vectors_read: VecSet::default(),
+                vectors_written: VecSet::default(),
                 sp_change: 0,
             };
             cfg.insns.push(Insn { address, len: 1, flow: Flow::Next, facts });

@@ -283,7 +283,7 @@ fn copies(accesses: &[(Mem, Class)], stride: Option<u64>, classes: &BTreeMap<Cla
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Facts, RegSet, Step};
+    use crate::model::{Facts, RegSet, Step, VecSet};
 
     const RCX: Reg = Reg(1);
     const R10: Reg = Reg(10);
@@ -297,6 +297,8 @@ mod tests {
             writes: RegSet::default(),
             step: None,
             frame_address: None,
+            vectors_read: VecSet::default(),
+            vectors_written: VecSet::default(),
             sp_change: 0,
         };
         Insn { address: 0, len: 1, flow, facts }

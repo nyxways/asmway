@@ -19,7 +19,7 @@ pub(super) fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError
     let parsed = PeFile64::parse(file).map_err(|_| LoadError::Damaged("PE headers"))?;
     let header = parsed.nt_headers().optional_header();
     let base = header.image_base();
-    let mut image = Image { segments: segments(&parsed, file, base)?, ..Image::default() };
+    let mut image = Image { base, segments: segments(&parsed, file, base)?, ..Image::default() };
 
     let mut budget = MAX_NAMES;
     let exports = exports(&parsed, base, &mut budget)?;

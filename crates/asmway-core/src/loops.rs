@@ -333,7 +333,7 @@ fn nest(cfg: &Cfg, mut loops: Vec<Loop>) -> Vec<Loop> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Block, Class, Facts, Flow, Insn, RegSet};
+    use crate::model::{Block, Class, Facts, Flow, Insn, RegSet, VecSet};
 
     /// One instruction in each block, at the given address.
     fn graph_at(addresses: &[u64], edges: &[(usize, usize)]) -> Cfg {
@@ -345,6 +345,8 @@ mod tests {
             writes: RegSet::default(),
             step: None,
             frame_address: None,
+            vectors_read: VecSet::default(),
+            vectors_written: VecSet::default(),
             sp_change: 0,
         };
         let insns =

@@ -231,7 +231,7 @@ pub fn spills(cfg: &Cfg) -> Spills {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Block, Insn, Mem};
+    use crate::model::{Block, Insn, Mem, VecSet};
 
     const AX: Reg = Reg(0);
     const CX: Reg = Reg(1);
@@ -250,6 +250,8 @@ mod tests {
             writes: regs(writes),
             step: None,
             frame_address: None,
+            vectors_read: VecSet::default(),
+            vectors_written: VecSet::default(),
             sp_change: 0,
         }
     }

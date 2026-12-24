@@ -50,7 +50,7 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
     let entry = Some(object.entry()).filter(|&address| address != 0);
     let entry = entry.map(|address| Known { address, size: None, name: None }).into_iter().collect();
     let functions = super::functions(&segments, &[symbols, dynamic, entry]);
-    Ok(Image { segments, functions, names })
+    Ok(Image { base: object.relative_address_base(), segments, functions, names })
 }
 
 /// The allocated sections, not the program headers: those do not tell code from read-only data next to it.

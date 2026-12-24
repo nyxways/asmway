@@ -264,18 +264,21 @@ mod tests {
                 old_name: Some("kernel".into()),
                 new_name: Some("kernel".into()),
                 findings: vec![finding(Change::Division, Place::Main, 1, 0)],
+                reasons: vec![],
             },
             FunctionDiff {
                 pair: pair(Some(1), None, PairedBy::Nothing),
                 old_name: Some("gone".into()),
                 new_name: None,
                 findings: vec![],
+                reasons: vec![],
             },
             FunctionDiff {
                 pair: pair(None, Some(1), PairedBy::Nothing),
                 old_name: None,
                 new_name: None,
                 findings: vec![],
+                reasons: vec![],
             },
         ];
         assert_eq!(

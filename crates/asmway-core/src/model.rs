@@ -12,6 +12,8 @@ pub struct Image {
     pub segments: Vec<Segment>,
     /// Sorted by address, one for each address.
     pub functions: Vec<Function>,
+    /// Where the file wants to be loaded. 0 for an object file.
+    pub base: u64,
     /// Raw symbol names of addresses that code can refer to: functions, imports, symbols from outside.
     pub names: BTreeMap<u64, String>,
 }
@@ -75,6 +77,21 @@ impl RegSet {
     #[must_use]
     pub fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+}
+
+/// Vector registers by number: xmm0, ymm0 and zmm0 are all 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VecSet(pub u32);
+
+impl VecSet {
+    #[must_use]
+    pub fn has(self, number: u8) -> bool {
+        self.0 & (1 << (number & 31)) != 0
+    }
+
+    pub fn add(&mut self, number: u8) {
+        self.0 |= 1 << (number & 31);
     }
 }
 
@@ -155,6 +172,8 @@ pub struct Facts {
     /// General registers, those of the address of `mem` included.
     pub reads: RegSet,
     pub writes: RegSet,
+    pub vectors_read: VecSet,
+    pub vectors_written: VecSet,
     /// The instruction adds a constant to a general register and does nothing else to registers.
     pub step: Option<Step>,
     /// The address that a `lea` or a `mov` makes from rsp or rbp. Whether rbp holds a stack address is not known here.
@@ -395,4 +414,98 @@ pub struct FunctionDiff {
     pub new_name: Option<String>,
     /// Empty when nothing worth saying changed. A function of one side only has none.
     pub findings: Vec<Finding>,
+    /// One for each finding, or none at all when no evidence was given.
+    pub reasons: Vec<Reason>,
+}
+
+/// Which source the code comes from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Lines {
+    /// Sorted by address, without overlap.
+    pub ranges: Vec<LineRange>,
+    /// Each once. As the debug information writes it.
+    pub files: Vec<String>,
+    /// Names of functions, inlined ones too. Each once.
+    pub functions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineRange {
+    pub address: u64,
+    /// One past the last byte.
+    pub end: u64,
+    /// The innermost inlined function first, the function that has the code last. Never empty.
+    pub frames: Vec<Frame>,
+}
+
+/// Indexes into `Lines`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Frame {
+    pub file: Option<usize>,
+    /// From 1. 0: not known.
+    pub line: u32,
+    pub function: Option<usize>,
+}
+
+impl Lines {
+    /// Empty when nothing is known of the address.
+    #[must_use]
+    pub fn at(&self, address: u64) -> &[Frame] {
+        let at = self.ranges.partition_point(|r| r.address <= address).checked_sub(1);
+        at.and_then(|at| self.ranges.get(at))
+            .filter(|r| address < r.end)
+            .map(|r| r.frames.as_slice())
+            .unwrap_or_default()
+    }
+}
+
+/// What the compiler said about one place of the source.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Remark {
+    /// `loop-vectorize`, `inline`.
+    pub pass: String,
+    pub kind: RemarkKind,
+    /// As the compiler writes it. Empty: not known.
+    pub file: String,
+    /// From 1. 0: not known.
+    pub line: u32,
+    pub column: u32,
+    /// Raw name of the function that was compiled, where the remark says it.
+    pub function: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RemarkKind {
+    /// The pass did it.
+    Passed,
+    /// The pass did not.
+    Missed,
+    /// Why, or a number.
+    Analysis,
+}
+
+/// What is known of one build besides its machine code.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Evidence {
+    pub lines: Lines,
+    pub remarks: Vec<Remark>,
+}
+
+/// Where a finding comes from and what the compiler said about it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reason {
+    /// The most telling source line first.
+    pub old_source: Vec<Source>,
+    pub new_source: Vec<Source>,
+    /// Only those about this finding, the most telling first.
+    pub old_remarks: Vec<Remark>,
+    pub new_remarks: Vec<Remark>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Source {
+    pub file: String,
+    pub line: u32,
+    pub function: Option<String>,
 }

@@ -138,7 +138,7 @@ fn reaching(blocks: &[Block], targets: Vec<usize>) -> Vec<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Class, Facts, RegSet};
+    use crate::model::{Class, Facts, RegSet, VecSet};
 
     fn insn(address: u64, flow: Flow) -> Insn {
         let facts = Facts {
@@ -149,6 +149,8 @@ mod tests {
             writes: RegSet::default(),
             step: None,
             frame_address: None,
+            vectors_read: VecSet::default(),
+            vectors_written: VecSet::default(),
             sp_change: 0,
         };
         Insn { address, len: 1, flow, facts }

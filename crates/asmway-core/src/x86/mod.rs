@@ -2,5 +2,7 @@
 
 mod decode;
 mod facts;
+mod text;
 
 pub use decode::decode;
+pub use text::text;
