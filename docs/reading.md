@@ -37,6 +37,7 @@ In `show`, the values that a loop carries bound its speed: a long chain from one
 | call | the callee was not inlined, so the loop around it often cannot be unrolled or vectorized | remove `#[inline(never)]`, add `#[inline]` across crates | `call-inlined` |
 | call to a function without a name | often a virtual or indirect call | a `final` class or a concrete type instead of `dyn` or a base class | `cpp-virtual-to-direct` |
 | division | a slow instruction | a constant divisor becomes multiplies and shifts; an `assert!` that goes with it shows as "other check" | `division-by-constant` |
+| float division | the same, for floats; it cannot be started again in every cycle | multiply by the reciprocal, where the last bit may differ | |
 | spill loads or stores | more values live at once than registers | split the loop, or carry fewer values | `spill`, `c-loop-split` |
 | store to a fixed address | memory is written in every turn | keep the value in a local and store it after the loop | `store-in-loop`, `c-store-to-local` |
 | branch | a condition inside the loop picks what a turn does | compute both values and select one; a type with no separate tag, such as `Option<NonZeroU32>` | `c-branch-to-select`, `option-nonzero` |

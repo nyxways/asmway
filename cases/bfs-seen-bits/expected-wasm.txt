@@ -1,0 +1,4 @@
+instructions 238 319
+~ 1 -> 2 bounds checks outside the loops
+~ 1 -> 2 slice range checks outside the loops
+~ 2 -> 3 bounds checks in the main loop

@@ -1,0 +1,5 @@
+instructions 297 307
++ 1 loop (inferred)
+- 1 branch in the main loop
+~ 2 -> 3 spill loads or stores in the main loop (inferred)
+~ 8 -> 5 spill loads or stores in the main loop (inferred)

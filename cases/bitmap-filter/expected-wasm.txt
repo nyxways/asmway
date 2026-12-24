@@ -1,0 +1,2 @@
+instructions 373 400
++ 1 loop (inferred)

@@ -41,8 +41,15 @@ The table is what the machine code shows with rustc 1.98.1 (LLVM 22.1.8), `-C op
 | `c-float-reassociate` |  | an 8-lane loop with 4 sums in place of a chain of scalar steps |
 | `c-loop-interchange` | the scalar inner loop that steps over a row each time | an 8-lane inner loop |
 | `c-prefetch-blocks-vectors` | the 8-lane loop | nothing: a scalar loop with a prefetch |
+| `depth-scan-stats` | | four stores of the totals in each step of a loop that jumps through a table |
+| `levenshtein-row` | the bounds check of the inner loop, the store to `row[0]` in the outer one | the inner loop is unrolled by 2 on x86-64 |
+| `banded-alignment` | one of two bounds checks in the inner loop | the test of the band, a second copy of the outer loop for when the inner one is empty |
+| `bfs-seen-bits` | | a bounds check and more stack loads for each edge, a second `memset` before the loops |
+| `bitmap-filter` | the test of each bit | a loop over the words around one over their set bits |
 
 `expected.txt` has the findings that `asmway diff` must give for `kernel`, written from the assembly before the tool gave its first answer. For the 13 cases from `arc-clone-in-loop` on, the file was made from the answer of the tool, and then compared with a reading of the assembly by one who did not know that answer. Its first line is the number of instructions on each side that can be reached, the padding inside the function included, but not the `ud2` after a panic call: when that is not right, the compiler makes other code, and the file has to be written again. `sh tools/check.sh` compares them.
+
+The five from `depth-scan-stats` on are from the pairs of [`docs/experiments/unseen-pairs.md`](../docs/experiments/unseen-pairs.md), whose rules the tool did not have when it first saw them. Their files are its answers after the repairs, compared with the assembly by others.
 
 `expected-wasm.txt` and `expected-a64.txt` have the findings for wasm32 with `simd128` and, of the C and C++ cases, for aarch64-linux-gnu. They were made and compared in the same way. Where the reading and the file say different things, it is this:
 

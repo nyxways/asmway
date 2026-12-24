@@ -1,0 +1,4 @@
+instructions 134 149
++ unrolled by 2 in the main loop (inferred)
+- 1 bounds check in the main loop
+- 1 store to a fixed address in the main loop

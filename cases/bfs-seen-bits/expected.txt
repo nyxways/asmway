@@ -1,0 +1,7 @@
+instructions 133 177
++ 4 spill loads or stores in the main loop (inferred)
+~ 1 -> 2 bounds checks outside the loops
+~ 1 -> 2 calls to memset outside the loops
+~ 1 -> 2 slice range checks outside the loops
+~ 1 -> 7 spill loads or stores in the main loop (inferred)
+~ 2 -> 3 bounds checks in the main loop

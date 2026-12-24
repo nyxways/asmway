@@ -1,0 +1,6 @@
+instructions 316 327
++ 1 branch in the main loop
++ 1 loop (inferred)
++ 1 spill load or store in the main loop (inferred)
+~ 2 -> 1 bounds checks in the main loop
+~ 2 -> 1 spill loads or stores in the main loop (inferred)
