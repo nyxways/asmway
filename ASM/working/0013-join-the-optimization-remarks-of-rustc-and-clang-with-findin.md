@@ -5,6 +5,8 @@ kind: feature
 area: reasons
 parent: #ASM-11
 waits-on: #ASM-12
+owner: Ore U
+branch: feat/views
 ---
 
 ## Why
