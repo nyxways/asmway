@@ -3,6 +3,8 @@ title: Find by measurement which form of a function agents understand best
 priority: 2
 kind: research
 area: view
+owner: Ore U
+branch: feat/views
 ---
 
 ## Why
