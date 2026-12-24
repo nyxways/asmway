@@ -3,6 +3,8 @@ title: Loops that are still read wrongly on unseen code
 priority: 3
 kind: bug
 area: core
+owner: Ore U
+branch: feat/loops-read-right
 ---
 
 ## Why
