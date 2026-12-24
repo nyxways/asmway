@@ -199,9 +199,12 @@ fn shape(image: &Image, cfg: &Cfg, around: Option<&Loop>, own: &[usize], spills:
                 let count = shape.classes.entry(facts.class).or_default();
                 *count = count.saturating_add(1);
             }
-            // `Move` and `IntAdd` are the loop's own as much as its work.
+            // `Move` and `IntAdd` are the loop's own as much as its work, but for a count that is kept in memory.
             let call = matches!(insn.flow, Flow::Call(_));
-            let works = !matches!(facts.class, Class::Move | Class::Control | Class::IntAdd | Class::Nothing);
+            let counts = facts.class == Class::IntAdd
+                && facts.mem.is_some_and(|mem| mem.write)
+                && !spills.stores.contains(&index);
+            let works = counts || !matches!(facts.class, Class::Move | Class::Control | Class::IntAdd | Class::Nothing);
             if call || (works && !same) {
                 let count = work.entry((facts.class, facts.kind)).or_default();
                 *count = count.saturating_add(1);
@@ -285,7 +288,16 @@ fn shape(image: &Image, cfg: &Cfg, around: Option<&Loop>, own: &[usize], spills:
             }
         }
         shape.exits.sort_unstable();
-        shape.latches = latches(cfg, one, own, &written, &exits);
+        let ends = latches(cfg, one, own, &written, &exits);
+        let early: Vec<u64> = exits
+            .iter()
+            .filter(|at| !ends.contains(at))
+            .filter_map(|&at| last_insn(cfg, cfg.blocks.get(at)?).map(|last| last.address))
+            .collect();
+        // Where no end was found, one of these is it.
+        shape.early_passed = most_passed(cfg, one, &early).saturating_sub(u32::from(ends.is_empty()));
+        shape.divisions_passed = most_passed(cfg, one, &shape.divisions);
+        shape.float_divisions_passed = most_passed(cfg, one, &shape.float_divisions);
         shape.branches_passed = most_passed(cfg, one, &shape.branches);
         shape.shuffles_passed = most_passed(cfg, one, &shape.shuffles);
         shape.conversions_passed = most_passed(cfg, one, &shape.conversions);
@@ -349,23 +361,23 @@ fn exit(cfg: &Cfg, around: &Loop, block: &Block) -> Option<u64> {
     leaves.then_some(last.address)
 }
 
-/// How many of the exit blocks `exits` choose between another turn and the one end of the loop.
-fn latches(cfg: &Cfg, around: &Loop, own: &[usize], written: &[u32; 64], exits: &[usize]) -> u32 {
-    let (round, others): (Vec<usize>, Vec<usize>) =
+/// Those of the exit blocks `exits` that choose between another turn and the one end of the loop.
+fn latches(cfg: &Cfg, around: &Loop, own: &[usize], written: &[u32; 64], exits: &[usize]) -> Vec<usize> {
+    let (mut round, others): (Vec<usize>, Vec<usize>) =
         exits.iter().copied().partition(|&at| cfg.blocks.get(at).is_some_and(|block| goes_round(cfg, around, block)));
     // WHY: each exit is followed through the loop, which costs too much in a huge one.
-    let found = if round.is_empty() && around.blocks.len() <= TURN_BLOCKS {
-        one_each_turn(cfg, around, exits)
-    } else {
-        let again = |&&early: &&usize| round.iter().any(|&latch| asked_again(cfg, around, own, written, early, latch));
-        round.len().saturating_add(others.iter().filter(again).count())
-    };
-    u32::try_from(found).unwrap_or(u32::MAX)
+    if round.is_empty() && around.blocks.len() <= TURN_BLOCKS {
+        return one_each_turn(cfg, around, exits);
+    }
+    let again = |&early: &usize| round.iter().any(|&latch| asked_again(cfg, around, own, written, early, latch));
+    let repeated: Vec<usize> = others.into_iter().filter(again).collect();
+    round.extend(repeated);
+    round
 }
 
 /// Where a loop has no test that goes straight round: the most exits to one place of which every turn passes exactly
 /// one. They are one test of the end, written once for each way through the body.
-fn one_each_turn(cfg: &Cfg, around: &Loop, exits: &[usize]) -> usize {
+fn one_each_turn(cfg: &Cfg, around: &Loop, exits: &[usize]) -> Vec<usize> {
     let mut places: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for &at in exits {
         if let Some(to) = destination(cfg, around, at) {
@@ -380,7 +392,7 @@ fn one_each_turn(cfg: &Cfg, around: &Loop, exits: &[usize]) -> usize {
             })
             && !reached(cfg, around, around.header, group).contains(&around.header)
     };
-    places.into_values().filter(one).map(|group| group.len()).max().unwrap_or(0)
+    places.into_values().filter(one).max_by_key(|group| group.len()).unwrap_or_default()
 }
 
 /// The blocks of the loop that one turn can get to after `from`, without going on from the header or a `barred` one.
@@ -576,7 +588,8 @@ fn guards_inner(cfg: &Cfg, around: &Loop, own: &[usize], block: &Block) -> bool 
         })
 }
 
-/// The most of the instructions at these addresses that are on one way through the loop, from the header until it comes back to it or leaves.
+/// The most of the instructions at these addresses that are on one way through the loop, from the header until it comes
+/// back to it or leaves.
 fn most_passed(cfg: &Cfg, around: &Loop, counted: &[u64]) -> u32 {
     if counted.is_empty() {
         return 0;
@@ -754,8 +767,12 @@ fn copies(accesses: &[Access], shape: &Shape, work: &BTreeMap<(Class, u16), u32>
     let most = work.values().copied().max();
     // Gathering the fields of one element takes several shuffles.
     let apart = work.iter().filter(|((class, _), _)| *class != Class::Shuffle).map(|(_, &count)| count).max();
+    // A choice is made in each copy, so fewer of them belong to the ways through one.
+    let choices = u32::try_from(shape.branches.len()).unwrap_or(u32::MAX);
     let worked = |copies: u32| {
-        fits(copies) && most.is_none_or(|most| most >= copies && least.is_some_and(|least| least >= copies))
+        fits(copies)
+            && (choices == 0 || choices >= copies)
+            && most.is_none_or(|most| most >= copies && least.is_some_and(|least| least >= copies))
     };
     let mut found: BTreeMap<u32, u32> = BTreeMap::new();
     for disps in groups.values() {
@@ -929,6 +946,39 @@ mod tests {
         assert_eq!(shape.exits, [14]);
         assert_eq!(outside.insns, 1);
         assert_eq!(outside.copies, 1);
+    }
+
+    #[test]
+    fn counts_kept_in_memory_are_work_of_each_copy() {
+        let copies_of = |in_memory| {
+            let mut body = Vec::new();
+            for disp in 0..4 {
+                let mut load = access(Class::Move, R10, disp, false);
+                load.facts.writes.add(RCX);
+                let mut count = access(Class::IntAdd, Reg(5), 0, true);
+                count.facts.mem = count.facts.mem.map(|mem| Mem { index: Some(RCX), read: true, ..mem });
+                body.extend([load, if in_memory { count } else { add(Reg(6), 4) }]);
+            }
+            body.extend([add(R10, 4), plain(Class::Compare), jump_back()]);
+            let cfg = cfg(vec![(body, vec![0, 1], false), out()]);
+            shapes(&Image::default(), &cfg, &[lone(0, vec![0])], &Spills::default()).0[0].copies
+        };
+        assert_eq!((copies_of(true), copies_of(false)), (4, 1));
+    }
+
+    #[test]
+    fn one_choice_in_a_turn_is_not_of_two_copies() {
+        let copies_of = |choice: Vec<usize>| {
+            let step = |disp| [access(Class::Move, R10, disp, false), plain(Class::Compare)];
+            let cfg = cfg(vec![
+                (step(0).into_iter().chain(step(4)).chain([jump_back()]).collect(), choice, false),
+                (vec![plain(Class::Move)], vec![2], false),
+                (vec![add(R10, 8), jump_back()], vec![0, 3], false),
+                out(),
+            ]);
+            shapes(&Image::default(), &cfg, &[lone(0, vec![0, 1, 2])], &Spills::default()).0[0].copies
+        };
+        assert_eq!((copies_of(vec![1]), copies_of(vec![1, 2])), (2, 1));
     }
 
     #[test]
@@ -1175,8 +1225,7 @@ mod tests {
             out(),
         ]);
         let (loops, _) = shapes(&Image::default(), &twice, &[lone(0, (0..5).collect())], &Spills::default());
-        assert_eq!((loops[0].exits.as_slice(), loops[0].latches), ([0, 2, 3].as_slice(), 2));
-        assert_eq!(loops[0].early_exits(), 1);
+        assert_eq!((loops[0].exits.as_slice(), loops[0].early_exits()), ([0, 2, 3].as_slice(), 1));
 
         let inner = cfg(vec![
             (vec![plain(Class::Move)], vec![1], false),
@@ -1201,6 +1250,22 @@ mod tests {
             shapes(&Image::default(), &cfg, &[lone(0, vec![0])], &Spills::default()).0[0].packed
         };
         assert_eq!((packed_of(false), packed_of(true)), (0, 16));
+    }
+
+    #[test]
+    fn what_stands_on_two_ways_of_a_turn_is_passed_once() {
+        // Each way from the header divides and leaves by the same test.
+        let way = || (vec![plain(Class::IntDiv), jump_back()], vec![3, 4], false);
+        let cfg = cfg(vec![
+            (vec![jump_back()], vec![1, 2], false),
+            way(),
+            way(),
+            (vec![jump_back()], vec![0, 4], false),
+            out(),
+        ]);
+        let (loops, _) = shapes(&Image::default(), &cfg, &[lone(0, (0..4).collect())], &Spills::default());
+        assert_eq!((loops[0].exits.len(), loops[0].early_exits()), (3, 1));
+        assert_eq!((loops[0].divisions.len(), loops[0].divisions_passed), (2, 1));
     }
 
     #[test]
@@ -1237,7 +1302,7 @@ mod tests {
         ]);
         let (loops, outside) = shapes(&Image::default(), &cfg, &[lone(0, vec![0, 1, 2])], &Spills::default());
         assert_eq!(loops[0].branches, [0, 1]);
-        assert_eq!((loops[0].exits.as_slice(), loops[0].latches), ([2].as_slice(), 1));
+        assert_eq!((loops[0].exits.as_slice(), loops[0].early_exits()), ([2].as_slice(), 0));
         assert!(outside.branches.is_empty());
     }
 
@@ -1325,8 +1390,8 @@ mod tests {
             ]
         };
         assert_eq!(early_of(body(6), (0..5).collect()), 1);
-        // A break to the same place is passed on the same turn as the end: nothing is merged.
-        assert_eq!(early_of(body(5), (0..5).collect()), 2);
+        // With a break to the same place no end is told apart. A turn still asks the end on one of its two ways.
+        assert_eq!(early_of(body(5), (0..5).collect()), 1);
     }
 
     #[test]

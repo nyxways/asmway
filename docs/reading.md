@@ -39,7 +39,7 @@ In `show`, the values that a loop carries bound its speed: a long chain from one
 | allocation check, call to `grow_one` | the vector can grow in the loop | reserve before, or `collect` | `vec-growth` |
 | call | the callee was not inlined, so the loop around it often cannot be unrolled or vectorized | remove `#[inline(never)]`, add `#[inline]` across crates | `call-inlined` |
 | call to a function without a name | often a virtual or indirect call | a `final` class or a concrete type instead of `dyn` or a base class | `cpp-virtual-to-direct` |
-| division | a slow instruction | a constant divisor becomes multiplies and shifts; an `assert!` that goes with it shows as "other check" | `division-by-constant` |
+| division | a slow instruction; counted as the most that one turn passes, so a 64-bit division written beside a 32-bit one for small numbers is 1 | a constant divisor becomes multiplies and shifts; an `assert!` that goes with it shows as "other check" | `division-by-constant` |
 | float division | the same, for floats; it cannot be started again in every cycle | multiply by the reciprocal, where the last bit may differ | |
 | spill loads or stores | more values live at once than registers | split the loop, or carry fewer values | `spill`, `c-loop-split` |
 | store to a fixed address | memory is written in every turn | keep the value in a local and store it after the loop | `store-in-loop`, `c-store-to-local` |
@@ -48,7 +48,7 @@ In `show`, the values that a loop carries bound its speed: a long chain from one
 | scalar conversions | elements of a vector loop are converted one by one | a conversion that needs no clamp or test, such as `to_int_unchecked` where the range is known | `float-to-byte-unchecked` |
 | shuffles | elements are moved within or between vectors | keep each field in its own array, not an array of structs | `cpp-struct-of-arrays`, `float-to-byte-unchecked` |
 | load from a fixed address | the same memory is read in every turn | read it into a local before the loop; do not clone an `Arc` in each turn | `c-load-out-of-loop`, `arc-clone-in-loop` |
-| early exit | a branch leaves the middle of the loop, which stops vectorizing | finish all elements and decide after the loop; sum in a wider type and test it once | `early-exit`, `c-early-exit-removed`, `checked-sum-widened` |
+| early exit | a branch leaves the middle of the loop, which stops vectorizing; counted as the most that one turn passes, so exits on two ways of which a turn takes one are 1, also when they are different tests; told for the main loop only, with those that leave it from a loop inside it | finish all elements and decide after the loop; sum in a wider type and test it once | `early-exit`, `c-early-exit-removed`, `checked-sum-widened` |
 | vector width | bytes per instruction | remove checks, exits and calls; walk memory in order; a prefetch in the loop can stop it; for float sums, keep lanes yourself or allow the compiler to reorder the adds | `float-sum-lanes`, `early-exit`, `c-loop-interchange`, `c-prefetch-blocks-vectors`, `c-float-reassociate` |
 | unrolled by n | copies of the body in one turn | often lost when the loop's end is harder to count: a `v != end` loop over an index loop | `c-end-pointer` |
 | loops | the number of source loops | splitting a loop to lower register pressure shows as 1 -> 2 | `spill` |

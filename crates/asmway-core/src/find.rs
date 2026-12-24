@@ -113,16 +113,27 @@ fn compare_group(old: &Body, new: &Body, group: &LoopGroup, found: &mut Vec<Find
             (Change::Shuffle, |shape| (shape.shuffles_passed, &shape.shuffles)),
             (Change::Convert, |shape| (shape.conversions_passed, &shape.conversions)),
         ];
+        let steps = narrow_step(old, &group.old).zip(narrow_step(new, &group.new));
+        let (old_step, new_step) = steps.unwrap_or((1, 1));
         for (change, counted) in kinds {
             let was = per_element(old, &group.old, counted);
             let now = per_element(new, &group.new, counted);
             // WHY: compilers often do the same work with a few of these more or less; only half or double is news.
-            if was.count.max(now.count) >= was.count.min(now.count).saturating_mul(2) {
+            let (a, b) = (u64::from(was.count).saturating_mul(new_step), u64::from(now.count).saturating_mul(old_step));
+            if a.max(b) >= a.min(b).saturating_mul(2) {
                 push(Place::Main, change, was, now, found);
             }
         }
     }
     push(Place::Main, Change::Loops, old_loops, new_loops, found);
+}
+
+/// How far a vector main loop gets in a turn when that is less than a vector. Two such loops can do different amounts
+/// of work in a turn, and `Shape::unrolled` tells neither.
+fn narrow_step(body: &Body, families: &[LoopFamily]) -> Option<u64> {
+    let [family] = families else { return None };
+    let shape = body.shapes.get(family.main)?;
+    shape.stride.filter(|&step| step > 0 && step < u64::from(shape.packed))
 }
 
 /// How many turns of the source loop one turn of the main loop does. Known when a scalar loop for the rest does one.
@@ -297,11 +308,16 @@ fn add_repeated(shape: &Shape, copies: usize, items: &mut Items) {
         here.entry(Item::Branch).or_default().at.push(address);
     }
 
-    let passed = usize::try_from(shape.branches_passed).unwrap_or(usize::MAX);
     for (item, tally) in here {
-        let branch = item == Item::Branch;
+        // Of these, some can be on ways of which a turn takes one.
+        let passed = match item {
+            Item::Branch => Some(shape.branches_passed),
+            Item::Division => Some(shape.divisions_passed),
+            Item::FloatDivision => Some(shape.float_divisions_passed),
+            _ => None,
+        };
+        let times = passed.map_or(tally.at.len(), |most| usize::try_from(most).unwrap_or(usize::MAX));
         let total = items.entry(item).or_default();
-        let times = if branch { passed } else { tally.at.len() };
         total.count = total.count.saturating_add(saturate(times.div_ceil(copies)));
         total.at.extend(tally.at);
         if total.name.is_none() {
@@ -471,8 +487,14 @@ mod tests {
 
     #[test]
     fn each_place_that_changed_is_reported() {
-        let old = Shape { calls: calls("f", &[1]), divisions: vec![2], fixed_stores: vec![3], ..shape() };
-        let rest = Shape { divisions: vec![4], ..shape() };
+        let old = Shape {
+            calls: calls("f", &[1]),
+            divisions: vec![2],
+            divisions_passed: 1,
+            fixed_stores: vec![3],
+            ..shape()
+        };
+        let rest = Shape { divisions: vec![4], divisions_passed: 1, ..shape() };
         let groups = group(vec![family(0, &[1])], vec![family(0, &[1])]);
         let found = findings(&body(vec![old, shape()], shape()), &body(vec![shape(), rest], shape()), &groups);
         let call = Change::Call(Some("f".to_owned()));
@@ -527,6 +549,15 @@ mod tests {
         assert_eq!(findings(&of(16, &[1, 2, 3]), &of(16, &[4, 5]), &single()), []);
         assert_eq!(findings(&of(16, &[]), &of(16, &[]), &single()), []);
 
+        // Twice as many for twice the elements.
+        let steps = |stride, count: u64| {
+            let shuffles: Vec<u64> = (1..=count).collect();
+            let shuffles_passed = saturate(shuffles.len());
+            body(vec![Shape { packed: 16, stride: Some(stride), shuffles, shuffles_passed, ..shape() }], shape())
+        };
+        assert_eq!(findings(&steps(4, 8), &steps(8, 17), &single()), []);
+        assert_eq!(findings(&steps(4, 8), &steps(4, 17), &single()).len(), 1);
+
         let vectorized = findings(&of(0, &[]), &of(32, &[1, 2]), &single());
         assert_eq!(vectorized, [finding(Change::Vector, Place::Main, (0, &[0x100]), (32, &[0x100]), Basis::Read)]);
     }
@@ -574,7 +605,7 @@ mod tests {
 
     #[test]
     fn an_early_exit_is_an_exit_beyond_the_first() {
-        let old = body(vec![Shape { exits: vec![1, 2], ..shape() }], shape());
+        let old = body(vec![Shape { exits: vec![1, 2], early_passed: 1, ..shape() }], shape());
         let new = body(vec![shape()], shape());
         let gone = finding(Change::EarlyExit, Place::Main, (1, &[1, 2]), (0, &[1]), Basis::Read);
         assert_eq!(findings(&old, &new, &single()), [gone]);
@@ -584,14 +615,21 @@ mod tests {
             found.other_entries = vec![1];
         }
         assert_eq!(findings(&entered_twice, &new, &single()), []);
-        let early = body(vec![Shape { exits: vec![1, 2], ..shape() }], shape());
+        let early = body(vec![Shape { exits: vec![1, 2], early_passed: 1, ..shape() }], shape());
         assert_eq!(findings(&entered_twice, &early, &single()), []);
     }
 
     #[test]
+    fn a_division_written_for_two_sizes_counts_once_and_names_both() {
+        let old = Shape { divisions: vec![1, 2], divisions_passed: 1, ..shape() };
+        let found = findings(&body(vec![old], shape()), &body(vec![shape()], shape()), &single());
+        assert_eq!(found, [finding(Change::Division, Place::Main, (1, &[1, 2]), (0, &[]), Basis::Read)]);
+    }
+
+    #[test]
     fn of_two_versions_the_one_with_more_of_it_counts() {
-        let old =
-            body(vec![Shape { divisions: vec![1], ..shape() }, Shape { divisions: vec![2, 3], ..shape() }], shape());
+        let divides = |at: &[u64]| Shape { divisions: at.to_vec(), divisions_passed: saturate(at.len()), ..shape() };
+        let old = body(vec![divides(&[1]), divides(&[2, 3])], shape());
         let new = body(vec![shape(), shape()], shape());
         let versioned = || vec![LoopFamily { main: 0, rest: Vec::new(), versions: vec![1] }];
         let gone = finding(Change::Division, Place::Main, (2, &[2, 3]), (0, &[]), Basis::Read);
@@ -618,7 +656,13 @@ mod tests {
     #[test]
     fn a_step_that_the_turns_do_not_divide_shows_that_the_other_loop_is_no_measure() {
         // Reads 4 and writes 3 a turn, beside a loop that reads 1.
-        let main = |exits: &[u64]| Shape { stride: Some(4), common_step: 1, exits: exits.to_vec(), ..shape() };
+        let main = |exits: &[u64]| Shape {
+            stride: Some(4),
+            common_step: 1,
+            exits: exits.to_vec(),
+            early_passed: saturate(exits.len() - 1),
+            ..shape()
+        };
         let rest = Shape { stride: Some(1), ..shape() };
         let groups = group(vec![family(0, &[1])], vec![family(0, &[1])]);
         let old = body(vec![main(&[1, 2, 3, 4, 5]), rest.clone()], shape());
@@ -629,8 +673,8 @@ mod tests {
 
     #[test]
     fn an_exit_in_each_copy_is_one_early_exit() {
-        let old = Shape { exits: vec![1, 2], ..shape() };
-        let new = Shape { exits: vec![1, 2, 3, 4, 5], copies: 4, ..shape() };
+        let old = Shape { exits: vec![1, 2], early_passed: 1, ..shape() };
+        let new = Shape { exits: vec![1, 2, 3, 4, 5], early_passed: 4, copies: 4, ..shape() };
         let found = findings(&body(vec![old], shape()), &body(vec![new], shape()), &single());
         assert_eq!(found, [finding(Change::Unrolled, Place::Main, (1, &[0x100]), (4, &[0x100]), Basis::Inferred)]);
     }
@@ -694,8 +738,8 @@ mod tests {
 
     #[test]
     fn equal_findings_of_groups_stay_apart_and_in_order() {
-        let old = Shape { divisions: vec![1], ..shape() };
-        let other = Shape { divisions: vec![2], ..shape() };
+        let old = Shape { divisions: vec![1], divisions_passed: 1, ..shape() };
+        let other = Shape { divisions: vec![2], divisions_passed: 1, ..shape() };
         let groups = [
             LoopGroup { old: vec![family(1, &[])], new: vec![family(1, &[])] },
             LoopGroup { old: vec![family(0, &[])], new: vec![family(0, &[])] },
@@ -712,7 +756,8 @@ mod tests {
 
     #[test]
     fn float_divisions_count_once_for_each_copy() {
-        let old = Shape { packed: 32, copies: 4, float_divisions: vec![1, 2, 3, 4], ..shape() };
+        let old =
+            Shape { packed: 32, copies: 4, float_divisions: vec![1, 2, 3, 4], float_divisions_passed: 4, ..shape() };
         let new = Shape { packed: 32, copies: 4, ..shape() };
         let found = findings(&body(vec![old], shape()), &body(vec![new], shape()), &single());
         let gone = finding(Change::FloatDivision, Place::Main, (1, &[1, 2, 3, 4]), (0, &[]), Basis::Read);
@@ -721,7 +766,7 @@ mod tests {
 
     #[test]
     fn loops_one_after_the_other_do_not_add_up_their_exits() {
-        let early = Shape { exits: vec![1, 2], ..shape() };
+        let early = Shape { exits: vec![1, 2], early_passed: 1, ..shape() };
         let old = body(vec![early.clone()], shape());
         let new = body(vec![early.clone(), early], shape());
         let groups = group(vec![family(0, &[])], vec![family(0, &[]), family(1, &[])]);

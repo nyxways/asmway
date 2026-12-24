@@ -106,6 +106,7 @@ mod tests {
             spill_loads: vec![4],
             fixed_stores: vec![5],
             exits: vec![6, 7],
+            early_passed: 1,
             branches: vec![8, 9],
             shuffles: vec![10],
             conversions: vec![12],

@@ -367,9 +367,14 @@ pub struct Shape {
     pub fixed_stores: Vec<u64>,
     /// Branches out of the loop that are no checks, those in inner loops included. A loop that ends in one place has 1.
     pub exits: Vec<u64>,
-    /// How many of `exits` choose between another turn and the end. Together they are one end of the loop: a compiler
-    /// can write its test once for each way round.
-    pub latches: u32,
+    /// The most of `exits` beyond the end of the loop that one turn can go through. A compiler can write a test
+    /// once for each way that leads to it, also the test of the end.
+    pub early_passed: u32,
+    /// The most of `divisions` that one turn can go through: a division can be there twice, to be done in fewer bits
+    /// when its numbers are small.
+    pub divisions_passed: u32,
+    /// The most of `float_divisions` that one turn can go through.
+    pub float_divisions_passed: u32,
     /// Conditional branches in a loop that are no check and no exit, and do not lead into an inner loop.
     pub branches: Vec<u64>,
     /// The most of `branches` that one turn can go through. Compilers write one question twice, once for each way that
@@ -393,10 +398,10 @@ pub struct Shape {
 }
 
 impl Shape {
-    /// The ways out of the loop beyond the one that ends it.
+    /// The ways out of the loop beyond the one that ends it, as far as one turn meets them.
     #[must_use]
     pub fn early_exits(&self) -> usize {
-        self.exits.len().saturating_sub(usize::try_from(self.latches).unwrap_or(usize::MAX).max(1))
+        usize::try_from(self.early_passed).unwrap_or(usize::MAX)
     }
 
     /// How many times the loop does its work in one turn. Unlike `copies`, elements that a vector loop handles one by one do
