@@ -99,9 +99,9 @@ pub fn origins(cfg: &Cfg, at: usize, holder: Holder) -> Vec<Option<usize>> {
 }
 
 /// Holders as bits: the general registers first, then the vector registers.
-type Set = u64;
-const GENERAL: usize = 16;
-const HOLDERS: usize = 48;
+type Set = u128;
+const GENERAL: usize = 64;
+const HOLDERS: usize = 96;
 /// No block, no instruction.
 const NONE: usize = usize::MAX;
 
@@ -114,7 +114,7 @@ type Chain = Option<(usize, usize)>;
 /// 0 for the stack pointer and for numbers that no register has.
 fn bit(holder: Holder) -> Set {
     match holder {
-        Holder::General(reg) if reg.0 < 16 && reg != Reg::SP => 1 << reg.0,
+        Holder::General(reg) if reg.0 < 64 && reg != Reg::SP => 1 << reg.0,
         Holder::Vector(number) if number < 32 => (1 << GENERAL) << number,
         Holder::General(_) | Holder::Vector(_) => 0,
     }
@@ -128,8 +128,8 @@ fn holder(index: usize) -> Holder {
     }
 }
 
-fn set_of(general: u16, vectors: u32) -> Set {
-    u64::from(general & !(1 << Reg::SP.0)) | (u64::from(vectors) << GENERAL)
+fn set_of(general: u64, vectors: u32) -> Set {
+    Set::from(general & !(1 << Reg::SP.0)) | (Set::from(vectors) << GENERAL)
 }
 
 fn reads(facts: &Facts) -> Set {
@@ -517,18 +517,18 @@ mod tests {
     const RBX: u8 = 3;
     const RSI: u8 = 6;
     const RDI: u8 = 7;
-    const XMM0: u8 = 16;
-    const XMM1: u8 = 17;
+    const XMM0: u8 = 64;
+    const XMM1: u8 = 65;
 
-    /// Registers 0 to 15 are general ones, those from 16 on vector ones.
+    /// Registers below 64 are general ones, those from 64 on vector ones.
     fn op(reads: &[u8], writes: &[u8]) -> Facts {
         let sets = |numbers: &[u8]| {
             let (mut general, mut vectors) = (RegSet::default(), VecSet::default());
             for &number in numbers {
-                if number < 16 {
+                if number < 64 {
                     general.add(Reg(number));
                 } else {
-                    vectors.add(number - 16);
+                    vectors.add(number - 64);
                 }
             }
             (general, vectors)
@@ -545,6 +545,7 @@ mod tests {
             step: None,
             frame_address: None,
             sp_change: 0,
+            kind: 0,
         }
     }
 

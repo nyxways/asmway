@@ -1,3 +1,4 @@
 instructions 20 90
 - 1 unwrap check in the main loop
 + unrolled by 8 in the main loop (inferred)
++ 1 branch in the main loop

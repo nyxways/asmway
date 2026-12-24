@@ -26,6 +26,7 @@ pub(super) fn facts(insn: &Instruction) -> Facts {
         vectors_read: VecSet::default(),
         vectors_written: VecSet::default(),
         sp_change: 0,
+        kind: insn.mnemonic() as u16,
     };
     // A nop or a prefetch can name registers that no later stage may count as used.
     if class == Class::Nothing {

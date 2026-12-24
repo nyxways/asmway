@@ -3,10 +3,10 @@
 use std::collections::BTreeMap;
 
 use object::read::pe::{ImageNtHeaders, ImageOptionalHeader, Import, PeFile64};
-use object::{LittleEndian as LE, Object, pe};
+use object::{Architecture, LittleEndian as LE, Object, pe};
 
-use super::{Known, LoadError, functions, pdb, u32_at};
-use crate::model::{Image, Segment};
+use super::{Known, LoadError, a64_stubs, functions, pdb, u32_at};
+use crate::model::{Arch, Image, Segment};
 
 /// The most memory that the sections of one image may ask for.
 const MAX_IMAGE: u64 = 1 << 29;
@@ -19,7 +19,8 @@ pub(super) fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError
     let parsed = PeFile64::parse(file).map_err(|_| LoadError::Damaged("PE headers"))?;
     let header = parsed.nt_headers().optional_header();
     let base = header.image_base();
-    let mut image = Image { base, segments: segments(&parsed, file, base)?, ..Image::default() };
+    let arch = if parsed.architecture() == Architecture::Aarch64 { Arch::Aarch64 } else { Arch::X86_64 };
+    let mut image = Image { arch, base, segments: segments(&parsed, file, base)?, ..Image::default() };
 
     let mut budget = MAX_NAMES;
     let exports = exports(&parsed, base, &mut budget)?;
@@ -41,7 +42,7 @@ pub(super) fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError
 
     let [exports, ..] = lists;
     let slots = imports(&parsed, base, &mut budget)?;
-    let thunks = thunks(&image.segments, &slots);
+    let thunks = thunks(arch, &image.segments, &slots);
     let exported = exports.into_iter().filter_map(|k| Some((k.address, k.name?)));
     let defined = image.functions.iter().filter_map(|f| Some((f.address, f.name.clone()?)));
     for (address, name) in exported.chain(defined).chain(slots).chain(thunks) {
@@ -132,6 +133,9 @@ fn exception_entries(parsed: &PeFile64, image: &Image, base: u64) -> Result<Vec<
     let (rva, size) = directory.address_range();
     let table =
         image.read(base.wrapping_add(rva.into()), size as usize).ok_or(LoadError::Damaged("exception directory"))?;
+    if image.arch == Arch::Aarch64 {
+        return Ok(a64_exception_entries(table, image, base));
+    }
     let mut known = Vec::new();
     for entry in table.as_chunks::<12>().0 {
         let (Some(begin), Some(end), Some(unwind)) = (u32_at(entry, 0), u32_at(entry, 4), u32_at(entry, 8)) else {
@@ -152,6 +156,35 @@ fn exception_entries(parsed: &PeFile64, image: &Image, base: u64) -> Result<Vec<
         });
     }
     Ok(known)
+}
+
+/// An entry of AArch64 is the start and either the unwind data packed into a word or where it lies.
+fn a64_exception_entries(table: &[u8], image: &Image, base: u64) -> Vec<Known> {
+    let mut known = Vec::new();
+    for entry in table.as_chunks::<8>().0 {
+        let (Some(begin), Some(data)) = (u32_at(entry, 0), u32_at(entry, 4)) else {
+            continue;
+        };
+        if begin == 0 {
+            continue;
+        }
+        // In instructions.
+        let length = match data & 3 {
+            0 => image
+                .read(base.wrapping_add(data.into()), 4)
+                .and_then(|header| u32_at(header, 0))
+                .map(|header| header & 0x3_ffff),
+            1 => Some((data >> 2) & 0x7ff),
+            // 2 is a part of a function that has no prolog of its own, 3 is not used.
+            _ => continue,
+        };
+        known.push(Known {
+            address: base.wrapping_add(begin.into()),
+            size: length.map(|length| u64::from(length) * 4),
+            name: None,
+        });
+    }
+    known
 }
 
 /// The name for each slot of the import address table.
@@ -186,11 +219,15 @@ fn imports(parsed: &PeFile64, base: u64, budget: &mut usize) -> Result<BTreeMap<
     Ok(slots)
 }
 
-/// Every `jmp [rip+slot]` in code whose slot is an import. The bytes name the slot exactly, so they are searched for
-/// without decoding the code.
-fn thunks(segments: &[Segment], slots: &BTreeMap<u64, String>) -> Vec<(u64, String)> {
+/// Every jump in code through a slot that is an import: `jmp [rip+slot]`, or the three instructions of AArch64. The
+/// bytes name the slot exactly, so they are searched for without decoding the code.
+fn thunks(arch: Arch, segments: &[Segment], slots: &BTreeMap<u64, String>) -> Vec<(u64, String)> {
     let mut thunks = Vec::new();
     for segment in segments.iter().filter(|s| s.executable) {
+        if arch == Arch::Aarch64 {
+            thunks.extend(a64_stubs(segment.address, &segment.bytes, slots));
+            continue;
+        }
         for (at, window) in segment.bytes.windows(6).enumerate() {
             let &[0xff, 0x25, a, b, c, d] = window else {
                 continue;
@@ -296,6 +333,27 @@ mod tests {
         put(&mut file, 0x470, &0x8000_0000_0000_0007_u64.to_le_bytes());
         let loaded = load(&file, None).unwrap();
         assert_eq!(loaded.name_at(BASE + 0x2080), Some("a.dll#7"));
+    }
+
+    #[test]
+    fn loads_aarch64() {
+        let mut file = image();
+        put(&mut file, 0x44, &[0x64, 0xaa]);
+        // adrp x16; ldr x16, [x16, #0x80]; br x16: the slot at 0x2080.
+        put32(&mut file, 0x220, &[0xb000_0010, 0xf940_4210, 0xd61f_0200]);
+        // Packed with 4 instructions, unpacked at 0x20d0 with 2, and a part that is no function.
+        put32(&mut file, 0x4b0, &[0x1000, 1 | 4 << 2, 0x1010, 0x20d0, 0x1018, 2 | 1 << 2]);
+        put32(&mut file, 0x4d0, &[2]);
+        let loaded = load(&file, None).unwrap();
+        assert_eq!(loaded.arch, Arch::Aarch64);
+        assert_eq!(
+            loaded.functions,
+            [
+                Function { address: BASE + 0x1000, size: 0x10, name: Some("kernel".to_owned()) },
+                Function { address: BASE + 0x1010, size: 8, name: None },
+            ]
+        );
+        assert_eq!(loaded.name_at(BASE + 0x1020), Some("memcpy"));
     }
 
     #[test]

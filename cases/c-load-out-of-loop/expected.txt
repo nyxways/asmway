@@ -1,2 +1,3 @@
 instructions 12 99
 + 32-byte vectors in the main loop
+- 2 loads from a fixed address in the main loop

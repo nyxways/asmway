@@ -1,0 +1,86 @@
+//! The one place that asks which instruction set the code has. The stages after it know none.
+
+use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use crate::model::{Arch, Function, Image, Insn};
+use crate::values::Holder;
+use crate::{a64, wasm, x86};
+
+/// A number for an operation, for `Facts::kind`.
+pub(crate) fn kind(operation: impl Hash) -> u16 {
+    let mut hasher = DefaultHasher::new();
+    operation.hash(&mut hasher);
+    let [low, high, ..] = hasher.finish().to_le_bytes();
+    u16::from_le_bytes([low, high])
+}
+
+/// The instructions of the function that can be reached, sorted by address.
+#[must_use]
+pub fn decode(image: &Image, function: &Function) -> Vec<Insn> {
+    match image.arch {
+        Arch::X86_64 => x86::decode(image, function),
+        Arch::Aarch64 => a64::decode(image, function),
+        Arch::Wasm => wasm::decode(image, function),
+    }
+}
+
+/// One instruction in the usual syntax. `labels` names addresses inside the function. An address that can differ between
+/// two builds of the same code is not in the text.
+#[must_use]
+pub fn text(image: &Image, function: &Function, insn: &Insn, labels: &BTreeMap<u64, String>) -> String {
+    match image.arch {
+        Arch::X86_64 => x86::text(image, function, insn, labels),
+        Arch::Aarch64 => a64::text(image, function, insn, labels),
+        Arch::Wasm => wasm::text(image, function, insn, labels),
+    }
+}
+
+/// When a conditional jump is taken and when it is not, in words. `setter` is the last instruction before it for which
+/// `sets_flags` holds.
+#[must_use]
+pub fn condition(
+    image: &Image,
+    function: &Function,
+    jump: &Insn,
+    setter: Option<&Insn>,
+    labels: &BTreeMap<u64, String>,
+) -> (String, String) {
+    match image.arch {
+        Arch::X86_64 => {
+            let of = |insn: &Insn| x86::text(image, function, insn, labels);
+            x86::condition(&of(jump), setter.map(of).as_deref())
+        }
+        Arch::Aarch64 => a64::condition(image, function, jump, setter, labels),
+        Arch::Wasm => wasm::condition(image, function, jump, setter, labels),
+    }
+}
+
+/// Whether the instruction makes what a conditional jump after it asks for.
+#[must_use]
+pub fn sets_flags(image: &Image, function: &Function, insn: &Insn) -> bool {
+    match image.arch {
+        Arch::X86_64 => x86::sets_flags(&x86::text(image, function, insn, &BTreeMap::new())),
+        Arch::Aarch64 => a64::sets_flags(image, function, insn),
+        Arch::Wasm => wasm::sets_flags(image, function, insn),
+    }
+}
+
+/// The operation in the text of an instruction.
+#[must_use]
+pub fn mnemonic(arch: Arch, text: &str) -> &str {
+    match arch {
+        Arch::X86_64 => x86::mnemonic(text),
+        Arch::Aarch64 | Arch::Wasm => text.split_whitespace().next().unwrap_or_default(),
+    }
+}
+
+/// The name of a register. `packed` picks the width of a vector register.
+#[must_use]
+pub fn register(arch: Arch, holder: Holder, packed: u8) -> String {
+    match arch {
+        Arch::X86_64 => x86::register(holder, packed),
+        Arch::Aarch64 => a64::register(holder, packed),
+        Arch::Wasm => wasm::register(holder),
+    }
+}

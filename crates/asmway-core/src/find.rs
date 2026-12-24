@@ -15,6 +15,8 @@ enum Item {
     Spill,
     FixedStore,
     EarlyExit,
+    Branch,
+    FixedLoad,
 }
 
 /// One side of a comparison.
@@ -76,6 +78,15 @@ fn compare_group(old: &Body, new: &Body, group: &LoopGroup, found: &mut Vec<Find
         let now = at_headers(widest(new, &new_mains, Shape::unrolled), new, &new_mains);
         push(Place::Main, Change::Unrolled, was, now, found);
     }
+    // Not when the loop became or stopped being vectorized: the finding about the width says that.
+    if (old_width == 0) == (new_width == 0) {
+        let was = shuffles(old, &old_mains);
+        let now = shuffles(new, &new_mains);
+        // WHY: compilers often do the same work with a few shuffles more or less; only half or double is news.
+        if was.count.max(now.count) >= was.count.min(now.count).saturating_mul(2) {
+            push(Place::Main, Change::Shuffle, was, now, found);
+        }
+    }
     push(Place::Main, Change::Loops, old_loops, new_loops, found);
 }
 
@@ -108,6 +119,17 @@ fn at_headers(count: u32, body: &Body, loops: &[usize]) -> Tally {
 
 fn widest(body: &Body, loops: &[usize], of: impl Fn(&Shape) -> u32) -> u32 {
     loops.iter().filter_map(|&at| body.shapes.get(at)).map(of).max().unwrap_or(0)
+}
+
+/// The shuffles for one time the work of the loop.
+fn shuffles(body: &Body, loops: &[usize]) -> Tally {
+    let mut total = Tally::default();
+    for shape in loops.iter().filter_map(|&at| body.shapes.get(at)) {
+        let turns = usize::try_from(shape.unrolled()).unwrap_or(usize::MAX).max(1);
+        total.count = total.count.saturating_add(saturate(shape.shuffles.len().div_ceil(turns)));
+        total.at.extend(&shape.shuffles);
+    }
+    total
 }
 
 fn loop_items(body: &Body, loops: &[usize], main: bool) -> Items {
@@ -158,11 +180,20 @@ fn add_repeated(shape: &Shape, items: &mut Items) {
     for &address in &shape.fixed_stores {
         here.entry(Item::FixedStore).or_default().at.push(address);
     }
+    for &address in &shape.fixed_loads {
+        here.entry(Item::FixedLoad).or_default().at.push(address);
+    }
+    for &address in &shape.branches {
+        here.entry(Item::Branch).or_default().at.push(address);
+    }
 
     let copies = usize::try_from(shape.copies).unwrap_or(usize::MAX).max(1);
+    let passed = usize::try_from(shape.branches_passed).unwrap_or(usize::MAX);
     for (item, tally) in here {
+        let branch = item == Item::Branch;
         let total = items.entry(item).or_default();
-        total.count = total.count.saturating_add(saturate(tally.at.len().div_ceil(copies)));
+        let times = if branch { passed } else { tally.at.len() };
+        total.count = total.count.saturating_add(saturate(times.div_ceil(copies)));
         total.at.extend(tally.at);
         if total.name.is_none() {
             total.name = tally.name;
@@ -184,6 +215,8 @@ fn compare(place: Place, mut old: Items, mut new: Items, found: &mut Vec<Finding
             Item::Spill => Change::Spill,
             Item::FixedStore => Change::FixedStore,
             Item::EarlyExit => Change::EarlyExit,
+            Item::Branch => Change::Branch,
+            Item::FixedLoad => Change::FixedLoad,
         };
         push(place, change, was, now, found);
     }
@@ -200,6 +233,9 @@ fn push(place: Place, change: Change, mut old: Tally, mut new: Tally, found: &mu
         | Change::Division
         | Change::FixedStore
         | Change::EarlyExit
+        | Change::Branch
+        | Change::Shuffle
+        | Change::FixedLoad
         | Change::Vector => Basis::Read,
     };
     old.at.sort_unstable();
@@ -232,6 +268,7 @@ mod tests {
                 vectors_read: VecSet::default(),
                 vectors_written: VecSet::default(),
                 sp_change: 0,
+                kind: 0,
             };
             cfg.insns.push(Insn { address, len: 1, flow: Flow::Next, facts });
             cfg.blocks.push(Block { first: i, end: i + 1, next: Vec::new(), before: Vec::new(), never_returns: false });
@@ -336,6 +373,41 @@ mod tests {
                 finding(Change::Division, Place::Rest, (0, &[]), (1, &[4]), Basis::Read),
             ]
         );
+    }
+
+    #[test]
+    fn branches_and_fixed_loads_count_once_for_each_copy() {
+        let old =
+            Shape { copies: 8, branches: (1..=15).collect(), branches_passed: 8, fixed_loads: vec![20, 21], ..shape() };
+        let new = Shape { copies: 8, ..shape() };
+        let found = findings(&body(vec![old], shape()), &body(vec![new], shape()), &single());
+        let at: Vec<u64> = (1..=15).collect();
+        assert_eq!(
+            found,
+            [
+                finding(Change::Branch, Place::Main, (1, &at), (0, &[]), Basis::Read),
+                finding(Change::FixedLoad, Place::Main, (1, &[20, 21]), (0, &[]), Basis::Read),
+            ]
+        );
+    }
+
+    #[test]
+    fn shuffles_are_news_when_they_halve_or_double() {
+        let of =
+            |packed, shuffles: &[u64]| body(vec![Shape { packed, shuffles: shuffles.to_vec(), ..shape() }], shape());
+        let four = Shape { packed: 32, copies: 4, stride: Some(128), shuffles: (1..=8).collect(), ..shape() };
+        let none = Shape { shuffles: Vec::new(), ..four.clone() };
+        let found = findings(&body(vec![four], shape()), &body(vec![none], shape()), &single());
+        let at: Vec<u64> = (1..=8).collect();
+        assert_eq!(found, [finding(Change::Shuffle, Place::Main, (2, &at), (0, &[]), Basis::Read)]);
+
+        let found = findings(&of(16, &[1]), &of(16, &[2, 3]), &single());
+        assert_eq!(found, [finding(Change::Shuffle, Place::Main, (1, &[1]), (2, &[2, 3]), Basis::Read)]);
+        assert_eq!(findings(&of(16, &[1, 2, 3]), &of(16, &[4, 5]), &single()), []);
+        assert_eq!(findings(&of(16, &[]), &of(16, &[]), &single()), []);
+
+        let vectorized = findings(&of(0, &[]), &of(32, &[1, 2]), &single());
+        assert_eq!(vectorized, [finding(Change::Vector, Place::Main, (0, &[0x100]), (32, &[0x100]), Basis::Read)]);
     }
 
     #[test]

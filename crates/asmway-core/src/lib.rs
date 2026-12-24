@@ -1,11 +1,13 @@
 //! Reads the machine code of builds. Pure: bytes in, findings and text out.
 
+mod a64;
 pub mod cfg;
 pub mod chart;
 pub mod describe;
 pub mod diff;
 pub mod export;
 pub mod find;
+pub mod isa;
 pub mod load;
 pub mod loops;
 pub mod model;
@@ -22,4 +24,5 @@ pub mod show;
 pub mod stack;
 pub mod structure;
 pub mod values;
-pub mod x86;
+mod wasm;
+mod x86;

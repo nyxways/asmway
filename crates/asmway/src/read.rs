@@ -33,8 +33,8 @@ pub(crate) fn diff(args: &[String]) -> Result<Answer, String> {
         };
         Ok((build.image, Evidence { lines: build.lines, remarks }))
     };
-    let ((_, old), (_, new)) = (evidence(old, "--old-remarks")?, evidence(new, "--new-remarks")?);
-    reasons::attach(&mut diffs, &old, &new);
+    let (old, new) = (evidence(old, "--old-remarks")?, evidence(new, "--new-remarks")?);
+    reasons::attach(&mut diffs, (&old.0, &old.1), (&new.0, &new.1));
     rank::sort(&mut diffs);
     let found = diffs.iter().any(|d| !d.findings.is_empty());
     let text = if args.has("--json") {

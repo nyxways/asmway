@@ -38,11 +38,13 @@ pub fn shape(shape: &Shape) -> String {
         parts.push(format!("{calls} call{}{to}", plural(calls)));
     }
     let spills = shape.spill_stores.len().saturating_add(shape.spill_loads.len());
-    let fixed = shape.fixed_stores.len();
     for (count, one, many) in [
         (shape.divisions.len(), "division", "divisions"),
         (spills, "spill", "spills"),
-        (fixed, "store to a fixed address", "stores to a fixed address"),
+        (shape.branches.len(), "branch", "branches"),
+        (shape.shuffles.len(), "shuffle", "shuffles"),
+        (shape.fixed_stores.len(), "store to a fixed address", "stores to a fixed address"),
+        (shape.fixed_loads.len(), "load from a fixed address", "loads from a fixed address"),
         (shape.exits.len().saturating_sub(1), "early exit", "early exits"),
     ] {
         if count > 0 {
@@ -101,12 +103,16 @@ mod tests {
             spill_loads: vec![4],
             fixed_stores: vec![5],
             exits: vec![6, 7],
+            branches: vec![8, 9],
+            shuffles: vec![10],
+            fixed_loads: vec![11],
             ..Shape::default()
         };
         assert_eq!(
             shape(&all),
             "32-byte vectors, x8, 256 bytes a turn, 1 bounds check, 2 slice range checks, 1 call to memcpy, \
-             2 divisions, 2 spills, 1 store to a fixed address, 1 early exit"
+             2 divisions, 2 spills, 2 branches, 1 shuffle, 1 store to a fixed address, 1 load from a fixed address, \
+             1 early exit"
         );
     }
 

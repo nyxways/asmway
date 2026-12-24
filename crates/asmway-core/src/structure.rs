@@ -550,6 +550,7 @@ mod tests {
             step: None,
             frame_address: None,
             sp_change: 0,
+            kind: 0,
         };
         let insns = (0..).zip(flows).map(|(address, flow)| Insn { address, len: 1, flow, facts: facts.clone() });
         crate::cfg::build(0, insns.collect())

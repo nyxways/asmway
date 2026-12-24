@@ -3,18 +3,58 @@
 use std::collections::BTreeMap;
 
 use object::{
-    Architecture, FileKind, Object, ObjectKind, ObjectSection, ObjectSymbol, Relocation, RelocationKind,
-    RelocationTarget, SectionFlags, SymbolKind, SymbolSection, elf, pe,
+    Architecture, FileKind, Object, ObjectKind, ObjectSection, ObjectSymbol, Relocation, RelocationFlags,
+    RelocationKind, RelocationTarget, SectionFlags, SymbolKind, SymbolSection, elf, pe,
 };
 
-use super::{Known, LoadError};
-use crate::model::{Image, Segment};
+use super::{Known, LoadError, adr_immediate};
+use crate::model::{Arch, Image, Segment};
 
 const BASE: u64 = 0x1_0000;
 /// Sections are at least this aligned and at least this far apart, and so are the symbols from outside.
 const STEP: u64 = 16;
 /// A section header can claim any size for memory that the file does not hold.
 const ZERO_LIMIT: usize = 64 << 20;
+
+/// AArch64 code reaches 128 MiB with a branch, so what is from outside follows the sections closely.
+const A64_GAP: u64 = 0x10_0000;
+
+/// The global offset table that is made for AArch64: one slot for each address that code reads through one.
+struct Got {
+    address: u64,
+    /// Where the slot of an address is.
+    slots: BTreeMap<u64, u64>,
+    bytes: Vec<u8>,
+}
+
+impl Got {
+    fn slot(&mut self, value: u64) -> u64 {
+        *self.slots.entry(value).or_insert_with(|| {
+            let slot = self.address.wrapping_add(self.bytes.len() as u64);
+            self.bytes.extend(value.to_le_bytes());
+            slot
+        })
+    }
+}
+
+/// What an AArch64 relocation changes that is not a plain field of data.
+#[derive(Clone, Copy)]
+enum Fix {
+    /// A distance in instructions, in `bits` bits from bit `at`.
+    Branch { bits: u32, at: u32 },
+    /// `adr`: a distance in bytes.
+    Adr,
+    /// `adrp`: a distance in pages.
+    Page,
+    /// The low 12 bits of an address, in units of `1 << scale` bytes. `None`: the load or store says the unit.
+    Low { scale: Option<u32> },
+    /// `adrp` of the page of a slot of the GOT.
+    GotPage,
+    /// The load of that slot.
+    GotLow,
+    /// The offset of the symbol in its section, as data.
+    SectionOffset,
+}
 
 /// Where a section of the file is in the image.
 struct Placed {
@@ -31,9 +71,12 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
     if object.kind() != ObjectKind::Relocatable {
         return Err(LoadError::Format);
     }
-    if object.architecture() != Architecture::X86_64 {
-        return Err(LoadError::Machine);
-    }
+    let arch = match object.architecture() {
+        Architecture::X86_64 => Arch::X86_64,
+        // ARM64EC has a sub-architecture.
+        Architecture::Aarch64 if object.sub_architecture().is_none() => Arch::Aarch64,
+        _ => return Err(LoadError::Machine),
+    };
 
     // One limit for all, as many headers can name the same bytes of the file.
     let mut budget = file.len().saturating_add(ZERO_LIMIT);
@@ -56,8 +99,11 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
         segments.push(Segment { address, bytes, executable, writable });
     }
 
-    // A round address, well past the sections and still within reach of a 32-bit displacement.
-    let mut outside = (end + 0x100_0000).next_multiple_of(0x1000_0000);
+    // A round address, well past the sections and still within reach of a 32-bit displacement or of a branch.
+    let mut outside = match arch {
+        Arch::Aarch64 => (end + A64_GAP).next_multiple_of(A64_GAP),
+        _ => (end + 0x100_0000).next_multiple_of(0x1000_0000),
+    };
     let mut targets = BTreeMap::new();
     let mut names = BTreeMap::new();
     let mut functions = Vec::new();
@@ -98,6 +144,8 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
         targets.insert(symbol.index().0, address);
     }
 
+    // Past everything else, so that the sections stay the first segments, in the order of the file.
+    let mut got = Got { address: outside, slots: BTreeMap::new(), bytes: Vec::new() };
     for section in object.sections() {
         let Some(place) = placed.get(&section.index().0) else {
             continue;
@@ -111,14 +159,43 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
                 RelocationTarget::Section(index) => placed.get(&index.0).map(|place| place.address),
                 _ => None,
             };
-            if let Some(target) = target {
+            let Some(target) = target else {
+                continue;
+            };
+            let fix = a64_fix(relocation.flags()).filter(|_| arch == Arch::Aarch64);
+            let Some(fix) = fix else {
                 apply(segment, offset, &relocation, target);
+                continue;
+            };
+            let symbol = match relocation.target() {
+                RelocationTarget::Symbol(index) => object.symbol_by_index(index).ok(),
+                _ => None,
+            };
+            let mut value = target.wrapping_add_signed(relocation.addend());
+            if matches!(fix, Fix::GotPage | Fix::GotLow) {
+                value = got.slot(value);
+                if let Some(name) = symbol.as_ref().and_then(|symbol| symbol.name_bytes().ok())
+                    && !name.is_empty()
+                {
+                    names.entry(value).or_insert_with(|| String::from_utf8_lossy(name).into_owned());
+                }
             }
+            // A section of an unlinked file is at 0, so the address of a symbol is its offset.
+            if matches!(fix, Fix::SectionOffset) {
+                let Some(symbol) = &symbol else {
+                    continue;
+                };
+                value = symbol.address();
+            }
+            apply_a64(segment, offset, fix, value, relocation.has_implicit_addend());
         }
+    }
+    if !got.bytes.is_empty() {
+        segments.push(Segment { address: got.address, bytes: got.bytes, executable: false, writable: false });
     }
 
     let functions = super::functions(&segments, &[functions]);
-    Ok(Image { base: 0, segments, functions, names })
+    Ok(Image { arch, segments, functions, names, ..Image::default() })
 }
 
 /// (executable, writable) of a section that is in memory when the program runs. `None` for the others.
@@ -176,6 +253,101 @@ fn apply(segment: &mut Segment, offset: u64, relocation: &Relocation, target: u6
     }
 }
 
+/// `None`: a field of data, or a kind that is not known.
+fn a64_fix(flags: RelocationFlags) -> Option<Fix> {
+    Some(match flags {
+        RelocationFlags::Elf { r_type } => match r_type {
+            elf::R_AARCH64_CALL26 | elf::R_AARCH64_JUMP26 => Fix::Branch { bits: 26, at: 0 },
+            elf::R_AARCH64_CONDBR19 | elf::R_AARCH64_LD_PREL_LO19 => Fix::Branch { bits: 19, at: 5 },
+            elf::R_AARCH64_TSTBR14 => Fix::Branch { bits: 14, at: 5 },
+            elf::R_AARCH64_ADR_PREL_LO21 => Fix::Adr,
+            elf::R_AARCH64_ADR_PREL_PG_HI21 | elf::R_AARCH64_ADR_PREL_PG_HI21_NC => Fix::Page,
+            elf::R_AARCH64_ADD_ABS_LO12_NC | elf::R_AARCH64_LDST8_ABS_LO12_NC => Fix::Low { scale: Some(0) },
+            elf::R_AARCH64_LDST16_ABS_LO12_NC => Fix::Low { scale: Some(1) },
+            elf::R_AARCH64_LDST32_ABS_LO12_NC => Fix::Low { scale: Some(2) },
+            elf::R_AARCH64_LDST64_ABS_LO12_NC => Fix::Low { scale: Some(3) },
+            elf::R_AARCH64_LDST128_ABS_LO12_NC => Fix::Low { scale: Some(4) },
+            elf::R_AARCH64_ADR_GOT_PAGE => Fix::GotPage,
+            elf::R_AARCH64_LD64_GOT_LO12_NC => Fix::GotLow,
+            _ => return None,
+        },
+        RelocationFlags::Coff { typ } => match typ {
+            pe::IMAGE_REL_ARM64_BRANCH26 => Fix::Branch { bits: 26, at: 0 },
+            pe::IMAGE_REL_ARM64_BRANCH19 => Fix::Branch { bits: 19, at: 5 },
+            pe::IMAGE_REL_ARM64_BRANCH14 => Fix::Branch { bits: 14, at: 5 },
+            pe::IMAGE_REL_ARM64_REL21 => Fix::Adr,
+            pe::IMAGE_REL_ARM64_PAGEBASE_REL21 => Fix::Page,
+            pe::IMAGE_REL_ARM64_PAGEOFFSET_12A => Fix::Low { scale: Some(0) },
+            pe::IMAGE_REL_ARM64_PAGEOFFSET_12L => Fix::Low { scale: None },
+            pe::IMAGE_REL_ARM64_SECREL => Fix::SectionOffset,
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// Writes what a linker would write into the 4 bytes at `offset`. A value that does not fit leaves them as they are.
+/// `implicit`: the bytes hold an addend.
+fn apply_a64(segment: &mut Segment, offset: u64, fix: Fix, value: u64, implicit: bool) {
+    let place = segment.address.wrapping_add(offset);
+    let Ok(start) = usize::try_from(offset) else {
+        return;
+    };
+    let Some(field) = segment.bytes.get_mut(start..).and_then(|rest| rest.first_chunk_mut::<4>()) else {
+        return;
+    };
+    let word = u32::from_le_bytes(*field);
+    if let Some(word) = fixed(word, fix, value, place, implicit) {
+        *field = word.to_le_bytes();
+    }
+}
+
+/// The word at `place` with `value` in it.
+fn fixed(word: u32, fix: Fix, value: u64, place: u64, implicit: bool) -> Option<u32> {
+    let fits = |number: i64, bits: u32| (-(1_i64 << (bits - 1))..1_i64 << (bits - 1)).contains(&number);
+    match fix {
+        Fix::Branch { bits, at } => {
+            let mask = ((1_u32 << bits) - 1) << at;
+            let held = i64::from((((word & mask) >> at) << (32 - bits)).cast_signed() >> (32 - bits));
+            let addend = if implicit { held * 4 } else { 0 };
+            let distance = value.wrapping_add_signed(addend).wrapping_sub(place).cast_signed();
+            let count = distance >> 2;
+            (distance % 4 == 0 && fits(count, bits)).then_some(word & !mask | ((count as u32) << at) & mask)
+        }
+        Fix::Adr | Fix::Page | Fix::GotPage => {
+            let addend = if implicit { adr_immediate(word) } else { 0 };
+            let target = value.wrapping_add_signed(addend);
+            let distance = if matches!(fix, Fix::Adr) {
+                target.wrapping_sub(place).cast_signed()
+            } else {
+                (target >> 12).wrapping_sub(place >> 12).cast_signed()
+            };
+            let bits = distance as u32;
+            fits(distance, 21).then_some(word & !0x60ff_ffe0 | (bits & 3) << 29 | ((bits >> 2) & 0x7_ffff) << 5)
+        }
+        Fix::Low { .. } | Fix::GotLow => {
+            let scale = match fix {
+                Fix::Low { scale: Some(scale) } => scale,
+                Fix::GotLow => 3,
+                // A vector register of 16 bytes has the size bits of a byte and one more bit.
+                _ => (word >> 30) + if word & 0x0480_0000 == 0x0480_0000 { 4 } else { 0 },
+            };
+            let low = (value & 0xfff) as u32;
+            if low.trailing_zeros() < scale {
+                return None;
+            }
+            let held = if implicit { (word >> 10) & 0xfff } else { 0 };
+            let number = (held + (low >> scale)) & (0xfff_u32 >> scale);
+            Some(word & !(0xfff << 10) | number << 10)
+        }
+        // The low half of a field of data.
+        Fix::SectionOffset => {
+            let addend = if implicit { word } else { 0 };
+            Some((value as u32).wrapping_add(addend))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::elf::tests::{PROGBITS, RELA, STRTAB, SYMTAB, Section, file, rela, symbols};
@@ -230,10 +402,15 @@ mod tests {
     fn coff_object(machine: u16) -> Vec<u8> {
         // call helper; mov dword [rip+counter], 1; ret
         let code = [0xe8, 0, 0, 0, 0, 0xc7, 0x05, 0, 0, 0, 0, 1, 0, 0, 0, 0xc3];
+        coff(machine, &code, &[(1, 1, 4), (7, 2, 8)])
+    }
+
+    /// `kernel` with the code, and `helper` and `counter` from outside. Relocations are (offset, symbol, type).
+    fn coff(machine: u16, code: &[u8], relocations: &[(u32, u32, u16)]) -> Vec<u8> {
         let debug = [1, 2, 3, 4];
         let code_at = 20 + 2 * 40;
         let relocations_at = code_at + code.len() as u32;
-        let debug_at = relocations_at + 2 * 10;
+        let debug_at = relocations_at + relocations.len() as u32 * 10;
         let symbols_at = debug_at + debug.len() as u32;
 
         let mut out = Vec::new();
@@ -251,10 +428,11 @@ mod tests {
             out.extend(0u16.to_le_bytes());
             out.extend(flags.to_le_bytes());
         };
-        header(b".text$mn", code.len() as u32, code_at, relocations_at, 2, 0x6050_0020);
+        let count = relocations.len() as u16;
+        header(b".text$mn", code.len() as u32, code_at, relocations_at, count, 0x6050_0020);
         header(b".debug$S", debug.len() as u32, debug_at, 0, 0, 0x4210_0040);
         out.extend(code);
-        for (at, symbol, kind) in [(1u32, 1u32, 4u16), (7, 2, 8)] {
+        for &(at, symbol, kind) in relocations {
             out.extend(at.to_le_bytes());
             out.extend(symbol.to_le_bytes());
             out.extend(kind.to_le_bytes());
@@ -282,12 +460,100 @@ mod tests {
         assert_eq!(starts(&image), [(0x1_0000, Some("kernel"))]);
     }
 
+    fn words(list: &[u32]) -> Vec<u8> {
+        list.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn an_aarch64_elf_object_is_relocated() {
+        // bl ext; adrp x8, d; add x8, x8, :lo12:d; ldr x0, [x8, :lo12:d]; adrp x9, :got:ext;
+        // ldr x9, [x9, :got_lo12:ext]; tbz w0, #0, b; b.eq b; ret
+        let a = words(&[
+            0x9400_0000,
+            0x9000_0008,
+            0x9100_0108,
+            0xf940_0100,
+            0x9000_0009,
+            0xf940_0129,
+            0x3600_0000,
+            0x5400_0000,
+            0xd65f_03c0,
+        ]);
+        let (symtab, strtab) =
+            symbols(&[("a", 0x12, 1, 0, 36), ("d", 0x11, 2, 8, 8), ("b", 0x12, 3, 0, 4), ("ext", 0x10, 0, 0, 0)]);
+        let text = rela(&[
+            (0, 283, 4, 0),
+            (4, 275, 2, 0),
+            (8, 277, 2, 0),
+            (12, 286, 2, 0),
+            (16, 311, 4, 0),
+            (20, 312, 4, 0),
+            (24, 279, 3, 0),
+            (28, 280, 3, 0),
+        ]);
+        let data = rela(&[(0, 257, 3, 0)]);
+        let section = |name, kind, flags, data, link, info| Section { name, kind, flags, address: 0, data, link, info };
+        let bytes = file(
+            1,
+            183,
+            0,
+            &[
+                section(".text.a", PROGBITS, 6, a, 0, 0),
+                section(".data", PROGBITS, 3, vec![0; 16], 0, 0),
+                section(".text.b", PROGBITS, 6, words(&[0xd65f_03c0]), 0, 0),
+                section(".rela.text.a", RELA, 0, text, 6, 1),
+                section(".rela.data", RELA, 0, data, 6, 2),
+                section(".symtab", SYMTAB, 0, symtab, 7, 1),
+                section(".strtab", STRTAB, 0, strtab, 0, 0),
+            ],
+        );
+        let image = load(&bytes).unwrap();
+        assert_eq!(image.arch, Arch::Aarch64);
+        let code = words(&[
+            0x9407_c000,
+            0x9000_0008,
+            0x9101_2108,
+            0xf940_2500,
+            0x9000_0f89,
+            0xf940_0929,
+            0x3600_0240,
+            0x5400_0220,
+            0xd65f_03c0,
+        ]);
+        assert_eq!(image.read(0x1_0000, 36), Some(&code[..]));
+        assert_eq!(image.read(0x1_0040, 8), Some(&0x1_0060u64.to_le_bytes()[..]));
+        assert_eq!(image.read(0x20_0010, 8), Some(&0x20_0000u64.to_le_bytes()[..]));
+        assert_eq!(names(&image), [(0x1_0000, "a"), (0x1_0060, "b"), (0x20_0000, "ext"), (0x20_0010, "ext")]);
+        assert_eq!(starts(&image), [(0x1_0000, Some("a")), (0x1_0060, Some("b"))]);
+    }
+
+    #[test]
+    fn an_aarch64_coff_object_is_relocated() {
+        // bl helper; adrp x8, counter; ldr w0, [x8, :lo12:counter+4]; add x9, x8, :lo12:counter; ret
+        let code = words(&[0x9400_0000, 0x9000_0008, 0xb940_0500, 0x9100_0109, 0xd65f_03c0]);
+        let image = load(&coff(0xaa64, &code, &[(0, 1, 3), (4, 2, 4), (8, 2, 7), (12, 2, 6)])).unwrap();
+        assert_eq!(image.arch, Arch::Aarch64);
+        let code = words(&[0x9407_c000, 0x9000_0f88, 0xb940_1500, 0x9100_4109, 0xd65f_03c0]);
+        assert_eq!(image.read(0x1_0000, 20), Some(&code[..]));
+        assert_eq!(names(&image), [(0x1_0000, "kernel"), (0x20_0000, "helper"), (0x20_0010, "counter")]);
+    }
+
+    #[test]
+    fn a_value_out_of_reach_leaves_the_instruction() {
+        let branch = Fix::Branch { bits: 14, at: 5 };
+        assert_eq!(fixed(0x3600_0000, branch, 0x10_0000, 0, false), None);
+        assert_eq!(fixed(0x3600_0000, branch, 6, 0, false), None);
+        assert_eq!(fixed(0x9000_0000, Fix::Page, u64::MAX / 2, 0, false), None);
+        assert_eq!(fixed(0xf940_0000, Fix::GotLow, 4, 0, false), None);
+    }
+
     #[test]
     fn what_is_not_read() {
         assert_eq!(load(b""), Err(LoadError::Format));
         assert_eq!(load(b"not an object file"), Err(LoadError::Format));
         assert_eq!(load(&file(3, 62, 0, &[])), Err(LoadError::Format));
-        assert_eq!(load(&coff_object(0xaa64)), Err(LoadError::Machine));
+        // i386.
+        assert_eq!(load(&coff_object(0x014c)), Err(LoadError::Machine));
         assert!(load(&coff_object(0x8664)[..50]).is_err());
     }
 }

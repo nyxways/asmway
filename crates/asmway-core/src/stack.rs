@@ -253,6 +253,7 @@ mod tests {
             vectors_read: VecSet::default(),
             vectors_written: VecSet::default(),
             sp_change: 0,
+            kind: 0,
         }
     }
 

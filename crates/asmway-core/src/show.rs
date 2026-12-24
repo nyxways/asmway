@@ -3,10 +3,10 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::model::{Body, Check, CheckKind, Class, Flow, Function, Image, Insn, Lines, Reg, Shape};
+use crate::model::{Body, Check, CheckKind, Class, Flow, Function, Image, Insn, Lines, Mem, Reg, Shape};
 use crate::structure::{self, Node};
 use crate::values::{self, Carried, Holder, LoopValues, Turn};
-use crate::{describe, names, x86};
+use crate::{describe, isa, names};
 
 /// Deeper code is not indented further, so that a long chain of branches stays readable.
 const MAX_INDENT: usize = 24;
@@ -16,6 +16,10 @@ const OFFSET_COLUMN: usize = 56;
 const FLAG_BLOCKS: usize = 4;
 /// How far `why` follows a value back.
 const WHY_LEVELS: usize = 3;
+/// The longest run of lines that is said once when it repeats.
+const REPEATED_LINES: usize = 6;
+/// How many memory operands of a loop are named.
+const OPERANDS: usize = 6;
 
 /// How much is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +97,8 @@ struct Printer<'a> {
     out: Vec<String>,
     /// The source line that was said last.
     current: Option<String>,
+    /// The number of lines and the depth right after the last tail call: a `return` there says nothing.
+    tail: Option<(usize, usize)>,
 }
 
 impl<'a> Printer<'a> {
@@ -115,6 +121,7 @@ impl<'a> Printer<'a> {
             checks,
             out: Vec::new(),
             current: None,
+            tail: None,
         }
     }
 
@@ -185,7 +192,11 @@ impl<'a> Printer<'a> {
                         let line = format!("goto {}", self.label_of(*block));
                         self.out.push(indented(depth, &line));
                     }
-                    Node::Return => self.out.push(indented(depth, "return")),
+                    Node::Return => {
+                        if self.tail != Some((self.out.len(), depth)) {
+                            self.out.push(indented(depth, "return"));
+                        }
+                    }
                 },
             }
         }
@@ -255,7 +266,7 @@ impl<'a> Printer<'a> {
     }
 
     fn text(&self, insn: &Insn) -> String {
-        x86::text(self.image, self.function, insn, &self.addresses)
+        isa::text(self.image, self.function, insn, &self.addresses)
     }
 
     fn with_offset(&self, line: String, address: u64) -> String {
@@ -351,6 +362,9 @@ impl<'a> Printer<'a> {
                 _ => self.text(insn),
             };
             self.push_at(depth, &line, Some(insn.address));
+            if matches!(insn.flow, Flow::TailCall(_)) {
+                self.tail = Some((self.out.len(), depth));
+            }
         }
     }
 
@@ -388,10 +402,35 @@ impl<'a> Printer<'a> {
     /// When the branch at the end of the block jumps, and when it does not.
     fn condition(&self, block: usize) -> (String, String) {
         let cfg = &self.body.cfg;
-        let jump = self.last(block).map(|insn| self.text(insn)).unwrap_or_default();
+        let Some(jump) = self.last(block) else { return Default::default() };
         let setter = self.flags_before(block, cfg.blocks.get(block).map_or(0, |b| b.end.saturating_sub(1)));
-        let setter = setter.and_then(|at| cfg.insns.get(at)).map(|insn| self.text(insn));
-        condition(mnemonic(&jump), setter.as_deref())
+        let insn = setter.and_then(|at| cfg.insns.get(at));
+        let (yes, no) = isa::condition(self.image, self.function, jump, insn, &self.addresses);
+        let origin = setter.filter(|_| self.detail == Detail::Outline).and_then(|at| self.origin(at, &yes));
+        match origin {
+            Some(origin) => (format!("{yes}{origin}"), format!("{no}{origin}")),
+            None => (yes, no),
+        }
+    }
+
+    /// Where a register in the condition got its value, when the condition alone says little about it: a load or an
+    /// extract from a vector, in the block of the instruction `at` that sets the flags.
+    fn origin(&self, at: usize, condition: &str) -> Option<String> {
+        let cfg = &self.body.cfg;
+        let setter = cfg.insns.get(at)?;
+        let block = cfg.blocks.get(self.block_of(at)?)?;
+        let in_address = |reg: Reg| setter.facts.mem.is_some_and(|mem| mem.base == Some(reg) || mem.index == Some(reg));
+        condition.split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| !word.is_empty()).find_map(|word| {
+            let reg = (0..64)
+                .map(Reg)
+                .filter(|&reg| reg != Reg::SP && setter.facts.reads.has(reg) && !in_address(reg))
+                .find(|&reg| is_part_of(word, &isa::register(self.image.arch, Holder::General(reg), 0)))?;
+            let writer = cfg.insns.get(block.first..at)?.iter().rev().find(|insn| insn.facts.writes.has(reg))?;
+            let loads = writer.facts.mem.is_some_and(|mem| mem.read);
+            let extracts = writer.facts.vectors_read.0 != 0;
+            (writer.flow == Flow::Next && (loads || extracts))
+                .then(|| format!(" ({word} from `{}`)", self.text(writer)))
+        })
     }
 
     /// The instruction that set the flags which the instruction `at` of `block` reads.
@@ -404,7 +443,7 @@ impl<'a> Printer<'a> {
                 if matches!(insn.flow, Flow::Call(_)) {
                     return None;
                 }
-                if sets_flags(mnemonic(&self.text(insn))) {
+                if isa::sets_flags(self.image, self.function, insn) {
                     return Some(index);
                 }
             }
@@ -429,31 +468,107 @@ impl<'a> Printer<'a> {
         }
         self.current = from;
         self.push_at(depth, &line, address);
-        let Some(values) = values else { return };
-        let carried: Vec<String> = values.carried.iter().map(|one| self.carried(one)).collect();
-        if !carried.is_empty() {
-            self.out.push(indented(depth + 1, &format!("carried: {}", carried.join(", "))));
+        if let Some(values) = values {
+            let groups = grouped(values.carried.iter().map(|one| self.carried(one)).collect());
+            if groups.len() > 2 {
+                self.out.push(indented(depth + 1, "carried:"));
+                self.out.extend(groups.iter().map(|group| indented(depth + 2, group)));
+            } else if !groups.is_empty() {
+                self.out.push(indented(depth + 1, &format!("carried: {}", groups.join("; "))));
+            }
+        }
+        if self.detail == Detail::Outline
+            && let Some(memory) = self.memory(index)
+        {
+            self.out.push(indented(depth + 1, &memory));
         }
     }
 
-    fn carried(&self, carried: &Carried) -> String {
+    /// What the loop's own instructions load and store, the stack left out.
+    fn memory(&self, index: usize) -> Option<String> {
+        let one = self.body.loops.get(index)?;
+        let inner: Vec<&[usize]> = (self.body.loops.iter())
+            .filter(|other| other.parent == Some(index))
+            .map(|other| other.blocks.as_slice())
+            .collect();
+        let shape = self.body.shapes.get(index);
+        let spills: BTreeSet<u64> =
+            shape.into_iter().flat_map(|s| s.spill_loads.iter().chain(&s.spill_stores)).copied().collect();
+        let (mut loads, mut stores) = (Operands::default(), Operands::default());
+        for &block in &one.blocks {
+            if inner.iter().any(|blocks| blocks.contains(&block)) {
+                continue;
+            }
+            for insn in self.body.cfg.insns_of(block) {
+                let Some(mem) = insn.facts.mem else { continue };
+                if mem.base == Some(Reg::SP) || spills.contains(&insn.address) {
+                    continue;
+                }
+                let (place, disp) = self.operand(mem);
+                if mem.read {
+                    loads.add(&place, disp);
+                }
+                if mem.write {
+                    stores.add(&place, disp);
+                }
+            }
+        }
+        let parts: Vec<String> = [("loads", loads), ("stores", stores)]
+            .into_iter()
+            .filter(|(_, operands)| !operands.list.is_empty())
+            .map(|(word, operands)| format!("{word} {}", operands.text()))
+            .collect();
+        (!parts.is_empty()).then(|| format!("memory: {}", parts.join("; ")))
+    }
+
+    /// The address of a memory operand, and the displacement apart where registers are added to it.
+    fn operand(&self, mem: Mem) -> (String, Option<i64>) {
+        let name = |reg| isa::register(self.image.arch, Holder::General(reg), 0);
+        let mut parts: Vec<String> = mem.base.map(name).into_iter().collect();
+        if let Some(index) = mem.index {
+            let scale = if mem.scale > 1 { format!("*{}", mem.scale) } else { String::new() };
+            parts.push(format!("{}{scale}", name(index)));
+        }
+        // Without a base, a large displacement that something is at is an address, as in the text of an instruction.
+        if mem.base.is_none() && mem.disp >= 0x1000 {
+            let address = mem.disp.cast_unsigned();
+            let at = (self.image.name_at(address).map(names::display))
+                .or_else(|| self.image.read(address, 1).map(|_| "data".to_owned()));
+            if let Some(at) = at {
+                parts.push(at);
+                return (parts.join("+"), None);
+            }
+        }
+        if parts.is_empty() {
+            return (hex(mem.disp), None);
+        }
+        (parts.join("+"), Some(mem.disp))
+    }
+
+    /// The name of a carried register and what is said of it.
+    fn carried(&self, carried: &Carried) -> (String, String) {
         match &carried.turn {
-            Turn::Step(by) => format!("{} {by:+}", holder_name(carried.holder, 0)),
+            Turn::Step(by) => (isa::register(self.image.arch, carried.holder, 0), format!(" {by:+}")),
             Turn::Chain(chain) => {
                 let insns: Vec<&Insn> = chain.iter().filter_map(|&at| self.body.cfg.insns.get(at)).collect();
                 let packed = insns.iter().map(|insn| insn.facts.packed).max().unwrap_or(0);
                 let mut kinds: Vec<String> = Vec::new();
                 for insn in insns {
                     let text = self.text(insn);
-                    let kind = mnemonic(&text);
+                    let kind = isa::mnemonic(self.image.arch, &text);
                     if !kind.is_empty() && kinds.len() < 4 && !kinds.iter().any(|k| k == kind) {
                         kinds.push(kind.to_owned());
                     }
                 }
                 let how = if chain.len() > 1 { " in a chain" } else { "" };
                 let kinds = if kinds.is_empty() { String::new() } else { format!(" ({})", kinds.join(", ")) };
-                let name = holder_name(carried.holder, packed);
-                format!("{name} through {}{how}{kinds}", count(chain.len(), "instruction"))
+                let name = isa::register(self.image.arch, carried.holder, packed);
+                let words = if chain.is_empty() {
+                    ": replaced each turn".to_owned()
+                } else {
+                    format!(": {}{how}{kinds}", count(chain.len(), "instruction"))
+                };
+                (name, words)
             }
         }
     }
@@ -470,13 +585,13 @@ impl<'a> Printer<'a> {
             read.push(("flags".to_owned(), vec![Some(setter)]));
         }
         // rsp is left out: every push and call would be in the answer.
-        for reg in (0..16).map(Reg).filter(|&reg| reg != Reg::SP && insn.facts.reads.has(reg)) {
+        for reg in (0..64).map(Reg).filter(|&reg| reg != Reg::SP && insn.facts.reads.has(reg)) {
             let holder = Holder::General(reg);
-            read.push((holder_name(holder, 0), values::origins(cfg, at, holder)));
+            read.push((isa::register(self.image.arch, holder, 0), values::origins(cfg, at, holder)));
         }
         for number in (0..32).filter(|&number| insn.facts.vectors_read.has(number)) {
             let holder = Holder::Vector(number);
-            read.push((holder_name(holder, insn.facts.packed), values::origins(cfg, at, holder)));
+            read.push((isa::register(self.image.arch, holder, insn.facts.packed), values::origins(cfg, at, holder)));
         }
         for (name, origins) in read {
             for origin in origins {
@@ -537,17 +652,151 @@ impl<'a> Printer<'a> {
     }
 }
 
-/// Says a repeated check or call once.
-fn folded(lines: Vec<String>) -> Vec<String> {
-    let mut runs: Vec<(String, usize)> = Vec::new();
-    for line in lines {
-        let repeats = line.trim_start().starts_with("check: ") || line.trim_start().starts_with("call: ");
-        match runs.last_mut() {
-            Some((last, times)) if repeats && *last == line => *times += 1,
-            _ => runs.push((line, 1)),
+/// Registers of which the same is said, named together, in the order of the first of each.
+fn grouped(carried: Vec<(String, String)>) -> Vec<String> {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    let mut places: BTreeMap<String, usize> = BTreeMap::new();
+    for (name, words) in carried {
+        let place = *places.entry(words.clone()).or_insert(groups.len());
+        match groups.get_mut(place) {
+            Some((_, names)) => names.push(name),
+            None => groups.push((words, vec![name])),
         }
     }
-    runs.into_iter().map(|(line, times)| if times > 1 { format!("{line}  ({times} times)") } else { line }).collect()
+    groups.into_iter().map(|(words, names)| format!("{}{words}", names.join(", "))).collect()
+}
+
+/// Memory operands, each place once with the range of its displacements.
+#[derive(Default)]
+struct Operands {
+    list: Vec<(String, Option<(i64, i64)>)>,
+    places: BTreeMap<String, usize>,
+}
+
+impl Operands {
+    fn add(&mut self, place: &str, disp: Option<i64>) {
+        let at = *self.places.entry(place.to_owned()).or_insert(self.list.len());
+        match self.list.get_mut(at) {
+            Some((_, range)) => {
+                if let (Some((low, high)), Some(disp)) = (range, disp) {
+                    *low = (*low).min(disp);
+                    *high = (*high).max(disp);
+                }
+            }
+            None => self.list.push((place.to_owned(), disp.map(|disp| (disp, disp)))),
+        }
+    }
+
+    fn text(&self) -> String {
+        let one = |(place, range): &(String, Option<(i64, i64)>)| {
+            let disp = match *range {
+                None | Some((0, 0)) => String::new(),
+                Some((low, high)) => {
+                    let sign = if low < 0 { "" } else { "+" };
+                    let end = if high == low { String::new() } else { format!("..{}", hex(high)) };
+                    format!("{sign}{}{end}", hex(low))
+                }
+            };
+            format!("[{place}{disp}]")
+        };
+        let mut text = self.list.iter().take(OPERANDS).map(one).collect::<Vec<_>>().join(", ");
+        let more = self.list.len().saturating_sub(OPERANDS);
+        if more > 0 {
+            text.push_str(&format!(" and {more} more"));
+        }
+        text
+    }
+}
+
+fn hex(value: i64) -> String {
+    let sign = if value < 0 { "-" } else { "" };
+    format!("{sign}0x{:x}", value.unsigned_abs())
+}
+
+/// Whether `word` names the register `full` or a part of it: `r10b` of `r10`, `al` of `rax`, `w3` of `x3`.
+fn is_part_of(word: &str, full: &str) -> bool {
+    if word == full {
+        return true;
+    }
+    match full.as_bytes() {
+        [b'r', digits @ ..] if digits.iter().all(u8::is_ascii_digit) => {
+            matches!(word.strip_prefix(full), Some("d" | "w" | "b"))
+        }
+        [b'r', _, b'x'] => full.get(1..).zip(full.get(1..2)).is_some_and(|(short, letter)| {
+            word.strip_prefix('e') == Some(short)
+                || word == short
+                || matches!(word.strip_prefix(letter), Some("l" | "h"))
+        }),
+        [b'r', _, _] => full.get(1..).is_some_and(|short| {
+            word.strip_prefix('e') == Some(short) || word == short || word.strip_prefix(short) == Some("l")
+        }),
+        [b'x', ..] => word.strip_prefix('w') == full.get(1..),
+        _ => false,
+    }
+}
+
+/// A line without where the register of its condition came from.
+fn without_origin(line: &str) -> String {
+    if let Some((head, tail)) = line.split_once(" from `")
+        && let Some((head, _)) = head.rsplit_once(" (")
+        && let Some((_, after)) = tail.split_once("`)")
+    {
+        return format!("{head}{after}");
+    }
+    line.to_owned()
+}
+
+fn depth_of(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// The number of lines of the line `at` with what is under it and its `else`. `None`: more than may be folded.
+fn piece(lines: &[String], at: usize) -> Option<usize> {
+    let depth = depth_of(lines.get(at)?);
+    let under = |line: &&String| depth_of(line) > depth || (depth_of(line) == depth && line.trim_start() == "else");
+    let length = 1 + lines.iter().skip(at + 1).take(REPEATED_LINES).take_while(under).count();
+    (length <= REPEATED_LINES).then_some(length)
+}
+
+/// Single lines are only worth saying once for checks and calls. Labels and jumps to them stay where they are.
+fn may_fold(piece: &[String]) -> bool {
+    match piece {
+        [line] => line.trim_start().starts_with("check: ") || line.trim_start().starts_with("call: "),
+        _ => !piece.iter().any(|line| {
+            let line = line.trim_start();
+            let number = line.strip_prefix('b').and_then(|rest| rest.strip_suffix(':'));
+            number.is_some_and(|number| number.bytes().all(|b| b.is_ascii_digit())) || line.contains("goto ")
+        }),
+    }
+}
+
+/// Says once what repeats one right after the other.
+fn folded(lines: Vec<String>) -> Vec<String> {
+    let keys: Vec<String> = lines.iter().map(|line| without_origin(line)).collect();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(line) = lines.get(at) {
+        let whole = piece(&keys, at);
+        let length = whole.unwrap_or(1);
+        let first = keys.get(at..at + length).filter(|first| whole.is_some() && may_fold(first));
+        let mut times = 1;
+        if let Some(first) = first {
+            while piece(&keys, at + times * length) == Some(length)
+                && keys.get(at + times * length..at + (times + 1) * length) == Some(first)
+            {
+                times += 1;
+            }
+        }
+        if times > 1 {
+            out.push(format!("{line}  ({times} times)"));
+            out.extend(lines.iter().skip(at + 1).take(length - 1).cloned());
+            at += times * length;
+        } else {
+            out.push(line.clone());
+            at += 1;
+        }
+    }
+    out
 }
 
 fn count(number: usize, what: &str) -> String {
@@ -601,190 +850,130 @@ fn check_word(kind: CheckKind) -> &'static str {
     }
 }
 
-/// `packed` picks the width of a vector register.
-fn holder_name(holder: Holder, packed: u8) -> String {
-    match holder {
-        Holder::General(reg) => {
-            const NAMES: [&str; 16] = [
-                "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
-                "r15",
-            ];
-            NAMES.get(usize::from(reg.0)).map_or_else(|| format!("r{}", reg.0), |name| (*name).to_owned())
-        }
-        Holder::Vector(number) => {
-            let width = match packed {
-                64 => 'z',
-                32 => 'y',
-                _ => 'x',
-            };
-            format!("{width}mm{number}")
-        }
-    }
-}
-
-/// The mnemonic of an instruction in Intel syntax, past a `lock` or other prefix.
-fn mnemonic(text: &str) -> &str {
-    let prefixes = ["lock", "bnd", "notrack", "rep", "repe", "repne"];
-    text.split_whitespace().find(|word| !prefixes.contains(word)).unwrap_or_default()
-}
-
-fn sets_flags(mnemonic: &str) -> bool {
-    matches!(
-        mnemonic,
-        "cmp"
-            | "test"
-            | "add"
-            | "sub"
-            | "and"
-            | "or"
-            | "xor"
-            | "inc"
-            | "dec"
-            | "neg"
-            | "adc"
-            | "sbb"
-            | "shl"
-            | "shr"
-            | "sar"
-            | "sal"
-            | "bt"
-            | "bts"
-            | "btr"
-            | "btc"
-            | "bsf"
-            | "bsr"
-            | "tzcnt"
-            | "lzcnt"
-            | "popcnt"
-            | "andn"
-            | "blsr"
-            | "blsi"
-            | "blsmsk"
-            | "bzhi"
-            | "imul"
-            | "mul"
-            | "xadd"
-            | "cmpxchg"
-            | "ptest"
-            | "vptest"
-            | "comiss"
-            | "comisd"
-            | "ucomiss"
-            | "ucomisd"
-            | "vcomiss"
-            | "vcomisd"
-            | "vucomiss"
-            | "vucomisd"
-    ) || mnemonic.starts_with("kortest")
-        || mnemonic.starts_with("ktest")
-}
-
-/// When a jump is taken and when it is not, from its mnemonic and the instruction that set the flags.
-fn condition(jump: &str, setter: Option<&str>) -> (String, String) {
-    // The comparison of the jump, the opposite one, and whether it reads the numbers as signed.
-    let relation = match jump {
-        "je" | "jz" => Some(("==", "!=", false)),
-        "jne" | "jnz" => Some(("!=", "==", false)),
-        "jb" | "jc" | "jnae" => Some(("<", ">=", false)),
-        "jae" | "jnb" | "jnc" => Some((">=", "<", false)),
-        "jbe" | "jna" => Some(("<=", ">", false)),
-        "ja" | "jnbe" => Some((">", "<=", false)),
-        "jl" | "jnge" => Some(("<", ">=", true)),
-        "jge" | "jnl" => Some((">=", "<", true)),
-        "jle" | "jng" => Some(("<=", ">", true)),
-        "jg" | "jnle" => Some((">", "<=", true)),
-        "js" => Some(("< 0", ">= 0", false)),
-        "jns" => Some((">= 0", "< 0", false)),
-        _ => None,
-    };
-    let Some(setter) = setter else { return (jump.to_owned(), format!("not {jump}")) };
-    let fallback = || (format!("{jump} after `{setter}`"), format!("not {jump} after `{setter}`"));
-    let Some((yes, no, signed)) = relation else { return fallback() };
-    let kind = mnemonic(setter);
-    let operands = setter.split_once(kind).map_or("", |(_, rest)| rest);
-    let mut operands = operands.split(',').map(str::trim);
-    let (Some(a), b) = (operands.next(), operands.next()) else { return fallback() };
-    let sign = yes.ends_with(" 0");
-    let equality = matches!(yes, "==" | "!=");
-    let note = if signed { " (signed)" } else { "" };
-    let both = |left: &str, right: &str| (format!("{left} {yes} {right}{note}"), format!("{left} {no} {right}{note}"));
-    match (kind, b) {
-        (
-            "cmp" | "comiss" | "comisd" | "ucomiss" | "ucomisd" | "vcomiss" | "vcomisd" | "vucomiss" | "vucomisd",
-            Some(b),
-        ) => {
-            if sign {
-                (format!("{a} - {b} {yes}"), format!("{a} - {b} {no}"))
-            } else {
-                both(a, b)
-            }
-        }
-        // `test` clears the carry and the overflow, so these compare the result with 0.
-        ("test", Some(b)) => {
-            let value = if a == b { a.to_owned() } else { format!("{a} & {b}") };
-            if sign {
-                (format!("{value} {yes}"), format!("{value} {no}"))
-            } else if equality || signed {
-                both(&value, "0")
-            } else {
-                fallback()
-            }
-        }
-        ("add" | "sub" | "and" | "or" | "xor" | "inc" | "dec" | "neg" | "shl" | "shr" | "sar", _)
-            if sign || equality =>
-        {
-            let after = |relation: &str| {
-                let zero = if sign { "" } else { " 0" };
-                format!("{a} {relation}{zero} (after `{setter}`)")
-            };
-            (after(yes), after(no))
-        }
-        // The borrow of a subtraction is the unsigned comparison of what it started with.
-        ("sub", Some(b)) if !signed => {
-            let (yes, no) = both(a, b);
-            (format!("{yes} (before `{setter}`)"), format!("{no} (before `{setter}`)"))
-        }
-        _ => fallback(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use iced_x86::code_asm::{CodeAssembler, rax, rcx};
+    use iced_x86::code_asm::{CodeAssembler, dword_ptr, qword_ptr, r8, r10b, r10d, rax, rbx, rcx, rdi, rdx, rsi, rsp};
 
     use super::*;
     use crate::model::{Frame, LineRange, Loop, Segment};
-
-    fn pair(yes: &str, no: &str) -> (String, String) {
-        (yes.to_owned(), no.to_owned())
-    }
-
-    #[test]
-    fn conditions_from_the_flag_setting_instruction() {
-        assert_eq!(condition("je", Some("cmp rdx,0")), pair("rdx == 0", "rdx != 0"));
-        assert_eq!(condition("jb", Some("cmp rax, rcx")), pair("rax < rcx", "rax >= rcx"));
-        assert_eq!(condition("jg", Some("cmp eax,5")), pair("eax > 5 (signed)", "eax <= 5 (signed)"));
-        assert_eq!(condition("jne", Some("test rdx,rdx")), pair("rdx != 0", "rdx == 0"));
-        assert_eq!(condition("je", Some("test al,1")), pair("al & 1 == 0", "al & 1 != 0"));
-        assert_eq!(condition("js", Some("test rax,rax")), pair("rax < 0", "rax >= 0"));
-        assert_eq!(condition("jne", Some("dec rcx")), pair("rcx != 0 (after `dec rcx`)", "rcx == 0 (after `dec rcx`)"));
-        assert_eq!(
-            condition("jb", Some("sub rax,8")),
-            pair("rax < 8 (before `sub rax,8`)", "rax >= 8 (before `sub rax,8`)")
-        );
-    }
-
-    #[test]
-    fn conditions_that_cannot_be_put_in_words() {
-        assert_eq!(condition("jp", Some("cmp a,b")), pair("jp after `cmp a,b`", "not jp after `cmp a,b`"));
-        assert_eq!(condition("je", None), pair("je", "not je"));
-        assert_eq!(condition("", Some("")), pair(" after ``", "not  after ``"));
-    }
 
     #[test]
     fn repeated_checks_are_said_once() {
         let lines = ["  check: bounds", "  check: bounds", "  leave", "  leave"].map(str::to_owned).to_vec();
         assert_eq!(folded(lines), ["  check: bounds  (2 times)", "  leave", "  leave"]);
+    }
+
+    fn owned(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|&line| line.to_owned()).collect()
+    }
+
+    #[test]
+    fn repeated_blocks_are_said_once() {
+        let lines = owned(&[
+            "  if a != 0 (a from `x`)",
+            "    1 store",
+            "  if a != 0 (a from `y`)",
+            "    1 store",
+            "  if a != 0",
+            "    1 store",
+            "  leave",
+        ]);
+        assert_eq!(folded(lines), ["  if a != 0 (a from `x`)  (3 times)", "    1 store", "  leave"]);
+        let with_else = owned(&["  if a", "    x", "  else", "    y", "  if a", "    x", "  else", "    y"]);
+        assert_eq!(folded(with_else), ["  if a  (2 times)", "    x", "  else", "    y"]);
+    }
+
+    #[test]
+    fn only_complete_blocks_without_labels_are_folded() {
+        for lines in [
+            owned(&["  if a", "    1 store", "  if a", "    1 store", "    call: f"]),
+            owned(&["  if a", "    goto b1", "  if a", "    goto b1"]),
+            owned(&["  if a", "    b1:", "  if a", "    b1:"]),
+            owned(&["  1 store", "  1 store"]),
+            owned(&["  a", "   1", "   2", "   3", "   4", "   5", "   6"].repeat(2)),
+        ] {
+            assert_eq!(folded(lines.clone()), lines);
+        }
+    }
+
+    #[test]
+    fn registers_with_the_same_words_are_named_together() {
+        let one = |name: &str, words: &str| (name.to_owned(), words.to_owned());
+        let carried = vec![one("rax", " +32"), one("rcx", ": replaced each turn"), one("rdx", " +32")];
+        assert_eq!(grouped(carried), ["rax, rdx +32", "rcx: replaced each turn"]);
+    }
+
+    #[test]
+    fn a_loop_says_what_it_carries_and_touches() {
+        let (image, function, body) = built(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            a.mov(rax, qword_ptr(rdi + rcx * 4)).unwrap();
+            a.mov(rdx, qword_ptr(rdi + rcx * 4 + 0x20)).unwrap();
+            a.mov(qword_ptr(rsi + rcx * 4), rax).unwrap();
+            a.mov(qword_ptr(rsp + 8), rdx).unwrap();
+            a.imul_2(rbx, rbx).unwrap();
+            a.add(rsi, 8).unwrap();
+            a.add(rcx, 1).unwrap();
+            a.cmp(rcx, r8).unwrap();
+            a.jb(top).unwrap();
+            a.ret().unwrap();
+        });
+        let text = show(&image, &function, &body, &Lines::default(), Detail::Outline);
+        let carried = "    carried:\n      rcx +1\n      rbx: 1 instruction (imul)\n      rsi +8\n";
+        assert!(text.contains(carried), "{text}");
+        let memory = "    memory: loads [rdi+rcx*4+0x0..0x20]; stores [rsi+rcx*4]\n";
+        assert!(text.contains(memory), "{text}");
+        let full = show(&image, &function, &body, &Lines::default(), Detail::Full);
+        assert!(!full.contains("memory:"), "{full}");
+    }
+
+    #[test]
+    fn many_operands_are_cut_short() {
+        let mut operands = Operands::default();
+        for place in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+            operands.add(place, Some(-8));
+        }
+        operands.add("a", Some(0x10));
+        assert_eq!(operands.text(), "[a-0x8..0x10], [b-0x8], [c-0x8], [d-0x8], [e-0x8], [f-0x8] and 2 more");
+    }
+
+    #[test]
+    fn a_condition_on_a_loaded_register_says_where_it_is_from() {
+        let (image, function, body) = built(|a| {
+            let mut skip = a.create_label();
+            a.mov(r10d, dword_ptr(rdi)).unwrap();
+            a.test(r10b, 1).unwrap();
+            a.je(skip).unwrap();
+            a.mov(qword_ptr(rsi), rax).unwrap();
+            a.set_label(&mut skip).unwrap();
+            a.ret().unwrap();
+        });
+        let text = show(&image, &function, &body, &Lines::default(), Detail::Outline);
+        assert!(text.contains("(r10b from `mov r10d, [rdi]`)"), "{text}");
+        let full = show(&image, &function, &body, &Lines::default(), Detail::Full);
+        assert!(!full.contains(" from `"), "{full}");
+    }
+
+    #[test]
+    fn parts_of_registers() {
+        for (word, full) in [("r10b", "r10"), ("al", "rax"), ("edx", "rdx"), ("sil", "rsi"), ("w3", "x3")] {
+            assert!(is_part_of(word, full), "{word}");
+        }
+        for (word, full) in [("r1", "r10"), ("r10", "r1"), ("al", "rbx"), ("1", "rax"), ("x", "")] {
+            assert!(!is_part_of(word, full), "{word}");
+        }
+    }
+
+    #[test]
+    fn no_return_after_a_tail_call() {
+        let (image, function, body) = built(|a| {
+            a.jmp(0x5000u64).unwrap();
+        });
+        let lines = Lines::default();
+        let printer = Printer::new(&image, &function, &body, &lines, Detail::Outline);
+        let nodes = [Node::Block(0), Node::Return];
+        assert_eq!(printer.print(&nodes, &[]), "kernel  1 instruction\n  tail call: a function without a name\n");
     }
 
     #[test]

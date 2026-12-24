@@ -1,11 +1,11 @@
 //! The stages in a row.
 
 use crate::model::{Body, Function, FunctionDiff, Image};
-use crate::{cfg, find, loops, pair, shape, stack, x86};
+use crate::{cfg, find, isa, loops, pair, shape, stack};
 
 #[must_use]
 pub fn body(image: &Image, function: &Function) -> Body {
-    let cfg = cfg::build(function.address, x86::decode(image, function));
+    let cfg = cfg::build(function.address, isa::decode(image, function));
     let loops = loops::find(&cfg);
     let spills = stack::spills(&cfg);
     let (shapes, outside) = shape::shapes(image, &cfg, &loops, &spills);

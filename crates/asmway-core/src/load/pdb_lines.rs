@@ -1,4 +1,4 @@
-//! Source lines and inlined functions from a PDB.
+//! Source lines and inlined functions from a PDB, and the parts of CodeView that COFF object files share with it.
 //!
 //! The streams are read here: the line and inline site parsers of the `pdb` crate panic on damaged data, and it does
 //! not say which stream a module is in. Only the container (MSF) is left to the crate.
@@ -37,18 +37,8 @@ pub(super) fn lines(debug: &[u8], base: u64) -> Result<Lines, LoadError> {
     let names_stream = named_stream(&mut pdb, b"/names", debug.len()).unwrap_or_default();
     let type_stream = stream(&mut pdb, 2, debug.len()).unwrap_or_default();
     let id_stream = stream(&mut pdb, 4, debug.len()).unwrap_or_default();
-    let mut reader = Reader {
-        strings: string_buffer(&names_stream).unwrap_or_default(),
-        types: Records::new(&type_stream),
-        ids: Records::new(&id_stream),
-        file_at: BTreeMap::new(),
-        files: Names::default(),
-        functions: Names::default(),
-        seen: BTreeSet::new(),
-        // Procedures that overlap, or name one stream many times, would otherwise multiply the work.
-        budget: debug.len().saturating_mul(4),
-        ranges: Vec::new(),
-    };
+    let strings = string_buffer(&names_stream).unwrap_or_default();
+    let mut reader = Reader::new(strings, Records::new(&type_stream), Records::new(&id_stream), debug.len());
 
     let mut read = BTreeSet::new();
     let mut room = debug.len().saturating_mul(2);
@@ -64,7 +54,7 @@ pub(super) fn lines(debug: &[u8], base: u64) -> Result<Lines, LoadError> {
         });
     }
 
-    Ok(Lines { ranges: flatten(reader.ranges), files: reader.files.list, functions: reader.functions.list })
+    Ok(reader.finish())
 }
 
 /// A stream of at most `limit` bytes. A longer one than the file repeats pages.
@@ -201,8 +191,8 @@ impl<'a> Bytes<'a> {
 }
 
 /// The records of the type or the ID stream, by their index.
-#[derive(Default)]
-struct Records<'a> {
+#[derive(Default, Clone)]
+pub(super) struct Records<'a> {
     first: u32,
     /// Each from its kind on.
     items: Vec<&'a [u8]>,
@@ -214,11 +204,22 @@ impl<'a> Records<'a> {
         let mut head = Bytes(stream);
         let (Some(_version), Some(size), Some(first)) = (head.u32(), head.size(), head.u32()) else { return records };
         records.first = first;
-        let mut bytes = Bytes(stream.get(size..).unwrap_or_default());
-        while let Some(record) = bytes.u16().and_then(|len| bytes.take(usize::from(len))) {
-            records.items.push(record);
-        }
+        records.push_all(stream.get(size..).unwrap_or_default());
         records
+    }
+
+    /// Records without a stream header, the first of which has the index `first`.
+    pub(super) fn numbered(first: u32, records: &'a [u8]) -> Self {
+        let mut numbered = Self { first, items: Vec::new() };
+        numbered.push_all(records);
+        numbered
+    }
+
+    fn push_all(&mut self, records: &'a [u8]) {
+        let mut bytes = Bytes(records);
+        while let Some(record) = bytes.u16().and_then(|len| bytes.take(usize::from(len))) {
+            self.items.push(record);
+        }
     }
 
     fn get(&self, index: u32) -> Option<&'a [u8]> {
@@ -324,7 +325,7 @@ struct TableRow {
     line: u32,
 }
 
-struct Procedure<'a> {
+pub(super) struct Procedure<'a> {
     section: u16,
     offset: u32,
     len: u32,
@@ -341,7 +342,7 @@ struct Inlined<'a> {
 }
 
 /// The procedures of a symbol stream and what is inlined into each. A damaged record ends the list.
-fn procedures(symbols: &[u8]) -> Vec<Procedure<'_>> {
+pub(super) fn procedures(symbols: &[u8]) -> Vec<Procedure<'_>> {
     let mut procedures: Vec<Procedure<'_>> = Vec::new();
     // The inline sites that are open. `None`: left out.
     let mut open: Vec<Option<usize>> = Vec::new();
@@ -397,7 +398,7 @@ fn procedure(mut record: Bytes<'_>) -> Option<Procedure<'_>> {
 }
 
 /// The kinds and contents of the C13 subsections. A damaged one ends the list.
-fn subsections(data: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
+pub(super) fn subsections(data: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
     let mut bytes = Bytes(data);
     std::iter::from_fn(move || {
         let kind = bytes.u32()?;
@@ -611,8 +612,29 @@ fn flatten(mut ranges: Vec<LineRange>) -> Vec<LineRange> {
     flat
 }
 
+/// What the line subsections of one module or object file say.
+#[derive(Default)]
+pub(super) struct C13<'a> {
+    table: Vec<TableRow>,
+    checksums: &'a [u8],
+    /// File and first line by inlinee.
+    inlinees: BTreeMap<u32, (u32, u32)>,
+}
+
+impl<'a> C13<'a> {
+    /// Kinds that say nothing about lines are passed over.
+    pub(super) fn add(&mut self, kind: u32, content: &'a [u8]) {
+        match kind {
+            DEBUG_S_LINES => line_table(content, &mut self.table),
+            DEBUG_S_FILECHKSMS => self.checksums = content,
+            DEBUG_S_INLINEELINES => inlinee_lines(content, &mut self.inlinees),
+            _ => {}
+        }
+    }
+}
+
 /// What all modules share.
-struct Reader<'a> {
+pub(super) struct Reader<'a> {
     strings: &'a [u8],
     types: Records<'a>,
     ids: Records<'a>,
@@ -626,7 +648,27 @@ struct Reader<'a> {
     ranges: Vec<LineRange>,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    /// `strings` is what the file checksums name files in. `len` is the length of the debug information.
+    pub(super) fn new(strings: &'a [u8], types: Records<'a>, ids: Records<'a>, len: usize) -> Self {
+        Self {
+            strings,
+            types,
+            ids,
+            file_at: BTreeMap::new(),
+            files: Names::default(),
+            functions: Names::default(),
+            seen: BTreeSet::new(),
+            // Procedures that overlap, or name one stream many times, would otherwise multiply the work.
+            budget: len.saturating_mul(4),
+            ranges: Vec::new(),
+        }
+    }
+
+    pub(super) fn finish(self) -> Lines {
+        Lines { ranges: flatten(self.ranges), files: self.files.list, functions: self.functions.list }
+    }
+
     /// `checksums` is the subsection that a file number of the module is an offset into.
     fn file(&mut self, checksums: &[u8], number: u32) -> Option<usize> {
         let at = checksums.get(usize::try_from(number).ok()?..).and_then(|rest| Bytes(rest).u32())?;
@@ -657,20 +699,24 @@ impl Reader<'_> {
             .and_then(|rest| rest.get(..module.lines))
             .unwrap_or_default();
 
-        let mut table = Vec::new();
-        let mut checksums: &[u8] = &[];
-        let mut inlinees = BTreeMap::new();
+        let mut c13 = C13::default();
         for (kind, content) in subsections(lines) {
-            match kind {
-                DEBUG_S_LINES => line_table(content, &mut table),
-                DEBUG_S_FILECHKSMS => checksums = content,
-                DEBUG_S_INLINEELINES => inlinee_lines(content, &mut inlinees),
-                _ => {}
-            }
+            c13.add(kind, content);
         }
+        self.unit(procedures(symbols.0), c13, address);
+    }
+
+    /// The procedures of one module or object file with its lines. `address` takes a section number and an offset.
+    pub(super) fn unit(
+        &mut self,
+        procedures: Vec<Procedure<'_>>,
+        c13: C13<'_>,
+        address: impl Fn(u16, u32) -> Option<u64>,
+    ) {
+        let C13 { mut table, checksums, inlinees } = c13;
         table.sort_by_key(|row| (row.section, row.start));
 
-        for procedure in procedures(symbols.0) {
+        for procedure in procedures {
             let Some(at) = address(procedure.section, procedure.offset) else { continue };
             if !self.seen.insert(at) {
                 continue;

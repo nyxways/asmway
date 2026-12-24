@@ -1,4 +1,4 @@
-//! Source lines and inlined functions from the DWARF sections of an ELF file or an object file.
+//! Source lines and inlined functions from the DWARF sections of an ELF file, an object file or a WebAssembly module.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,13 +56,110 @@ pub(super) fn lines(file: &[u8], image: &Image) -> Result<Lines, LoadError> {
     let bases = if object.kind() == ObjectKind::Relocatable { bases(&object, image) } else { BTreeMap::new() };
     let sections = gimli::DwarfSections::load(|id| section(&object, id.name(), &bases))?;
     let dwarf = sections.borrow(|data| gimli::EndianSlice::new(data, gimli::LittleEndian));
-    let cuts = cuts(&dwarf)?;
+    resolve(dwarf, &image.functions, 0)
+}
+
+/// The same for a WebAssembly module, whose debug sections are custom sections. Their addresses count from the start of
+/// the content of the code section.
+pub(super) fn wasm_lines(file: &[u8], image: &Image) -> Result<Lines, LoadError> {
+    // The segment of a module is the content of its code section.
+    let Some(code) = image.segments.first() else {
+        return Ok(Lines::default());
+    };
+    let mut sections = BTreeMap::new();
+    for payload in wasmparser::Parser::new(0).parse_all(file) {
+        if let wasmparser::Payload::CustomSection(section) = payload.map_err(damaged)?
+            && section.name().starts_with(".debug_")
+        {
+            sections.entry(section.name()).or_insert(section.data());
+        }
+    }
+    let data = |id: gimli::SectionId| {
+        gimli::EndianSlice::new(sections.get(id.name()).copied().unwrap_or_default(), gimli::LittleEndian)
+    };
+
+    let dead = dead_entries(&gimli::Dwarf::load(|id| Ok::<_, LoadError>(data(id)))?)?;
+    let dwarf = gimli::Dwarf::load(|id| {
+        let zeros = match id {
+            gimli::SectionId::DebugLine => Zeros::Dead,
+            gimli::SectionId::DebugInfo => Zeros::DeadAt(&dead),
+            _ => Zeros::Kept,
+        };
+        Ok::<_, LoadError>(gimli::RelocateReader::new(data(id), zeros))
+    })?;
+    resolve(dwarf, &image.functions, code.address)
+}
+
+/// Which addresses of 0 in a section of a module belong to code that the linker left out. No code is at 0, where the
+/// code section has its number of functions, but the root of a unit has 0 as the base of its ranges.
+#[derive(Debug, Clone, Copy)]
+enum Zeros<'a> {
+    Kept,
+    Dead,
+    /// Those at these offsets in the section.
+    DeadAt(&'a BTreeSet<usize>),
+}
+
+impl gimli::Relocate for Zeros<'_> {
+    fn relocate_address(&self, offset: usize, value: u64) -> gimli::Result<u64> {
+        let dead = value == 0
+            && match self {
+                Self::Kept => false,
+                Self::Dead => true,
+                Self::DeadAt(offsets) => offsets.contains(&offset),
+            };
+        // The address that DWARF has for code that is not there.
+        Ok(if dead { u64::MAX } else { value })
+    }
+
+    fn relocate_offset(&self, _: usize, value: usize) -> gimli::Result<usize> {
+        Ok(value)
+    }
+}
+
+/// Where `.debug_info` has 0 as the start of a function or of an inlined one.
+fn dead_entries(dwarf: &gimli::Dwarf<Reader<'_>>) -> Result<BTreeSet<usize>, LoadError> {
+    let mut dead = BTreeSet::new();
+    let mut units = dwarf.units();
+    while let Some(header) = units.next().map_err(damaged)? {
+        let start = header.debug_info_offset();
+        let (Some(start), Ok(unit)) = (start, dwarf.unit(header)) else {
+            continue;
+        };
+        let mut entries = unit.header.entries_raw(&unit.abbreviations, None).map_err(damaged)?;
+        while !entries.is_empty() {
+            let Some(abbreviation) = entries.read_abbreviation().map_err(damaged)? else {
+                continue;
+            };
+            let is_code = matches!(abbreviation.tag(), gimli::DW_TAG_subprogram | gimli::DW_TAG_inlined_subroutine);
+            for &spec in abbreviation.attributes() {
+                let offset = entries.next_offset().0;
+                let attribute = entries.read_attribute(spec).map_err(damaged)?;
+                if is_code
+                    && spec.name() == gimli::DW_AT_low_pc
+                    && spec.form() == gimli::DW_FORM_addr
+                    && matches!(attribute.raw_value(), gimli::AttributeValue::Addr(0))
+                {
+                    dead.insert(start.0.saturating_add(offset));
+                }
+            }
+        }
+    }
+    Ok(dead)
+}
+
+/// The lines of `functions`, whose addresses are those of `dwarf` plus `code`.
+fn resolve<R: gimli::Reader>(dwarf: gimli::Dwarf<R>, functions: &[Function], code: u64) -> Result<Lines, LoadError> {
+    let cuts: BTreeSet<u64> = cuts(&dwarf)?.into_iter().filter_map(|cut| cut.checked_add(code)).collect();
     let context = addr2line::Context::from_dwarf(dwarf).map_err(damaged)?;
 
     let mut files = Table::default();
-    let mut functions = Table::default();
-    let ranges = ranges(&image.functions, &cuts, |address| frames(&context, address, &mut files, &mut functions))?;
-    Ok(Lines { ranges, files: files.names, functions: functions.names })
+    let mut names = Table::default();
+    let ranges = ranges(functions, &cuts, |address| match address.checked_sub(code) {
+        Some(address) => frames(&context, address, &mut files, &mut names),
+        None => Ok(Vec::new()),
+    })?;
+    Ok(Lines { ranges, files: files.names, functions: names.names })
 }
 
 fn damaged<E>(_: E) -> LoadError {
@@ -144,7 +241,7 @@ fn patch(bytes: &mut [u8], offset: u64, bits: u8, implicit_addend: bool, value: 
 }
 
 /// Every address at which the line or the chain of inlined functions can change.
-fn cuts(dwarf: &gimli::Dwarf<Reader<'_>>) -> Result<BTreeSet<u64>, LoadError> {
+fn cuts<R: gimli::Reader>(dwarf: &gimli::Dwarf<R>) -> Result<BTreeSet<u64>, LoadError> {
     let mut cuts = BTreeSet::new();
     let mut units = dwarf.units();
     while let Some(header) = units.next().map_err(damaged)? {
@@ -186,8 +283,8 @@ fn cuts(dwarf: &gimli::Dwarf<Reader<'_>>) -> Result<BTreeSet<u64>, LoadError> {
 }
 
 /// Innermost first. Empty when no line table covers the address.
-fn frames(
-    context: &addr2line::Context<Reader<'_>>,
+fn frames<R: gimli::Reader>(
+    context: &addr2line::Context<R>,
     address: u64,
     files: &mut Table,
     functions: &mut Table,
@@ -378,6 +475,92 @@ mod tests {
                 piece(0x1_000c, 0x1_0010, vec![at(11, 0)]),
             ]
         );
+    }
+
+    /// A module with one function of 16 bytes, at 3 in the code section and at 23 in the file: lines 10 and 11 of
+    /// `a.rs`, with `inner` inlined at line 7. The linker left out another one, which its DWARF still has at 0.
+    fn module() -> Vec<u8> {
+        let abbreviations = vec![
+            // Compile unit: stmt_list, low_pc, high_pc.
+            1, 0x11, 1, 0x10, 0x17, 0x11, 0x01, 0x12, 0x06, 0, 0, //
+            // Subprogram: name, low_pc, high_pc.
+            2, 0x2e, 1, 0x03, 0x08, 0x11, 0x01, 0x12, 0x06, 0, 0, //
+            // Inlined subroutine: name, low_pc, high_pc, call_file, call_line.
+            3, 0x1d, 1, 0x03, 0x08, 0x11, 0x01, 0x12, 0x06, 0x58, 0x0b, 0x59, 0x0b, 0, 0, //
+            0,
+        ];
+
+        // Version 4, abbreviations at 0, addresses of 4 bytes. The length is filled in below.
+        let mut info = vec![0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 4];
+        let entry = |info: &mut Vec<u8>, name: &[u8], low: u32, size: u32| {
+            info.extend(name);
+            info.extend(low.to_le_bytes());
+            info.extend(size.to_le_bytes());
+        };
+        entry(&mut info, &[1, 0, 0, 0, 0], 0, 19);
+        entry(&mut info, b"\x02dead\0", 0, 16);
+        info.push(0);
+        entry(&mut info, b"\x02outer\0", 3, 16);
+        entry(&mut info, b"\x03inner\0", 7, 8);
+        info.extend([1, 7, 0, 0, 0]);
+        let length = info.len() as u32 - 4;
+        info[..4].copy_from_slice(&length.to_le_bytes());
+
+        let header = [
+            1, 1, 1, 0xfb, 14, 13, // Lengths of the standard opcodes.
+            0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, // No directories, one file.
+            0, b'a', b'.', b'r', b's', 0, 0, 0, 0, 0,
+        ];
+        let program = [
+            // Line 99 for 16 bytes at 0.
+            0, 5, 2, 0, 0, 0, 0, 3, 0xe2, 0, 1, 2, 16, 0, 1, 1, //
+            // Lines 10, 20 and 11 at 3, 7 and 15; the end at 19.
+            0, 5, 2, 3, 0, 0, 0, 3, 9, 1, 2, 4, 3, 10, 1, 2, 8, 3, 0x77, 1, 2, 4, 0, 1, 1,
+        ];
+        let mut line = Vec::new();
+        line.extend((2 + 4 + header.len() as u32 + program.len() as u32).to_le_bytes());
+        line.extend(4u16.to_le_bytes());
+        line.extend((header.len() as u32).to_le_bytes());
+        line.extend(header);
+        line.extend(program);
+
+        let mut code = vec![1, 17, 0];
+        code.extend([1; 15]);
+        code.push(0x0b);
+
+        let mut file = b"\0asm\x01\0\0\0".to_vec();
+        let mut section = |id: u8, content: &[u8]| {
+            file.push(id);
+            // Every length here fits in one byte of LEB128.
+            file.push(u8::try_from(content.len()).ok().filter(|&length| length < 128).unwrap());
+            file.extend(content);
+        };
+        section(1, &[1, 0x60, 0, 0]);
+        section(3, &[1, 0]);
+        section(10, &code);
+        for (name, data) in [(".debug_abbrev", abbreviations), (".debug_info", info), (".debug_line", line)] {
+            let mut content = vec![name.len() as u8];
+            content.extend(name.as_bytes());
+            content.extend(data);
+            section(0, &content);
+        }
+        file
+    }
+
+    #[test]
+    fn a_module_gives_lines_at_offsets_in_the_file_and_nothing_of_dead_code() {
+        let bytes = module();
+        let image = super::super::load(&bytes, None).unwrap();
+        let found = wasm_lines(&bytes, &image).unwrap();
+        assert_eq!(found.files, ["a.rs"]);
+        assert_eq!(found.functions, ["outer", "inner"]);
+        let at = |line, function| Frame { file: Some(0), line, function: Some(function) };
+        let piece = |address, end, frames| LineRange { address, end, frames };
+        assert_eq!(
+            found.ranges,
+            [piece(23, 27, vec![at(10, 0)]), piece(27, 35, vec![at(20, 1), at(7, 0)]), piece(35, 39, vec![at(11, 0)]),]
+        );
+        assert_eq!(wasm_lines(&bytes[..bytes.len() - 1], &image), Err(LoadError::Damaged("debug information")));
     }
 
     #[test]

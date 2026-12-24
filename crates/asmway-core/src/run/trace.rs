@@ -254,6 +254,7 @@ mod tests {
             step: None,
             frame_address: None,
             sp_change: 0,
+            kind: 0,
         };
         Insn { address, len, flow, facts }
     }

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::model::{Flow, Function, FunctionPair, Image, Mem, PairedBy};
-use crate::{names, x86};
+use crate::{isa, names};
 
 /// Shorter functions are alike by chance.
 const MIN_INSNS: usize = 6;
@@ -75,7 +75,7 @@ fn name_key(function: &Function) -> Option<String> {
 
 /// The instructions without what moves when code or data moves: addresses and branch targets.
 fn code_key(image: &Image, function: &Function) -> Option<String> {
-    let insns = x86::decode(image, function);
+    let insns = isa::decode(image, function);
     if insns.len() < MIN_INSNS {
         return None;
     }

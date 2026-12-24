@@ -1,0 +1,277 @@
+//! One instruction as text.
+
+use std::collections::BTreeMap;
+
+use yaxpeax_arch::{Decoder, U8Reader};
+use yaxpeax_arm::armv8::a64::{InstDecoder, Instruction, Opcode, Operand};
+
+use crate::model::{Function, Image, Insn, Reg};
+use crate::names::display;
+use crate::values::Holder;
+
+/// How many instructions back the `adrp` of a low part is looked for. Compilers put other work between the two.
+const PAGE_REACH: usize = 16;
+
+/// See `isa::text`.
+pub fn text(image: &Image, function: &Function, insn: &Insn, labels: &BTreeMap<u64, String>) -> String {
+    let Some(instruction) = decoded(image, insn.address) else {
+        return raw(image.read(insn.address, usize::from(insn.len)).unwrap_or_default());
+    };
+    if let Some(line) = with_low_part(image, function, labels, insn.address, &instruction) {
+        return line;
+    }
+    let mut line = decimal(&instruction.to_string());
+    for operand in instruction.operands {
+        let Operand::PCOffset(offset) = operand else { continue };
+        let name = |address: u64| name_of(image, function, labels, address);
+        let target = insn.address.wrapping_add_signed(offset);
+        let shown = match instruction.opcode {
+            // The page is where the data lies in this build, and no one symbol's.
+            Opcode::ADRP => "[data]".to_owned(),
+            Opcode::ADR => {
+                name(target).unwrap_or_else(|| format!("[{}]", segment_kind(image, target).unwrap_or("data")))
+            }
+            Opcode::LDR | Opcode::LDRSW | Opcode::PRFM => {
+                let inner = name(target).unwrap_or_else(|| segment_kind(image, target).unwrap_or("data").to_owned());
+                format!("[{inner}]")
+            }
+            _ => name(target).unwrap_or_else(|| "[code]".to_owned()),
+        };
+        line = line.replacen(&operand.to_string(), &shown, 1);
+    }
+    line
+}
+
+/// The instruction at the address. `None`: the bytes are no instruction, or there are too few.
+pub(super) fn decoded(image: &Image, address: u64) -> Option<Instruction> {
+    let bytes = image.read(address, 4)?;
+    InstDecoder::default().decode(&mut U8Reader::new(bytes)).ok()
+}
+
+fn raw(bytes: &[u8]) -> String {
+    if let Ok(word) = <[u8; 4]>::try_from(bytes) {
+        return format!(".word 0x{:08x}", u32::from_le_bytes(word));
+    }
+    let bytes: Vec<String> = bytes.iter().map(|byte| format!("0x{byte:02x}")).collect();
+    format!(".byte {}", bytes.join(", "))
+}
+
+/// Writes the immediates below 10 in decimal, as the other instruction sets do.
+pub(super) fn decimal(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some((before, after)) = rest.split_once("0x") {
+        out.push_str(before);
+        let len = after.bytes().take_while(u8::is_ascii_hexdigit).count();
+        let (number, tail) = after.split_at_checked(len).unwrap_or((after, ""));
+        let immediate = before.ends_with('#') || before.ends_with("#-");
+        if !(immediate && number.len() == 1 && number.bytes().all(|digit| digit.is_ascii_digit())) {
+            out.push_str("0x");
+        }
+        out.push_str(number);
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// An `add`, a load or a store whose base register holds the page of an `adrp`: its offset is the low part of an address,
+/// which is another number in another build.
+fn with_low_part(
+    image: &Image,
+    function: &Function,
+    labels: &BTreeMap<u64, String>,
+    address: u64,
+    instruction: &Instruction,
+) -> Option<String> {
+    let target = |register: u16, offset: u64| {
+        let page = page_in(image, function, labels, address, register)?;
+        Some(page.wrapping_add(offset))
+    };
+    let inner = |target: u64| name_of(image, function, labels, target);
+    let [first, second, third, _] = instruction.operands;
+    if instruction.opcode == Opcode::ADD
+        && let (Operand::RegisterOrSP(_, base), Operand::Immediate(offset)) = (second, third)
+    {
+        let target = target(base, u64::from(offset))?;
+        let shown = inner(target).unwrap_or_else(|| format!("[{}]", segment_kind(image, target).unwrap_or("data")));
+        return Some(format!("add {first}, {second}, {shown}"));
+    }
+    instruction.operands.into_iter().find_map(|operand| {
+        let Operand::RegPreIndex(base, offset, false) = operand else { return None };
+        let target = target(base, u64::try_from(offset).ok()?)?;
+        let shown = inner(target).unwrap_or_else(|| segment_kind(image, target).unwrap_or("data").to_owned());
+        let line = decimal(&instruction.to_string());
+        Some(line.replacen(&decimal(&operand.to_string()), &format!("[x{base}, {shown}]"), 1))
+    })
+}
+
+/// The page that an `adrp` of the same block put into the register, when nothing wrote the register since.
+fn page_in(
+    image: &Image,
+    function: &Function,
+    labels: &BTreeMap<u64, String>,
+    address: u64,
+    register: u16,
+) -> Option<u64> {
+    // As a base, 31 is the stack pointer.
+    if register == 31 {
+        return None;
+    }
+    let mut at = address;
+    for _ in 0..PAGE_REACH {
+        // A label starts a block.
+        if labels.contains_key(&at) {
+            return None;
+        }
+        at = at.checked_sub(4).filter(|&at| at >= function.address)?;
+        let before = decoded(image, at)?;
+        if before.opcode == Opcode::ADRP
+            && let [Operand::Register(_, written), Operand::PCOffset(offset), ..] = before.operands
+            && written == register
+        {
+            return Some((at & !0xfff).wrapping_add_signed(offset));
+        }
+        if ends_block(before.opcode) || may_write(&before, register) {
+            return None;
+        }
+    }
+    None
+}
+
+fn ends_block(opcode: Opcode) -> bool {
+    matches!(
+        opcode,
+        Opcode::B
+            | Opcode::BL
+            | Opcode::BR
+            | Opcode::BLR
+            | Opcode::RET
+            | Opcode::CBZ
+            | Opcode::CBNZ
+            | Opcode::TBZ
+            | Opcode::TBNZ
+            | Opcode::Bcc(_)
+            | Opcode::BCcc(_)
+    )
+}
+
+/// Errs towards yes: a store counts its first register too.
+fn may_write(instruction: &Instruction, register: u16) -> bool {
+    let is =
+        |operand: Operand| matches!(operand, Operand::Register(_, n) | Operand::RegisterOrSP(_, n) if n == register);
+    let [first, second, ..] = instruction.operands;
+    let pair = matches!(instruction.opcode, Opcode::LDP | Opcode::LDPSW | Opcode::LDNP | Opcode::LDXP | Opcode::LDAXP);
+    let written_back = instruction.operands.into_iter().any(
+        |operand| matches!(operand, Operand::RegPreIndex(n, _, true) | Operand::RegPostIndex(n, _) if n == register),
+    );
+    is(first) || (pair && is(second)) || written_back
+}
+
+fn name_of(image: &Image, function: &Function, labels: &BTreeMap<u64, String>, address: u64) -> Option<String> {
+    if let Some(label) = labels.get(&address) {
+        return Some(label.clone());
+    }
+    // A symbol in the middle of the function is a label of this build only.
+    let offset = address.wrapping_sub(function.address);
+    if offset > 0 && offset < function.size {
+        return None;
+    }
+    image.name_at(address).map(display)
+}
+
+/// `code` or `data`, after the segment that the address is in.
+fn segment_kind(image: &Image, address: u64) -> Option<&'static str> {
+    let segment = image.segments.iter().find(|segment| {
+        address.checked_sub(segment.address).is_some_and(|offset| offset < segment.bytes.len() as u64)
+    })?;
+    Some(if segment.executable { "code" } else { "data" })
+}
+
+/// See `isa::register`.
+pub fn register(holder: Holder, packed: u8) -> String {
+    // A vector register is named `v` at every width: the arrangement in the instruction says the rest.
+    let _ = packed;
+    match holder {
+        Holder::General(Reg::SP) => "sp".to_owned(),
+        Holder::General(reg) => format!("x{}", super::facts::number(reg)),
+        Holder::Vector(number) => format!("v{number}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Class, Facts, Flow, Segment};
+
+    /// The last of `words`, which start at 0x1000, with 32 bytes of data at 0x2000.
+    fn line(words: &[u32], names: &[(u64, &str)], labels: &[(u64, &str)]) -> String {
+        let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let segment =
+            |address, bytes: &[u8], executable| Segment { address, bytes: bytes.to_vec(), executable, writable: false };
+        let size = code.len() as u64;
+        let image = Image {
+            segments: vec![segment(0x1000, &code, true), segment(0x2000, &[0; 32], false)],
+            names: names.iter().map(|&(address, name)| (address, name.to_owned())).collect(),
+            ..Image::default()
+        };
+        let function = Function { address: 0x1000, size, name: None };
+        let labels = labels.iter().map(|&(address, label)| (address, label.to_owned())).collect();
+        let insn = Insn { address: 0x1000 + size - 4, len: 4, flow: Flow::Next, facts: Facts::nothing(Class::Other) };
+        text(&image, &function, &insn, &labels)
+    }
+
+    #[test]
+    fn operands_and_numbers() {
+        assert_eq!(line(&[0xB869_79F0], &[], &[]), "ldr w16, [x15, x9, lsl #2]");
+        assert_eq!(line(&[0x9100_0529], &[], &[]), "add x9, x9, #1");
+        assert_eq!(line(&[0xF100_60DF], &[], &[]), "cmp x6, #0x18");
+        assert_eq!(line(&[0xA9BF_4FF4], &[], &[]), "stp x20, x19, [sp, #-0x10]!");
+        assert_eq!(line(&[0xD65F_03C0], &[], &[]), "ret");
+    }
+
+    #[test]
+    fn targets_are_names() {
+        // bl to 0x2000
+        assert_eq!(line(&[0x9400_0400], &[(0x2000, "memcpy")], &[]), "bl memcpy");
+        assert_eq!(line(&[0x9400_0400], &[], &[]), "bl [code]");
+        // b.ne to itself
+        assert_eq!(line(&[0x5400_0001], &[], &[(0x1000, "b3")]), "b.ne b3");
+        assert_eq!(line(&[0x5400_0001], &[], &[]), "b.ne [code]");
+    }
+
+    #[test]
+    fn a_page_and_its_low_part() {
+        // adrp x8, 0x2000
+        let adrp = 0xB000_0008;
+        assert_eq!(line(&[adrp], &[(0x2000, "table")], &[]), "adrp x8, [data]");
+        // add x8, x8, #0x10
+        assert_eq!(line(&[adrp, 0x9100_4108], &[], &[]), "add x8, x8, [data]");
+        assert_eq!(line(&[adrp, 0x9100_4108], &[(0x2010, "table")], &[]), "add x8, x8, table");
+        // ldr x9, [x8, #8] and ldr x9, [x8]
+        assert_eq!(line(&[adrp, 0xF940_0509], &[(0x2008, "table")], &[]), "ldr x9, [x8, table]");
+        assert_eq!(line(&[adrp, 0xF940_0109], &[], &[]), "ldr x9, [x8, data]");
+    }
+
+    #[test]
+    fn an_offset_from_no_page_stays() {
+        let adrp = 0xB000_0008;
+        assert_eq!(line(&[0xF940_0509], &[], &[]), "ldr x9, [x8, #8]");
+        // x8 is written in between.
+        assert_eq!(line(&[adrp, 0x9100_4108, 0xF940_0509], &[], &[]), "ldr x9, [x8, #8]");
+        // Another block.
+        assert_eq!(line(&[adrp, 0xF940_0509], &[], &[(0x1004, "b1")]), "ldr x9, [x8, #8]");
+    }
+
+    #[test]
+    fn bytes_that_are_no_instruction() {
+        assert_eq!(line(&[0xFFFF_FFFF], &[], &[]), ".word 0xffffffff");
+        assert_eq!(raw(&[1, 2]), ".byte 0x01, 0x02");
+    }
+
+    #[test]
+    fn small_immediates_are_decimal() {
+        assert_eq!(decimal("#0x9, #-0x8, #0xa, #0x10, s0x1"), "#9, #-8, #0xa, #0x10, s0x1");
+        assert_eq!(decimal("0x"), "0x");
+    }
+}

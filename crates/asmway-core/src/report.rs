@@ -80,6 +80,9 @@ pub fn line(finding: &Finding) -> String {
         Change::Spill => format!("{amount} spill load{s} or store{s}"),
         Change::FixedStore => format!("{amount} store{s} to a fixed address"),
         Change::EarlyExit => format!("{amount} early exit{s}"),
+        Change::Branch => format!("{amount} branch{}", if s.is_empty() { "" } else { "es" }),
+        Change::Shuffle => format!("{amount} shuffle{s}"),
+        Change::FixedLoad => format!("{amount} load{s} from a fixed address"),
         Change::Vector => format!("{amount}-byte vectors"),
         Change::Unrolled => format!("unrolled by {amount}"),
         Change::Loops => format!("{amount} loop{s}"),
@@ -338,6 +341,9 @@ fn row(finding: &Finding, reason: Option<&Reason>) -> Row {
         Change::Spill => ("spill", None, None),
         Change::FixedStore => ("fixed_store", None, None),
         Change::EarlyExit => ("early_exit", None, None),
+        Change::Branch => ("branch", None, None),
+        Change::Shuffle => ("shuffle", None, None),
+        Change::FixedLoad => ("fixed_load", None, None),
         Change::Vector => ("vector_bytes", None, None),
         Change::Unrolled => ("unrolled", None, None),
         Change::Loops => ("loops", None, None),
@@ -421,6 +427,10 @@ mod tests {
         assert_eq!(l(Change::Unrolled, Place::Main, 8, 1), "- unrolled by 8 in the main loop");
         assert_eq!(l(Change::Vector, Place::Main, 16, 32), "~ 16 -> 32-byte vectors in the main loop");
         assert_eq!(l(Change::Loops, Place::Main, 1, 2), "~ 1 -> 2 loops");
+        assert_eq!(l(Change::Branch, Place::Main, 2, 0), "- 2 branches in the main loop");
+        assert_eq!(l(Change::Branch, Place::Main, 0, 1), "+ 1 branch in the main loop");
+        assert_eq!(l(Change::Shuffle, Place::Main, 17, 0), "- 17 shuffles in the main loop");
+        assert_eq!(l(Change::FixedLoad, Place::Rest, 1, 0), "- 1 load from a fixed address in the loop for the rest");
         assert_eq!(
             l(Change::Call(None), Place::Outside, 0, 2),
             "+ 2 calls to a function without a name outside the loops"

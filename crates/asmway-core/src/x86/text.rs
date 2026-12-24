@@ -8,6 +8,7 @@ use iced_x86::{
 
 use crate::model::{Function, Image, Insn};
 use crate::names::display;
+use crate::values::Holder;
 
 /// Below this, a displacement without a base register is taken to be a number, also where a segment starts at 0.
 const LOWEST_ADDRESS: u64 = 0x1000;
@@ -112,6 +113,27 @@ fn memory_address(image: &Image, instruction: &Instruction) -> Option<u64> {
     let address = instruction.memory_displacement64();
     let known = image.name_at(address).is_some() || segment_kind(image, address).is_some();
     (fixed && address >= LOWEST_ADDRESS && known).then_some(address)
+}
+
+/// `packed` picks the width of a vector register.
+pub fn register(holder: Holder, packed: u8) -> String {
+    match holder {
+        Holder::General(reg) => {
+            const NAMES: [&str; 16] = [
+                "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
+                "r15",
+            ];
+            NAMES.get(usize::from(reg.0)).map_or_else(|| format!("r{}", reg.0), |name| (*name).to_owned())
+        }
+        Holder::Vector(number) => {
+            let width = match packed {
+                64 => 'z',
+                32 => 'y',
+                _ => 'x',
+            };
+            format!("{width}mm{number}")
+        }
+    }
 }
 
 #[cfg(test)]

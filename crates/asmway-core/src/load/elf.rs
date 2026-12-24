@@ -7,8 +7,8 @@ use object::{
     RelocationTarget, SectionFlags, SymbolKind, elf,
 };
 
-use super::{Known, LoadError};
-use crate::model::{Image, Segment};
+use super::{Known, LoadError, a64_stubs};
+use crate::model::{Arch, Image, Segment};
 
 /// A section header can claim any size for memory that the file does not hold.
 const ZERO_LIMIT: usize = 64 << 20;
@@ -21,9 +21,11 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
     if !matches!(object.kind(), ObjectKind::Executable | ObjectKind::Dynamic) {
         return Err(LoadError::Format);
     }
-    if object.architecture() != Architecture::X86_64 {
-        return Err(LoadError::Machine);
-    }
+    let arch = match object.architecture() {
+        Architecture::X86_64 => Arch::X86_64,
+        Architecture::Aarch64 => Arch::Aarch64,
+        _ => return Err(LoadError::Machine),
+    };
 
     // One limit for all, as many headers can name the same bytes of the file.
     let segments = segments(&object, file.len().saturating_add(ZERO_LIMIT))?;
@@ -36,11 +38,17 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
             names.entry(known.address).or_insert_with(|| name.clone());
         }
     }
-    let slots = import_slots(&object);
+    let slots = import_slots(&object, arch);
     for section in object.sections() {
         if matches!(section.name_bytes(), Ok(b".plt" | b".plt.sec" | b".plt.got")) {
             let code = section.data().map_err(|_| LoadError::Damaged("ELF section"))?;
-            name_stubs(section.address(), code, &slots, &mut names);
+            if arch == Arch::Aarch64 {
+                for (address, name) in a64_stubs(section.address(), code, &slots) {
+                    names.entry(address).or_insert(name);
+                }
+            } else {
+                name_stubs(section.address(), code, &slots, &mut names);
+            }
         }
     }
     for (slot, name) in slots {
@@ -50,7 +58,7 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
     let entry = Some(object.entry()).filter(|&address| address != 0);
     let entry = entry.map(|address| Known { address, size: None, name: None }).into_iter().collect();
     let functions = super::functions(&segments, &[symbols, dynamic, entry]);
-    Ok(Image { base: object.relative_address_base(), segments, functions, names })
+    Ok(Image { arch, base: object.relative_address_base(), segments, functions, names, ..Image::default() })
 }
 
 /// The allocated sections, not the program headers: those do not tell code from read-only data next to it.
@@ -107,7 +115,12 @@ fn functions_of<'data, S: ObjectSymbol<'data>>(symbols: impl Iterator<Item = S>)
 }
 
 /// The GOT slots that the dynamic linker fills, each with the name of what it puts there.
-fn import_slots(object: &object::File<'_>) -> BTreeMap<u64, String> {
+fn import_slots(object: &object::File<'_>, arch: Arch) -> BTreeMap<u64, String> {
+    let filled = if arch == Arch::Aarch64 {
+        [elf::R_AARCH64_GLOB_DAT, elf::R_AARCH64_JUMP_SLOT]
+    } else {
+        [elf::R_X86_64_GLOB_DAT, elf::R_X86_64_JUMP_SLOT]
+    };
     let (Some(table), Some(relocations)) = (object.dynamic_symbol_table(), object.dynamic_relocations()) else {
         return BTreeMap::new();
     };
@@ -116,7 +129,7 @@ fn import_slots(object: &object::File<'_>) -> BTreeMap<u64, String> {
             let RelocationFlags::Elf { r_type } = relocation.flags() else {
                 return None;
             };
-            if r_type != elf::R_X86_64_GLOB_DAT && r_type != elf::R_X86_64_JUMP_SLOT {
+            if !filled.contains(&r_type) {
                 return None;
             }
             let RelocationTarget::Symbol(index) = relocation.target() else {
@@ -293,8 +306,42 @@ pub(super) mod tests {
     fn what_is_not_read() {
         assert_eq!(load(b"MZ"), Err(LoadError::Format));
         assert!(matches!(load(b"\x7fELF\x02\x01\x01"), Err(LoadError::Damaged(_))));
-        assert_eq!(load(&library(183)), Err(LoadError::Machine));
+        // RISC-V.
+        assert_eq!(load(&library(243)), Err(LoadError::Machine));
         assert_eq!(load(&file(1, 62, 0, &[])), Err(LoadError::Format));
+    }
+
+    #[test]
+    fn aarch64_plt_stubs() {
+        // bti c; adrp x16; ldr x17, [x16]; add x16, x16, #0; br x17, then the slot 8 further without bti and add.
+        let plt = [
+            0xd503_245f_u32,
+            0xb000_0010,
+            0xf940_0211,
+            0x9100_0210,
+            0xd61f_0220,
+            0xb000_0010,
+            0xf940_0611,
+            0xd61f_0220,
+        ];
+        let plt = plt.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let (dynsym, dynstr) = symbols(&[("puts", 0x12, 0, 0, 0), ("free", 0x12, 0, 0, 0)]);
+        let bytes = file(
+            3,
+            183,
+            0,
+            &[
+                section(".plt", PROGBITS, 6, 0x2000, plt, 0),
+                section(".got", PROGBITS, 3, 0x3000, vec![0; 16], 0),
+                section(".dynsym", DYNSYM, 2, 0x5000, dynsym, 4),
+                section(".dynstr", STRTAB, 2, 0x6000, dynstr, 0),
+                section(".rela.plt", RELA, 2, 0x7000, rela(&[(0x3000, 1026, 1, 0), (0x3008, 1025, 2, 0)]), 3),
+            ],
+        );
+        let image = load(&bytes).unwrap();
+        assert_eq!(image.arch, Arch::Aarch64);
+        let names: Vec<(u64, &str)> = image.names.iter().map(|(&a, n)| (a, n.as_str())).collect();
+        assert_eq!(names, [(0x2000, "puts"), (0x2014, "free"), (0x3000, "puts"), (0x3008, "free")]);
     }
 
     #[test]

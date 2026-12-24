@@ -16,8 +16,8 @@ pub(crate) fn open(path: &str) -> Result<Build, String> {
     let path = Path::new(path);
     let shown = path.display();
     let explain = |e| match e {
-        LoadError::Format => format!("{shown}: not a PE, COFF or ELF file"),
-        LoadError::Machine => format!("{shown}: not x86-64"),
+        LoadError::Format => format!("{shown}: not a PE, COFF, ELF or WebAssembly file"),
+        LoadError::Machine => format!("{shown}: not x86-64 or AArch64"),
         LoadError::Damaged(what) => format!("{shown}: damaged {what}"),
         LoadError::OtherBuild => format!("{shown}: is of another build"),
     };

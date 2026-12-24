@@ -33,18 +33,21 @@ fn sort_findings(diff: &mut FunctionDiff) {
 
 fn key(finding: &Finding) -> Key {
     // WHY: causes before what follows from them. A call, a check and a division cost many cycles in each turn and
-    // keep a loop from being vectorized; vectors are the throughput of the loop; spills, stores and exits cost
-    // less in a turn; unrolling and the number of loops mostly follow from the rest.
+    // keep a loop from being vectorized; vectors are the throughput of the loop; a branch that depends on the data
+    // costs a misprediction each time the guess is wrong; spills, stores and exits cost less in a turn, loads from a
+    // fixed address and shuffles little; unrolling and the number of loops mostly follow from the rest.
     let change = match finding.change {
         Change::Call(_) => 0,
         Change::Check(_) => 1,
         Change::Division => 2,
         Change::Vector => 3,
-        Change::Spill => 4,
-        Change::FixedStore => 5,
-        Change::EarlyExit => 6,
-        Change::Unrolled => 7,
-        Change::Loops => 8,
+        Change::Branch => 4,
+        Change::Spill => 5,
+        Change::FixedStore => 6,
+        Change::EarlyExit => 7,
+        Change::Shuffle | Change::FixedLoad => 8,
+        Change::Unrolled => 9,
+        Change::Loops => 10,
     };
     (
         finding.place,
@@ -88,6 +91,10 @@ mod tests {
             f(Change::Check(CheckKind::Slice), Place::Main, 0, 1, read),
             f(Change::Check(CheckKind::Unwrap), Place::Main, 9, 0, Basis::Inferred),
             f(Change::Vector, Place::Main, 0, 32, read),
+            f(Change::Branch, Place::Main, 2, 0, read),
+            f(Change::Spill, Place::Main, 9, 0, Basis::Inferred),
+            f(Change::FixedLoad, Place::Main, 2, 0, read),
+            f(Change::Shuffle, Place::Main, 1, 0, read),
             f(Change::Loops, Place::Main, 1, 2, read),
             f(Change::Call(None), Place::Rest, 1, 0, read),
             f(Change::Call(None), Place::Outside, 5, 0, read),

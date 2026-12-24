@@ -348,6 +348,7 @@ mod tests {
             vectors_read: VecSet::default(),
             vectors_written: VecSet::default(),
             sp_change: 0,
+            kind: 0,
         };
         let insns =
             addresses.iter().map(|&address| Insn { address, len: 1, flow: Flow::Next, facts: facts.clone() }).collect();

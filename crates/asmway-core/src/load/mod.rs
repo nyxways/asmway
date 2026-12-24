@@ -1,11 +1,13 @@
 //! From the bytes of a file to an `Image`.
 
+mod coff_lines;
 mod dwarf;
 mod elf;
 mod object_file;
 mod pdb;
 mod pdb_lines;
 mod pe;
+mod wasm;
 
 use std::collections::BTreeMap;
 
@@ -15,7 +17,7 @@ use crate::model::{Function, Image, Lines, Segment};
 pub enum LoadError {
     /// Not a format that is read here.
     Format,
-    /// Another instruction set than x86-64.
+    /// An instruction set that is not read here.
     Machine,
     /// Cut off or wrong inside. What was being read.
     Damaged(&'static str),
@@ -40,6 +42,7 @@ pub fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError> {
         Kind::Pe => pe::load(file, debug),
         Kind::Elf => elf::load(file),
         Kind::Object => object_file::load(file),
+        Kind::Wasm => wasm::load(file),
     }
 }
 
@@ -50,7 +53,9 @@ pub fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError> {
 pub fn lines(file: &[u8], debug: Option<&[u8]>, image: &Image) -> Result<Lines, LoadError> {
     match (kind(file)?, debug) {
         (Kind::Pe, Some(debug)) => pdb_lines::lines(debug, image.base),
-        (Kind::Pe, None) => Ok(Lines::default()),
+        (Kind::Wasm, _) => dwarf::wasm_lines(file, image),
+        (Kind::Pe, _) => Ok(Lines::default()),
+        (Kind::Object, _) if !file.starts_with(b"\x7fELF") => coff_lines::lines(file, image),
         (Kind::Elf | Kind::Object, _) => dwarf::lines(file, image),
     }
 }
@@ -60,18 +65,23 @@ enum Kind {
     Pe,
     Elf,
     Object,
+    Wasm,
 }
 
-const COFF_AMD64: u16 = 0x8664;
-const ELF_AMD64: u16 = 62;
+/// The machines that are read, as COFF and PE number them and as ELF does.
+const COFF_MACHINES: [u16; 2] = [0x8664, 0xaa64];
+const ELF_MACHINES: [u16; 2] = [62, 183];
 
 fn kind(file: &[u8]) -> Result<Kind, LoadError> {
+    if file.starts_with(b"\0asm") {
+        return Ok(Kind::Wasm);
+    }
     if file.starts_with(b"MZ") {
         let header = u32_at(file, 0x3c)
             .and_then(|at| file.get(usize::try_from(at).ok()?..))
             .filter(|header| header.starts_with(b"PE\0\0"))
             .ok_or(LoadError::Format)?;
-        return x86_64(u16_at(header, 4), COFF_AMD64, Kind::Pe, "PE header");
+        return supported(u16_at(header, 4), COFF_MACHINES, Kind::Pe, "PE header");
     }
     if file.starts_with(b"\x7fELF") {
         // Big-endian.
@@ -84,20 +94,20 @@ fn kind(file: &[u8]) -> Result<Kind, LoadError> {
             Some(_) => return Err(LoadError::Format),
             None => return Err(LoadError::Damaged("ELF header")),
         };
-        return x86_64(u16_at(file, 18), ELF_AMD64, kind, "ELF header");
+        return supported(u16_at(file, 18), ELF_MACHINES, kind, "ELF header");
     }
     match u16_at(file, 0) {
-        Some(COFF_AMD64) => Ok(Kind::Object),
-        // i386, ARM, ARM64, ARM64EC.
-        Some(0x014c | 0x01c4 | 0xaa64 | 0xa641) => Err(LoadError::Machine),
-        Some(0) if is_bigobj(file) => x86_64(u16_at(file, 6), COFF_AMD64, Kind::Object, "COFF header"),
+        Some(machine) if COFF_MACHINES.contains(&machine) => Ok(Kind::Object),
+        // i386, ARM, ARM64EC.
+        Some(0x014c | 0x01c4 | 0xa641) => Err(LoadError::Machine),
+        Some(0) if is_bigobj(file) => supported(u16_at(file, 6), COFF_MACHINES, Kind::Object, "COFF header"),
         _ => Err(LoadError::Format),
     }
 }
 
-fn x86_64(machine: Option<u16>, wanted: u16, kind: Kind, what: &'static str) -> Result<Kind, LoadError> {
+fn supported(machine: Option<u16>, wanted: [u16; 2], kind: Kind, what: &'static str) -> Result<Kind, LoadError> {
     match machine {
-        Some(machine) if machine == wanted => Ok(kind),
+        Some(machine) if wanted.contains(&machine) => Ok(kind),
         Some(_) => Err(LoadError::Machine),
         None => Err(LoadError::Damaged(what)),
     }
@@ -115,6 +125,46 @@ fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
 
 fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
     bytes.get(at..)?.first_chunk().map(|b| u32::from_le_bytes(*b))
+}
+
+/// The signed 21-bit immediate of an AArch64 `adr` or `adrp`.
+fn adr_immediate(word: u32) -> i64 {
+    let bits = ((word >> 5) & 0x7_ffff) << 2 | ((word >> 29) & 3);
+    i64::from((bits << 11).cast_signed() >> 11)
+}
+
+/// The stubs of AArch64 code that jump through a slot with a name, each with that name:
+/// `adrp x16, slot; ldr x17, [x16, #low]; br x17`, in ELF with an `add` before the jump and perhaps a `bti c` first.
+/// `address` is that of `code`, a multiple of 4.
+fn a64_stubs(address: u64, code: &[u8], slots: &BTreeMap<u64, String>) -> Vec<(u64, String)> {
+    let words: Vec<u32> = code.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
+    let mut stubs = Vec::new();
+    for (at, window) in words.windows(3).enumerate() {
+        let &[page, load, third] = window else {
+            continue;
+        };
+        let is_adrp = page & 0x9f00_0000 == 0x9000_0000;
+        let is_load = load & 0xffc0_0000 == 0xf940_0000 && (load >> 5) & 31 == page & 31;
+        if !is_adrp || !is_load {
+            continue;
+        }
+        let jump = 0xd61f_0000 | (load & 31) << 5;
+        // ELF also leaves the address of the slot in a register, for the lazy binder.
+        let added = third & 0xffc0_0000 == 0x9100_0000 && words.get(at + 3) == Some(&jump);
+        if third != jump && !added {
+            continue;
+        }
+        let pc = address.wrapping_add(at as u64 * 4);
+        let slot = (pc & !0xfff)
+            .wrapping_add_signed(adr_immediate(page) << 12)
+            .wrapping_add(u64::from((load >> 10) & 0xfff) * 8);
+        let Some(name) = slots.get(&slot) else {
+            continue;
+        };
+        let landing = at.checked_sub(1).and_then(|at| words.get(at)) == Some(&0xd503_245f);
+        stubs.push((if landing { pc.wrapping_sub(4) } else { pc }, name.clone()));
+    }
+    stubs
 }
 
 /// One function for each address that any list knows in an executable segment, sorted. An earlier list wins over a
@@ -206,9 +256,14 @@ mod tests {
         elf[16] = 3;
         assert_eq!(kind(&elf), Ok(Kind::Elf));
         elf[18] = 183;
+        assert_eq!(kind(&elf), Ok(Kind::Elf));
+        // RISC-V.
+        elf[18] = 243;
         assert_eq!(kind(&elf), Err(LoadError::Machine));
         assert_eq!(kind(&elf[..17]), Err(LoadError::Damaged("ELF header")));
         assert_eq!(kind(&[0x64, 0x86]), Ok(Kind::Object));
+        assert_eq!(kind(&[0x64, 0xaa]), Ok(Kind::Object));
+        assert_eq!(kind(&[0x41, 0xa6]), Err(LoadError::Machine));
         assert_eq!(kind(&[0x4c, 0x01]), Err(LoadError::Machine));
 
         let mut bigobj = [0; 56];

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// symbol from outside an address of its own past the last section. No later stage knows relocations.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Image {
+    pub arch: Arch,
     /// Sorted by address, without overlap.
     pub segments: Vec<Segment>,
     /// Sorted by address, one for each address.
@@ -16,6 +17,33 @@ pub struct Image {
     pub base: u64,
     /// Raw symbol names of addresses that code can refer to: functions, imports, symbols from outside.
     pub names: BTreeMap<u64, String>,
+    /// What only a WebAssembly module has.
+    pub wasm: Option<Wasm>,
+}
+
+/// The instruction set of the code.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Arch {
+    #[default]
+    X86_64,
+    Aarch64,
+    Wasm,
+}
+
+/// The declarations that the code of a module refers to by index.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Wasm {
+    /// How many values each type takes and gives.
+    pub types: Vec<Signature>,
+    /// The type and the address of each function, imported ones first, as the index space has them. The code of a
+    /// function is at its offset in the file; an imported one has an address past the end of the file.
+    pub functions: Vec<(usize, u64)>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Signature {
+    pub takes: u32,
+    pub gives: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,8 +79,9 @@ impl Image {
     }
 }
 
-/// A general register by its number in the instruction set: rax 0, rcx 1, rdx 2, rbx 3, rsp 4, rbp 5, rsi 6, rdi 7,
-/// r8 to r15. A part of a register (`eax`, `al`) is the whole one.
+/// A general register by a number below 64. The stack pointer is 4 and the frame pointer 5 in every instruction set.
+/// x86-64: rax 0, rcx 1, rdx 2, rbx 3, rsp 4, rbp 5, rsi 6, rdi 7, r8 to r15. A part of a register (`eax`, `al`) is the
+/// whole one. How the others are numbered is said in their modules, and `isa::register` gives the name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Reg(pub u8);
 
@@ -62,16 +91,16 @@ impl Reg {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RegSet(pub u16);
+pub struct RegSet(pub u64);
 
 impl RegSet {
     #[must_use]
     pub fn has(self, reg: Reg) -> bool {
-        self.0 & (1 << (reg.0 & 15)) != 0
+        self.0 & (1 << (reg.0 & 63)) != 0
     }
 
     pub fn add(&mut self, reg: Reg) {
-        self.0 |= 1 << (reg.0 & 15);
+        self.0 |= 1 << (reg.0 & 63);
     }
 
     #[must_use]
@@ -180,6 +209,28 @@ pub struct Facts {
     pub frame_address: Option<FrameAddress>,
     /// Adds this to the stack pointer: -8 for a push, 8 for a pop. 0 for a call, whose return undoes it.
     pub sp_change: i64,
+    /// Equal for two instructions of one instruction set that do the same operation.
+    pub kind: u16,
+}
+
+impl Facts {
+    /// An instruction of the class that touches nothing.
+    #[must_use]
+    pub fn nothing(class: Class) -> Self {
+        Self {
+            class,
+            packed: 0,
+            mem: None,
+            reads: RegSet::default(),
+            writes: RegSet::default(),
+            vectors_read: VecSet::default(),
+            vectors_written: VecSet::default(),
+            step: None,
+            frame_address: None,
+            sp_change: 0,
+            kind: 0,
+        }
+    }
 }
 
 /// The one memory operand of an instruction. A push, a pop, `lea` and a prefetch have none.
@@ -281,6 +332,17 @@ pub struct Shape {
     pub fixed_stores: Vec<u64>,
     /// Branches out of the loop that are no checks. A loop that ends in one place has 1.
     pub exits: Vec<u64>,
+    /// Conditional branches in a loop that are no check and no exit, and lead neither back to the header nor into an
+    /// inner loop.
+    pub branches: Vec<u64>,
+    /// The most of `branches` that one turn can go through. Compilers write one question twice, once for each way that
+    /// leads to it.
+    pub branches_passed: u32,
+    /// Vector shuffles, inserts and extracts in a loop.
+    pub shuffles: Vec<u64>,
+    /// Loads in a loop whose address is the same in every turn, and which are not from the stack and not of a constant
+    /// that the compiler placed.
+    pub fixed_loads: Vec<u64>,
 }
 
 impl Shape {
@@ -398,6 +460,12 @@ pub enum Change {
     FixedStore,
     /// An exit from the middle of a loop.
     EarlyExit,
+    /// A branch inside a loop that depends on the data and is neither a check nor an exit.
+    Branch,
+    /// Vector shuffles, inserts and extracts.
+    Shuffle,
+    /// A load in a loop whose address is the same in every turn.
+    FixedLoad,
     Vector,
     Unrolled,
     /// The number of source loops.

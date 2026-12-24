@@ -1,8 +1,10 @@
-//! What is known of x86-64. No other module knows an instruction set.
+//! What is known of x86-64.
 
+mod condition;
 mod decode;
 mod facts;
 mod text;
 
+pub use condition::{condition, mnemonic, sets_flags};
 pub use decode::decode;
-pub use text::text;
+pub use text::{register, text};
