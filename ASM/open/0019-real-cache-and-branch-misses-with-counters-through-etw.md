@@ -4,7 +4,6 @@ priority: 4
 kind: feature
 area: run
 parent: #ASM-14
-waits-on: #ASM-15
 ---
 
 ## Why
