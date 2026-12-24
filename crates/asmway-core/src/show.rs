@@ -335,8 +335,17 @@ impl<'a> Printer<'a> {
         if self.detail == Detail::Outline && self.stores(block) > 0 {
             self.out.push(indented(depth, &count(self.stores(block), "store")));
         }
-        for insn in body.cfg.insns_of(block) {
-            let full = self.detail == Detail::Full;
+        let full = self.detail == Detail::Full;
+        let insns = body.cfg.insns_of(block);
+        // The instructions that get a line, in full detail with its text.
+        let shown: Vec<(&Insn, Option<String>)> = if full {
+            let lines = isa::lines(self.image, self.function, insns, &self.addresses).into_iter();
+            let of = |address: u64| insns.binary_search_by_key(&address, |insn| insn.address).ok();
+            lines.filter_map(|(address, line)| Some((insns.get(of(address)?)?, Some(line)))).collect()
+        } else {
+            insns.iter().map(|insn| (insn, None)).collect()
+        };
+        for (insn, said) in shown {
             match insn.flow {
                 Flow::Jump(_) | Flow::Branch(_) | Flow::Return => continue,
                 Flow::Next | Flow::Switch(_) | Flow::Stop if !full => continue,
@@ -359,7 +368,7 @@ impl<'a> Printer<'a> {
                 }
                 Flow::Call(target) if !full => format!("call: {}", self.callee(target)),
                 Flow::LastCall(target) if !full => format!("call: {} (does not return)", self.callee(target)),
-                _ => self.text(insn),
+                _ => said.unwrap_or_else(|| self.text(insn)),
             };
             self.push_at(depth, &line, Some(insn.address));
             if matches!(insn.flow, Flow::TailCall(_)) {
@@ -383,19 +392,15 @@ impl<'a> Printer<'a> {
         let kind = found.map_or("panic", |check| check_word(check.kind));
         let name = found.and_then(|check| check.name.as_deref()).map(names::display);
         let what = name.map_or_else(|| kind.to_owned(), |name| format!("{kind}, {name}"));
-        let line = if self.detail == Detail::Full {
-            let (yes, no) = self.condition(block);
-            let cfg = &self.body.cfg;
-            let jumps_to_panic = cfg.blocks.get(block).is_some_and(|here| {
-                here.next.iter().any(|&next| {
-                    cfg.blocks.get(next).is_some_and(|b| b.never_returns)
-                        && cfg.insns_of(next).first().is_some_and(|i| branch.flow == Flow::Branch(i.address))
-                })
-            });
-            format!("check if {}: {what}", if jumps_to_panic { yes } else { no })
-        } else {
-            format!("check: {what}")
-        };
+        let (yes, no) = self.condition(block);
+        let cfg = &self.body.cfg;
+        let jumps_to_panic = cfg.blocks.get(block).is_some_and(|here| {
+            here.next.iter().any(|&next| {
+                cfg.blocks.get(next).is_some_and(|b| b.never_returns)
+                    && cfg.insns_of(next).first().is_some_and(|i| branch.flow == Flow::Branch(i.address))
+            })
+        });
+        let line = format!("check if {}: {what}", if jumps_to_panic { yes } else { no });
         self.push_at(depth, &line, Some(branch.address));
     }
 
@@ -469,7 +474,7 @@ impl<'a> Printer<'a> {
         self.current = from;
         self.push_at(depth, &line, address);
         if let Some(values) = values {
-            let groups = grouped(values.carried.iter().map(|one| self.carried(one)).collect());
+            let groups = grouped(values.carried.iter().map(|one| self.carried(one, index)).collect());
             if groups.len() > 2 {
                 self.out.push(indented(depth + 1, "carried:"));
                 self.out.extend(groups.iter().map(|group| indented(depth + 2, group)));
@@ -505,6 +510,7 @@ impl<'a> Printer<'a> {
                     continue;
                 }
                 let (place, disp) = self.operand(mem);
+                let place = format!("{} [{place}", count(mem.size.into(), "byte"));
                 if mem.read {
                     loads.add(&place, disp);
                 }
@@ -546,9 +552,10 @@ impl<'a> Printer<'a> {
     }
 
     /// The name of a carried register and what is said of it.
-    fn carried(&self, carried: &Carried) -> (String, String) {
+    fn carried(&self, carried: &Carried, index: usize) -> (String, String) {
+        let start = self.start(carried.holder, index).map(|value| format!(" from {value}")).unwrap_or_default();
         match &carried.turn {
-            Turn::Step(by) => (isa::register(self.image.arch, carried.holder, 0), format!(" {by:+}")),
+            Turn::Step(by) => (isa::register(self.image.arch, carried.holder, 0), format!(" {by:+}{start}")),
             Turn::Chain(chain) => {
                 let insns: Vec<&Insn> = chain.iter().filter_map(|&at| self.body.cfg.insns.get(at)).collect();
                 let packed = insns.iter().map(|insn| insn.facts.packed).max().unwrap_or(0);
@@ -564,13 +571,44 @@ impl<'a> Printer<'a> {
                 let kinds = if kinds.is_empty() { String::new() } else { format!(" ({})", kinds.join(", ")) };
                 let name = isa::register(self.image.arch, carried.holder, packed);
                 let words = if chain.is_empty() {
-                    ": replaced each turn".to_owned()
+                    format!("{start}: replaced each turn")
                 } else {
-                    format!(": {}{how}{kinds}", count(chain.len(), "instruction"))
+                    format!("{start}: {}{how}{kinds}", count(chain.len(), "instruction"))
                 };
                 (name, words)
             }
         }
+    }
+
+    /// The constant that the holder has when the loop starts, whichever way leads there.
+    fn start(&self, holder: Holder, index: usize) -> Option<String> {
+        let cfg = &self.body.cfg;
+        let one = self.body.loops.get(index)?;
+        let first = cfg.blocks.get(one.header)?.first;
+        let within = |at: usize| self.block_of(at).is_some_and(|block| one.blocks.binary_search(&block).is_ok());
+        let mut values = values::origins(cfg, first, holder)
+            .into_iter()
+            .filter(|origin| !origin.is_some_and(within))
+            .map(|origin| self.constant(cfg.insns.get(origin?)?));
+        let value = values.next()??;
+        values.all(|other| other.as_ref() == Some(&value)).then_some(value)
+    }
+
+    /// What the instruction sets a register to, when it reads nothing for it.
+    fn constant(&self, insn: &Insn) -> Option<String> {
+        let facts = &insn.facts;
+        let reads =
+            facts.reads.0 != 0 || facts.vectors_read.0 != 0 || facts.mem.is_some() || facts.frame_address.is_some();
+        if reads || insn.flow != Flow::Next {
+            return None;
+        }
+        let text = self.text(insn);
+        let name = isa::mnemonic(self.image.arch, &text);
+        if name.contains("xor") {
+            return Some("0".to_owned());
+        }
+        let value = text.rsplit(", ").next()?.trim_start_matches('#');
+        (name == "mov" && value.starts_with(|c: char| c == '-' || c.is_ascii_digit())).then(|| value.to_owned())
     }
 
     /// The lines of `why` for what the instruction `at` reads. `level` never passes `WHY_LEVELS`.
@@ -697,7 +735,7 @@ impl Operands {
                     format!("{sign}{}{end}", hex(low))
                 }
             };
-            format!("[{place}{disp}]")
+            format!("{place}{disp}]")
         };
         let mut text = self.list.iter().take(OPERANDS).map(one).collect::<Vec<_>>().join(", ");
         let more = self.list.len().saturating_sub(OPERANDS);
@@ -761,7 +799,7 @@ fn piece(lines: &[String], at: usize) -> Option<usize> {
 /// Single lines are only worth saying once for checks and calls. Labels and jumps to them stay where they are.
 fn may_fold(piece: &[String]) -> bool {
     match piece {
-        [line] => line.trim_start().starts_with("check: ") || line.trim_start().starts_with("call: "),
+        [line] => line.trim_start().starts_with("check ") || line.trim_start().starts_with("call: "),
         _ => !piece.iter().any(|line| {
             let line = line.trim_start();
             let number = line.strip_prefix('b').and_then(|rest| rest.strip_suffix(':'));
@@ -852,15 +890,17 @@ fn check_word(kind: CheckKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use iced_x86::code_asm::{CodeAssembler, dword_ptr, qword_ptr, r8, r10b, r10d, rax, rbx, rcx, rdi, rdx, rsi, rsp};
+    use iced_x86::code_asm::{
+        CodeAssembler, dword_ptr, qword_ptr, r8, r10, r10b, r10d, rax, rbx, rcx, rdi, rdx, rsi, rsp,
+    };
 
     use super::*;
     use crate::model::{Frame, LineRange, Loop, Segment};
 
     #[test]
     fn repeated_checks_are_said_once() {
-        let lines = ["  check: bounds", "  check: bounds", "  leave", "  leave"].map(str::to_owned).to_vec();
-        assert_eq!(folded(lines), ["  check: bounds  (2 times)", "  leave", "  leave"]);
+        let lines = ["  check if a: bounds", "  check if a: bounds", "  leave", "  leave"].map(str::to_owned).to_vec();
+        assert_eq!(folded(lines), ["  check if a: bounds  (2 times)", "  leave", "  leave"]);
     }
 
     fn owned(lines: &[&str]) -> Vec<String> {
@@ -922,7 +962,7 @@ mod tests {
         let text = show(&image, &function, &body, &Lines::default(), Detail::Outline);
         let carried = "    carried:\n      rcx +1\n      rbx: 1 instruction (imul)\n      rsi +8\n";
         assert!(text.contains(carried), "{text}");
-        let memory = "    memory: loads [rdi+rcx*4+0x0..0x20]; stores [rsi+rcx*4]\n";
+        let memory = "    memory: loads 8 bytes [rdi+rcx*4+0x0..0x20]; stores 8 bytes [rsi+rcx*4]\n";
         assert!(text.contains(memory), "{text}");
         let full = show(&image, &function, &body, &Lines::default(), Detail::Full);
         assert!(!full.contains("memory:"), "{full}");
@@ -935,7 +975,27 @@ mod tests {
             operands.add(place, Some(-8));
         }
         operands.add("a", Some(0x10));
-        assert_eq!(operands.text(), "[a-0x8..0x10], [b-0x8], [c-0x8], [d-0x8], [e-0x8], [f-0x8] and 2 more");
+        assert_eq!(operands.text(), "a-0x8..0x10], b-0x8], c-0x8], d-0x8], e-0x8], f-0x8] and 2 more");
+    }
+
+    #[test]
+    fn a_value_that_starts_as_a_constant_says_so() {
+        let (image, function, body) = built(|a| {
+            let mut top = a.create_label();
+            a.xor(rax, rax).unwrap();
+            a.mov(r10d, 7).unwrap();
+            a.set_label(&mut top).unwrap();
+            a.imul_2(rax, r10).unwrap();
+            a.add(r10, 1).unwrap();
+            a.add(rcx, 4).unwrap();
+            a.cmp(rcx, rdx).unwrap();
+            a.jne(top).unwrap();
+            a.ret().unwrap();
+        });
+        let text = show(&image, &function, &body, &Lines::default(), Detail::Outline);
+        for line in ["rax from 0: 1 instruction (imul)", "rcx +4\n", "r10 +1 from 7\n"] {
+            assert!(text.contains(line), "{text}");
+        }
     }
 
     #[test]

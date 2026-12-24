@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{Body, Function, Image, Lines};
 use crate::reasons::{is_users, normal};
-use crate::{chart, describe, diff, names, show};
+use crate::{describe, diff, names, show};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextFile {
@@ -169,9 +169,6 @@ fn page(image: &Image, lines: &Lines, entry: &Entry<'_>, body: &Body, source: &[
     ));
     if !body.loops.is_empty() || body.cfg.insns.len() >= MIN_OUTLINE {
         section(&mut text, "Outline", "text", &show::show(image, function, body, lines, show::Detail::Outline));
-    }
-    if !body.loops.is_empty() {
-        section(&mut text, "Flowchart", "mermaid", &chart::chart(image, function, body));
     }
     section(&mut text, "Code", "asm", &show::show(image, function, body, lines, show::Detail::Full));
     text
@@ -574,7 +571,6 @@ mod tests {
         assert!(files[0].text.contains("| [`a\\|<T>`](a_.md) | 1 | 0 |  |\n"));
         assert!(files[2].text.starts_with("# `b`\n\n1 byte, 1 instruction, 0 loops\n\n## Code\n\n```asm\n"));
         assert!(!files[2].text.contains("## Outline"));
-        assert!(!files[2].text.contains("## Flowchart"));
     }
 
     #[test]

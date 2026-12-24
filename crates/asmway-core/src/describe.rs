@@ -40,7 +40,7 @@ pub fn shape(shape: &Shape) -> String {
     let spills = shape.spill_stores.len().saturating_add(shape.spill_loads.len());
     for (count, one, many) in [
         (shape.divisions.len(), "division", "divisions"),
-        (spills, "spill", "spills"),
+        (spills, "spill load or store", "spill loads and stores"),
         (shape.branches.len(), "branch", "branches"),
         (shape.shuffles.len(), "shuffle", "shuffles"),
         (shape.fixed_stores.len(), "store to a fixed address", "stores to a fixed address"),
@@ -111,7 +111,7 @@ mod tests {
         assert_eq!(
             shape(&all),
             "32-byte vectors, x8, 256 bytes a turn, 1 bounds check, 2 slice range checks, 1 call to memcpy, \
-             2 divisions, 2 spills, 2 branches, 1 shuffle, 1 store to a fixed address, 1 load from a fixed address, \
+             2 divisions, 2 spill loads and stores, 2 branches, 1 shuffle, 1 store to a fixed address, 1 load from a fixed address, \
              1 early exit"
         );
     }
