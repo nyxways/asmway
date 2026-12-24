@@ -4,7 +4,6 @@ priority: 1
 kind: feature
 area: cases
 parent: #ASM-2
-waits-on: #ASM-3
 refs: cases/README.md
 ---
 
