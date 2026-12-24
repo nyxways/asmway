@@ -3,6 +3,8 @@ title: Name thread-local variables that are at a fixed offset from the thread’
 priority: 4
 kind: feature
 area: aarch64
+owner: Ore U
+branch: feat/held-out
 ---
 
 ## Why
