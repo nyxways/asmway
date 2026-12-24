@@ -1,22 +1,45 @@
 //! The result as text and as JSON.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::Serialize;
 
-use crate::model::{Basis, Change, CheckKind, Finding, FunctionDiff, PairedBy, Place};
+use crate::model::{
+    Basis, Change, CheckKind, Finding, FunctionDiff, PairedBy, Place, Reason, Remark, RemarkKind, Source,
+};
 use crate::names;
 
-/// For people. Functions without findings are left out.
+/// How many findings of one function are shown when there is a limit.
+const FINDINGS_SHOWN: usize = 12;
+
+/// For people. Functions without findings are left out. At most `limit` functions are shown, the first ones.
 #[must_use]
-pub fn text(diffs: &[FunctionDiff]) -> String {
+pub fn text(diffs: &[FunctionDiff], limit: Option<usize>) -> String {
     let mut out = String::new();
-    for diff in diffs.iter().filter(|d| !d.findings.is_empty()) {
+    let files = files(diffs);
+    let changed = || diffs.iter().filter(|d| !d.findings.is_empty());
+    let most_functions = limit.unwrap_or(usize::MAX);
+    let most_findings = if limit.is_some() { FINDINGS_SHOWN } else { usize::MAX };
+    for diff in changed().take(most_functions) {
         let _ = writeln!(out, "{}", shown(diff.new_name.as_ref().or(diff.old_name.as_ref())));
-        for finding in &diff.findings {
-            let _ = writeln!(out, "  {}{}", line(finding), places(finding));
+        let groups = merged(diff);
+        for group in groups.iter().take(most_findings) {
+            let times = if group.count > 1 { format!(", {} times", group.count) } else { String::new() };
+            let _ = writeln!(out, "  {}{times}{}", group.text, places(&group.old_at, &group.new_at));
+            if let Some(reason) = group.reason {
+                explain(&mut out, group.finding, reason, &files);
+            }
+        }
+        let hidden: usize = groups.iter().skip(most_findings).map(|g| g.count).sum();
+        if hidden > 0 {
+            let _ = writeln!(out, "  and {hidden} more");
         }
         out.push('\n');
+    }
+    let left = changed().count().saturating_sub(most_functions);
+    if left > 0 {
+        let _ = writeln!(out, "{} with findings; --all shows them", counted(left, "more function"));
     }
     if out.is_empty() {
         out.push_str("No findings.\n");
@@ -42,15 +65,7 @@ pub fn text(diffs: &[FunctionDiff]) -> String {
 #[must_use]
 pub fn line(finding: &Finding) -> String {
     let (old, new) = (finding.old, finding.new);
-    // WHY: a loop that is not unrolled has one copy, and everything else that is not there counts zero.
-    let none = u32::from(finding.change == Change::Unrolled);
-    let sign = if old <= none {
-        '+'
-    } else if new <= none {
-        '-'
-    } else {
-        '~'
-    };
+    let sign = sign(finding);
     let amount = match sign {
         '+' => new.to_string(),
         '-' => old.to_string(),
@@ -82,6 +97,107 @@ pub fn line(finding: &Finding) -> String {
     format!("{sign} {what}{place}{basis}")
 }
 
+fn sign(finding: &Finding) -> char {
+    // WHY: a loop that is not unrolled has one copy, and everything else that is not there counts zero.
+    let none = u32::from(finding.change == Change::Unrolled);
+    if finding.old <= none {
+        '+'
+    } else if finding.new <= none {
+        '-'
+    } else {
+        '~'
+    }
+}
+
+/// Findings of one function that read the same.
+struct Group<'a> {
+    text: String,
+    count: usize,
+    old_at: Vec<u64>,
+    new_at: Vec<u64>,
+    /// The first one, and its reason.
+    finding: &'a Finding,
+    reason: Option<&'a Reason>,
+}
+
+/// In the order in which each text comes first.
+fn merged(diff: &FunctionDiff) -> Vec<Group<'_>> {
+    let mut groups: Vec<Group<'_>> = Vec::new();
+    let mut by_text = BTreeMap::new();
+    for (index, finding) in diff.findings.iter().enumerate() {
+        let text = line(finding);
+        let at = *by_text.entry(text.clone()).or_insert(groups.len());
+        if let Some(group) = groups.get_mut(at) {
+            group.count += 1;
+            group.old_at.extend_from_slice(&finding.old_at);
+            group.new_at.extend_from_slice(&finding.new_at);
+        } else {
+            groups.push(Group {
+                text,
+                count: 1,
+                old_at: finding.old_at.clone(),
+                new_at: finding.new_at.clone(),
+                finding,
+                reason: diff.reasons.get(index),
+            });
+        }
+    }
+    groups
+}
+
+/// The source files of all reasons, by their name without folders.
+type Files<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
+
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+fn files(diffs: &[FunctionDiff]) -> Files<'_> {
+    let mut files = Files::new();
+    for reason in diffs.iter().flat_map(|d| &d.reasons) {
+        for source in reason.old_source.iter().chain(&reason.new_source) {
+            files.entry(file_name(&source.file)).or_default().insert(&source.file);
+        }
+    }
+    files
+}
+
+/// What to show of the two sides of a finding, each with the word that tells them apart where that is needed.
+fn sides<T: PartialEq>(finding: &Finding, old: Option<T>, new: Option<T>) -> [Option<(&'static str, T)>; 2] {
+    match sign(finding) {
+        '+' => [new.map(|n| ("", n)), None],
+        '-' => [old.map(|o| ("", o)), None],
+        _ if old == new => [old.map(|o| ("", o)), None],
+        _ => [old.map(|o| ("old ", o)), new.map(|n| ("new ", n))],
+    }
+}
+
+/// The source line and the remark under a finding.
+fn explain(out: &mut String, finding: &Finding, reason: &Reason, files: &Files<'_>) {
+    for (side, source) in sides(finding, reason.old_source.first(), reason.new_source.first()).into_iter().flatten() {
+        let name = file_name(&source.file);
+        let file = if files.get(name).is_some_and(|paths| paths.len() == 1) { name } else { &source.file };
+        let _ = write!(out, "    {side}{file}");
+        if source.line > 0 {
+            let _ = write!(out, ":{}", source.line);
+        }
+        if let Some(function) = &source.function {
+            let _ = write!(out, " in {}", names::display(function));
+        }
+        out.push('\n');
+    }
+    let said = |remarks: &[Remark]| {
+        remarks.first().map(|r| {
+            // A message of more than one line would look like lines of the report.
+            let message = r.message.lines().collect::<Vec<_>>().join(" ");
+            if message.is_empty() { r.pass.clone() } else { format!("{}: {message}", r.pass) }
+        })
+    };
+    for (side, remark) in sides(finding, said(&reason.old_remarks), said(&reason.new_remarks)).into_iter().flatten() {
+        let _ = writeln!(out, "    {side}{remark}");
+    }
+}
+
 fn check(kind: CheckKind) -> &'static str {
     match kind {
         CheckKind::Bounds => "bounds",
@@ -101,9 +217,9 @@ fn counted(count: usize, noun: &str) -> String {
     format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
 }
 
-fn places(finding: &Finding) -> String {
+fn places(old_at: &[u64], new_at: &[u64]) -> String {
     let mut out = String::new();
-    for (side, at) in [("old", &finding.old_at), ("new", &finding.new_at)] {
+    for (side, at) in [("old", old_at), ("new", new_at)] {
         if let Some(first) = at.first() {
             let _ = write!(out, "  {side} {first:#x}");
             if at.len() > 1 {
@@ -164,9 +280,57 @@ struct Row {
     new_at: Vec<String>,
     basis: &'static str,
     text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sources: Option<Sides<SourceRow>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remarks: Option<Sides<RemarkRow>>,
 }
 
-fn row(finding: &Finding) -> Row {
+#[derive(Serialize)]
+struct Sides<T> {
+    old: Vec<T>,
+    new: Vec<T>,
+}
+
+#[derive(Serialize)]
+struct SourceRow {
+    file: String,
+    line: u32,
+    function: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RemarkRow {
+    pass: String,
+    kind: &'static str,
+    file: String,
+    line: u32,
+    column: u32,
+    function: Option<String>,
+    message: String,
+}
+
+fn source_row(source: &Source) -> SourceRow {
+    SourceRow { file: source.file.clone(), line: source.line, function: source.function.clone() }
+}
+
+fn remark_row(remark: &Remark) -> RemarkRow {
+    RemarkRow {
+        pass: remark.pass.clone(),
+        kind: match remark.kind {
+            RemarkKind::Passed => "passed",
+            RemarkKind::Missed => "missed",
+            RemarkKind::Analysis => "analysis",
+        },
+        file: remark.file.clone(),
+        line: remark.line,
+        column: remark.column,
+        function: remark.function.clone(),
+        message: remark.message.clone(),
+    }
+}
+
+fn row(finding: &Finding, reason: Option<&Reason>) -> Row {
     let (change, kind, callee) = match &finding.change {
         Change::Check(kind) => ("check", Some(check(*kind)), None),
         Change::Call(name) => ("call", None, Some(shown(name.as_ref()))),
@@ -198,6 +362,14 @@ fn row(finding: &Finding) -> Row {
             Basis::Inferred => "inferred",
         },
         text: line(finding),
+        sources: reason.map(|r| Sides {
+            old: r.old_source.iter().map(source_row).collect(),
+            new: r.new_source.iter().map(source_row).collect(),
+        }),
+        remarks: reason.map(|r| Sides {
+            old: r.old_remarks.iter().map(remark_row).collect(),
+            new: r.new_remarks.iter().map(remark_row).collect(),
+        }),
     }
 }
 
@@ -219,7 +391,7 @@ pub fn json(diffs: &[FunctionDiff]) -> String {
                     PairedBy::Code => "code",
                     PairedBy::Nothing => "nothing",
                 },
-                findings: d.findings.iter().map(row).collect(),
+                findings: d.findings.iter().enumerate().map(|(i, f)| row(f, d.reasons.get(i))).collect(),
             })
             .collect(),
         only_old: names(true),
@@ -282,7 +454,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            text(&diffs),
+            text(&diffs, None),
             "kernel\n  - 1 division in the main loop  old 0x10 and 1 more\n\nOnly in the old build: 1 function\n\
              Not compared, for want of a name: 0 functions of the old build, 1 of the new\n"
         );
@@ -290,6 +462,93 @@ mod tests {
         assert_eq!(json["functions"][0]["findings"][0]["old_at"][1], "0x20");
         assert_eq!(json["only_old"][0], "gone");
         assert_eq!(json["unnamed_new"], 1);
-        assert_eq!(text(&[]), "No findings.\n");
+        assert!(json["functions"][0]["findings"][0].get("sources").is_none());
+        assert_eq!(text(&[], None), "No findings.\n");
+    }
+
+    fn diff(findings: Vec<Finding>, reasons: Vec<Reason>) -> FunctionDiff {
+        FunctionDiff {
+            pair: FunctionPair { old: Some(0), new: Some(0), by: PairedBy::Name },
+            old_name: Some("kernel".into()),
+            new_name: Some("kernel".into()),
+            findings,
+            reasons,
+        }
+    }
+
+    fn source(file: &str, line: u32, function: Option<&str>) -> Source {
+        Source { file: file.into(), line, function: function.map(str::to_owned) }
+    }
+
+    fn remark(message: &str) -> Remark {
+        Remark {
+            pass: "loop-vectorize".into(),
+            kind: RemarkKind::Missed,
+            file: String::new(),
+            line: 0,
+            column: 0,
+            function: None,
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn equal_lines_are_counted() {
+        let mut loops = finding(Change::Loops, Place::Main, 0, 1);
+        loops.basis = Basis::Inferred;
+        let diffs = [diff(vec![loops.clone(), loops.clone(), loops], vec![])];
+        assert_eq!(text(&diffs, None), "kernel\n  + 1 loop (inferred), 3 times  old 0x10 and 5 more\n\n");
+    }
+
+    #[test]
+    fn a_limit_cuts_functions_and_findings() {
+        let many = (1..=14).map(|n| finding(Change::Division, Place::Main, 0, n)).collect();
+        let one = vec![finding(Change::Division, Place::Main, 1, 0)];
+        let diffs = [diff(many, vec![]), diff(one, vec![])];
+        let short = text(&diffs, Some(1));
+        assert!(short.ends_with("\n  and 2 more\n\n1 more function with findings; --all shows them\n"), "{short}");
+        assert_eq!(short.lines().count(), 16);
+        assert_eq!(text(&diffs, Some(0)), "2 more functions with findings; --all shows them\n");
+        assert_eq!(text(&diffs, None).lines().count(), 19);
+    }
+
+    #[test]
+    fn reasons_are_those_of_the_side_that_matters() {
+        let reason = Reason {
+            old_source: vec![source("C:\\a\\before.rs", 7, Some("kernel"))],
+            new_source: vec![source("C:\\a\\after.rs", 9, Some("kernel"))],
+            old_remarks: vec![remark("not vectorized")],
+            new_remarks: vec![remark("vectorized")],
+        };
+        let gone = diff(vec![finding(Change::Division, Place::Main, 1, 0)], vec![reason.clone()]);
+        assert_eq!(
+            text(&[gone], None),
+            "kernel\n  - 1 division in the main loop  old 0x10 and 1 more\n    before.rs:7 in kernel\n    \
+             loop-vectorize: not vectorized\n\n"
+        );
+        let new = diff(vec![finding(Change::Division, Place::Main, 0, 1)], vec![reason]);
+        assert!(text(&[new], None).ends_with("    after.rs:9 in kernel\n    loop-vectorize: vectorized\n\n"));
+    }
+
+    #[test]
+    fn a_change_of_amount_shows_both_sides_when_they_differ() {
+        let reason = Reason {
+            old_source: vec![source("x/lib.rs", 3, None)],
+            new_source: vec![source("y/lib.rs", 0, Some("f"))],
+            old_remarks: vec![remark("same\nthing")],
+            new_remarks: vec![remark("same\nthing")],
+        };
+        let diffs = [diff(vec![finding(Change::Division, Place::Main, 2, 1)], vec![reason])];
+        let out = text(&diffs, None);
+        assert!(
+            out.ends_with("    old x/lib.rs:3\n    new y/lib.rs in f\n    loop-vectorize: same thing\n\n"),
+            "{out}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&json(&diffs)).unwrap();
+        let row = &json["functions"][0]["findings"][0];
+        assert_eq!(json["format"], 1);
+        assert_eq!(row["sources"]["old"][0]["line"], 3);
+        assert_eq!(row["sources"]["new"][0]["function"], "f");
+        assert_eq!(row["remarks"]["new"][0]["kind"], "missed");
     }
 }
