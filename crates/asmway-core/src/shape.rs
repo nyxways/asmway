@@ -760,13 +760,20 @@ fn copies(accesses: &[Access], shape: &Shape, work: &BTreeMap<(Class, u16), u32>
     let mut found: BTreeMap<u32, u32> = BTreeMap::new();
     for disps in groups.values() {
         let Ok(members) = u32::try_from(disps.len()) else { continue };
-        // An element can have several fields, so that there are fewer copies than places.
-        let several = (2..=members).rev().filter(|copies| members.checked_rem(*copies) == Some(0));
         let copies = match stride {
-            Some(stride) => several.into_iter().find(|&copies| {
-                // With fields, no operation is there more often than there are copies: else it is unknown what repeats.
-                repeats(disps, stride, copies) && worked(copies) && (copies == members || apart == Some(copies))
-            }),
+            Some(stride) => {
+                let arrays = arrays(disps, stride);
+                // An element can have several fields, so that there are fewer copies than places.
+                let fewest = arrays.iter().map(BTreeSet::len).min().and_then(|fewest| u32::try_from(fewest).ok());
+                (2..=fewest.unwrap_or(0)).rev().find(|&copies| {
+                    let single = || arrays.iter().all(|array| u32::try_from(array.len()) == Ok(copies));
+                    // With fields, no operation is there more often than there are copies: else it is unknown what
+                    // repeats.
+                    arrays.iter().all(|array| repeats(array, stride, copies))
+                        && worked(copies)
+                        && (single() || apart == Some(copies))
+                })
+            }
             // Places side by side are more often fields of one element than copies. Without a stride, only a step that
             // the program chooses leaves room for copies.
             None => (any_step && even(disps)).then_some(members).filter(|&copies| copies > 1 && worked(copies)),
@@ -796,6 +803,21 @@ fn filled(accesses: &[Access], shape: &Shape, work: &BTreeMap<(Class, u16), u32>
     let fills = shape.stride == size.checked_mul(count.into());
     (side_by_side && fills && disps.len() == accesses.len() && shape.common_step.checked_rem(count.into()) == Some(0))
         .then_some(count)
+}
+
+/// The places of each array. The copies of one access are less than a stride apart, so places further apart are of
+/// other data, such as several arrays in the frame that one index goes through.
+fn arrays(disps: &BTreeSet<i64>, stride: u64) -> Vec<BTreeSet<i64>> {
+    let mut found: Vec<BTreeSet<i64>> = Vec::new();
+    for &disp in disps {
+        match found.last_mut() {
+            Some(array) if array.last().is_some_and(|&low| disp.abs_diff(low) < stride) => {
+                array.insert(disp);
+            }
+            _ => found.push(BTreeSet::from([disp])),
+        }
+    }
+    found
 }
 
 /// Whether the places of one turn are those of one copy, again and again.
@@ -1464,6 +1486,28 @@ mod tests {
         let cfg = cfg(vec![(vec![load, add(R10, 1), jump_back()], vec![0, 1], false), out()]);
         let (loops, _) = shapes(&Image::default(), &cfg, &[lone(0, vec![0])], &Spills::default());
         assert_eq!(loops[0].stride, Some(4));
+    }
+
+    #[test]
+    fn arrays_on_the_stack_that_one_index_goes_through_are_apart() {
+        let copies_of = |disps: &[i64], step| {
+            let mut body: Vec<Insn> = disps
+                .iter()
+                .map(|&disp| {
+                    let mut load = access(Class::IntMul, Reg::SP, disp, false);
+                    load.facts.mem = load.facts.mem.map(|mem| Mem { index: Some(R10), scale: 4, ..mem });
+                    load
+                })
+                .collect();
+            body.extend([add(R10, step), plain(Class::Compare), jump_back()]);
+            let cfg = cfg(vec![(body, vec![0, 1], false), out()]);
+            shapes(&Image::default(), &cfg, &[lone(0, vec![0])], &Spills::default()).0[0].copies
+        };
+        assert_eq!(copies_of(&[48, 52, 1072, 1076, 2096, 2100], 2), 2);
+        // One element of each array in a turn.
+        assert_eq!(copies_of(&[48, 1072, 2096], 1), 1);
+        // One array is read once: what repeats is not known.
+        assert_eq!(copies_of(&[48, 52, 1072], 2), 1);
     }
 
     #[test]

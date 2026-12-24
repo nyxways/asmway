@@ -99,7 +99,7 @@ struct Accesses {
     /// From here up, other code or an index could reach any slot: where an array or a struct ends is not known, only
     /// where it starts. What the compiler parks itself mostly lies below them.
     open: i64,
-    /// The lowest offset that is accessed with an index.
+    /// The lowest offset that an index is added to.
     indexed: i64,
     /// The offsets whose address is put in a register or in memory.
     given: BTreeSet<i64>,
@@ -113,11 +113,6 @@ struct Accesses {
 
 impl Accesses {
     fn add(&mut self, index: usize, facts: &Facts, state: State, entry: Option<RegSet>, leaves: bool) {
-        if let Some(from) = given_away(facts, state) {
-            self.open = self.open.min(from);
-            self.given.insert(from);
-            self.args_reached |= from >= 0;
-        }
         let Some(mem) = facts.mem else { return };
         let Some(base) = mem.base.filter(|&base| base == Reg::SP || base == Reg::BP) else { return };
         let Some(offset) = state.resolve(FrameAddress { base, offset: Some(mem.disp) }) else { return };
@@ -143,6 +138,17 @@ impl Accesses {
         if pair {
             self.add_slot(index, facts, (offset.saturating_add(size), size), value, entry, leaves);
         }
+    }
+
+    fn give(&mut self, from: i64) {
+        self.open = self.open.min(from);
+        self.given.insert(from);
+        self.args_reached |= from >= 0;
+    }
+
+    fn give_array(&mut self, from: i64) {
+        self.give(from);
+        self.indexed = self.indexed.min(from);
     }
 
     fn add_slot(
@@ -280,6 +286,19 @@ fn pieces(low: i64, head: &Slot, high: i64, tail: &Slot) -> bool {
         && head.loads.iter().zip(&tail.loads).all(|(&(a, _), &(b, _))| near(a, b))
 }
 
+/// The register that gets an address of the frame plus an index, as of an element of an array there, and where the
+/// array begins: the constant in it, as for an access with an index. More of the constant can be added afterwards.
+fn indexed_address(facts: &Facts, state: State) -> Option<(Reg, i64)> {
+    let address = facts.frame_address.filter(|address| address.offset.is_none())?;
+    let sum = facts.sets.filter(|sum| sum.base == Some(address.base) && sum.index.is_some())?;
+    // A frame pointer as the index is a second address of the frame, and no index.
+    if sum.to == Reg::BP || (sum.index == Some(Reg::BP) && state.frame != Frame::Unset) {
+        return None;
+    }
+    let at = state.resolve(FrameAddress { base: address.base, offset: Some(sum.disp) })??;
+    Some((sum.to, at))
+}
+
 /// The lowest stack address that the instruction puts where other code can use it. Making a frame pointer or setting the
 /// stack pointer does not count.
 fn given_away(facts: &Facts, state: State) -> Option<i64> {
@@ -342,11 +361,32 @@ pub fn spills(cfg: &Cfg) -> Spills {
         let insns = cfg.insns_of(block);
         let leaves = insns.last().is_some_and(|i| matches!(i.flow, Flow::Return | Flow::TailCall(_)));
         let mut written = RegSet::default();
+        // Indexed addresses of the frame that nothing has used yet, so that a constant added to them moves the array.
+        let mut arrays: Vec<(Reg, i64)> = Vec::new();
         for (index, insn) in (b.first..).zip(insns) {
             accesses.calls |= matches!(insn.flow, Flow::Call(_)) && !b.never_returns;
+            arrays.retain_mut(|(reg, from)| {
+                if let Some(step) = insn.facts.step().filter(|step| step.reg == *reg) {
+                    *from = from.saturating_add(step.by);
+                    return true;
+                }
+                let used = insn.facts.reads.has(*reg) || insn.facts.writes.has(*reg);
+                if used {
+                    accesses.give_array(*from);
+                }
+                !used
+            });
+            if let Some(array) = indexed_address(&insn.facts, state) {
+                arrays.push(array);
+            } else if let Some(from) = given_away(&insn.facts, state) {
+                accesses.give(from);
+            }
             accesses.add(index, &insn.facts, state, (block == 0).then_some(written), leaves);
             written = written.union(insn.facts.writes);
             state = state.after(&insn.facts);
+        }
+        for (_, from) in arrays {
+            accesses.give_array(from);
         }
     }
     accesses.spills()
@@ -355,7 +395,7 @@ pub fn spills(cfg: &Cfg) -> Spills {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Block, Insn, Mem, VecSet};
+    use crate::model::{Block, Insn, Mem, Sum, VecSet};
 
     const AX: Reg = Reg(0);
     const CX: Reg = Reg(1);
@@ -533,6 +573,31 @@ mod tests {
             address(40, AX),
         ]);
         assert_eq!(got, (vec![1], vec![2]));
+    }
+
+    #[test]
+    fn an_indexed_address_begins_at_its_constant() {
+        const DX: Reg = Reg(2);
+        let made = FrameAddress { base: Reg::SP, offset: None };
+        let element = Sum { to: DX, base: Some(Reg::SP), index: Some(CX), scale: 4, disp: 0 };
+        let lea =
+            || Facts { frame_address: Some(made), sets: Some(element), ..facts(Class::IntAdd, &[Reg::SP, CX], &[DX]) };
+        let more = Sum { to: DX, base: Some(DX), index: None, scale: 1, disp: 40 };
+        let add = || Facts { sets: Some(more), ..facts(Class::IntAdd, &[DX], &[DX]) };
+        let slots = |between: Facts| {
+            line(vec![
+                sp(-72),
+                lea(),
+                between,
+                store(Reg::SP, 32, 8, AX),
+                load(Reg::SP, 32, 8, AX),
+                store(Reg::SP, 48, 8, AX),
+                load(Reg::SP, 48, 8, AX),
+            ])
+        };
+        assert_eq!(slots(add()), (vec![3], vec![4]));
+        // Used before anything is added: the array can begin where the stack pointer is.
+        assert_eq!(slots(facts(Class::Move, &[DX], &[AX])), (vec![], vec![]));
     }
 
     #[test]
