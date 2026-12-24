@@ -1,0 +1,2 @@
+instructions 45 10
+- unrolled by 8 in the main loop (inferred)

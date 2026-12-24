@@ -283,6 +283,19 @@ pub struct Shape {
     pub exits: Vec<u64>,
 }
 
+impl Shape {
+    /// How many times the loop does its work in one turn. Unlike `copies`, elements that a vector loop handles one by one do
+    /// not count.
+    #[must_use]
+    pub fn unrolled(&self) -> u32 {
+        let copies = self.copies.max(1);
+        match self.stride.and_then(|stride| stride.checked_div(u64::from(self.packed))) {
+            Some(vectors) => copies.min(u32::try_from(vectors.max(1)).unwrap_or(u32::MAX)),
+            None => copies,
+        }
+    }
+}
+
 /// A branch to code that never returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {

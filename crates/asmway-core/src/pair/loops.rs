@@ -127,7 +127,9 @@ fn serves(small: &Shape, big: &Shape) -> bool {
     let ours = work_classes(small);
     let theirs = work_classes(big);
     if ours.is_empty() {
-        return theirs.is_empty();
+        // A vector loop can have work that one element does not need, such as making a mask.
+        let same_memory = (small.loads > 0, small.stores > 0) == (big.loads > 0, big.stores > 0);
+        return theirs.is_empty() || (same_memory && small.stride.is_some() && big.stride.is_some());
     }
     ours.intersection(&theirs).count() * 2 > ours.len()
 }

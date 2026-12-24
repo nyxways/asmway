@@ -1,0 +1,3 @@
+instructions 149 117
+- 17 spill loads or stores in the main loop (inferred)
+~ 1 -> 2 loops (inferred)

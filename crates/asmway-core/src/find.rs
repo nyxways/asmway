@@ -70,13 +70,21 @@ fn compare_group(old: &Body, new: &Body, group: &LoopGroup, found: &mut Vec<Find
         let was = at_headers(old_width, old, &old_mains);
         let now = at_headers(new_width, new, &new_mains);
         push(Place::Main, Change::Vector, was, now, found);
-    } else {
+    } else if turns(old, &group.old).is_none_or(|was| turns(new, &group.new) != Some(was)) {
         // A loop that became vectorized is always unrolled too, so this is only news at the same width.
-        let was = at_headers(widest(old, &old_mains, |shape| shape.copies.max(1)), old, &old_mains);
-        let now = at_headers(widest(new, &new_mains, |shape| shape.copies.max(1)), new, &new_mains);
+        let was = at_headers(widest(old, &old_mains, Shape::unrolled), old, &old_mains);
+        let now = at_headers(widest(new, &new_mains, Shape::unrolled), new, &new_mains);
         push(Place::Main, Change::Unrolled, was, now, found);
     }
     push(Place::Main, Change::Loops, old_loops, new_loops, found);
+}
+
+/// How many turns of the source loop one turn of the main loop does. Known when a scalar loop for the rest does one.
+fn turns(body: &Body, families: &[LoopFamily]) -> Option<u64> {
+    let [family] = families else { return None };
+    let stride = body.shapes.get(family.main)?.stride?;
+    let one = family.rest.iter().filter_map(|&at| body.shapes.get(at)).find(|s| s.packed == 0 && s.copies <= 1)?;
+    (stride.checked_rem(one.stride?)? == 0).then(|| stride.checked_div(one.stride?)).flatten()
 }
 
 fn mains(families: &[LoopFamily]) -> Vec<usize> {

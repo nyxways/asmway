@@ -1,0 +1,2 @@
+instructions 361 56
++ unrolled by 4 in the main loop (inferred)
