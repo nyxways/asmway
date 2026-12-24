@@ -3,6 +3,8 @@ title: Take the loop that runs for most inputs as the main loop
 priority: 3
 kind: bug
 area: diff
+owner: Ore U
+branch: feat/findings
 ---
 
 ## Why
