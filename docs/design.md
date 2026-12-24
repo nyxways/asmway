@@ -10,7 +10,7 @@ Someone changes source code to get better machine code. asmway says what appeare
 
 Each layer works without the ones after it.
 
-1. **Static diff.** Pairs functions and loops of two builds and reports findings: checks, calls, divisions, spills, loads and stores at a fixed address, branches, shuffles, early exits, vector width, unrolling and the number of loops. A finding is in the main loop, in a loop for the rest, or outside the loops; outside them only checks and calls count. Of a main loop that holds other loops in both builds, the width, unrolling, shuffles and branches are not reported; the inner loops are compared.
+1. **Static diff.** Pairs functions and loops of two builds and reports findings: checks, calls, divisions, spills, loads and stores at a fixed address, branches, shuffles, early exits, vector width, unrolling and the number of loops. A finding is in the main loop, in a loop for the rest, or outside the loops; outside them only checks and calls count. Of a main loop that holds other loops in both builds, the width, unrolling, shuffles and branches are not reported; the inner loops are compared. How far an address gets in one turn, which tells unrolling, the loops for the rest and fixed addresses, comes from following the registers through a turn as sums of what they held at its start (`turn.rs`).
 2. **Reasons.** Joins findings with debug information (line, inlined function) and the compiler's optimization remarks.
 3. **Profile.** Puts samples of a real run on functions and loops.
 4. **Trace and cache.** Records the instructions and addresses of one call of one function, and simulates the caches on them: the path taken, hits and misses for each load and store, working set, stride.

@@ -1,0 +1,3 @@
+instructions 29 105
++ unrolled by 4 in the main loop (inferred)
+- 1 call to kernel::mix in the main loop

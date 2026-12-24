@@ -203,8 +203,8 @@ pub struct Facts {
     pub writes: RegSet,
     pub vectors_read: VecSet,
     pub vectors_written: VecSet,
-    /// The instruction adds a constant to a general register and does nothing else to registers.
-    pub step: Option<Step>,
+    /// The general register that the instruction sets to a sum. `None` also where the sum has more parts than fit.
+    pub sets: Option<Sum>,
     /// The address that a `lea` or a `mov` makes from rsp or rbp. Whether rbp holds a stack address is not known here.
     pub frame_address: Option<FrameAddress>,
     /// Adds this to the stack pointer: -8 for a push, 8 for a pop. 0 for a call, whose return undoes it.
@@ -225,11 +225,18 @@ impl Facts {
             writes: RegSet::default(),
             vectors_read: VecSet::default(),
             vectors_written: VecSet::default(),
-            step: None,
+            sets: None,
             frame_address: None,
             sp_change: 0,
             kind: 0,
         }
+    }
+
+    /// The constant that the instruction adds to a general register.
+    #[must_use]
+    pub fn step(&self) -> Option<Step> {
+        let sum = self.sets.filter(|sum| sum.base == Some(sum.to) && sum.index.is_none() && sum.disp != 0)?;
+        Some(Step { reg: sum.to, by: sum.disp })
     }
 }
 
@@ -253,6 +260,19 @@ pub struct FrameAddress {
     pub base: Reg,
     /// `None`: another register is added too.
     pub offset: Option<i64>,
+}
+
+/// `to = base + index * scale + disp`, of the values before the instruction. A part that is `None` is 0, so a copy has only
+/// a base, a constant only `disp`, and a shift by a constant only an index. That 32-bit arithmetic wraps is not said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sum {
+    /// Never the stack pointer.
+    pub to: Reg,
+    pub base: Option<Reg>,
+    pub index: Option<Reg>,
+    /// Negative where the index is subtracted.
+    pub scale: i64,
+    pub disp: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,6 +362,8 @@ pub struct Shape {
     pub branches_passed: u32,
     /// Vector shuffles, inserts and extracts in a loop.
     pub shuffles: Vec<u64>,
+    /// The most of `shuffles` that one turn can go through.
+    pub shuffles_passed: u32,
     /// Loads in a loop whose address is the same in every turn, and which are not from the stack and not of a constant
     /// that the compiler placed.
     pub fixed_loads: Vec<u64>,

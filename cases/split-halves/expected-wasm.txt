@@ -1,0 +1,2 @@
+instructions 122 91
+- 1 bounds check in the loop for the rest

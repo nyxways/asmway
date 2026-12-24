@@ -1,6 +1,6 @@
 # Cases
 
-Each folder is one source change, `before` to `after` in Rust, C (`c-`) or C++ (`cpp-`), whose exported function is `kernel`. `sh tools/build-cases.sh` builds them into `target/cases/`.
+Each folder is one source change, `before` to `after` in Rust, C (`c-`) or C++ (`cpp-`), whose exported function is `kernel`. `sh tools/build-cases.sh` builds them into `target/cases/`, for x86-64, wasm32 and, where they are C or C++, AArch64.
 
 The table is what the machine code shows with rustc 1.98.1 (LLVM 22.1.8), `-C opt-level=3 -C target-cpu=x86-64-v3`, and clang 22.1.4, `-O3 -march=x86-64-v3 -ffreestanding`, on x86_64-pc-windows-msvc. It was read from the assembly. Another compiler version may give another answer, so a change of `rust-toolchain.toml` or of clang means reading them again.
 
@@ -43,5 +43,12 @@ The table is what the machine code shows with rustc 1.98.1 (LLVM 22.1.8), `-C op
 | `c-prefetch-blocks-vectors` | the 8-lane loop | nothing: a scalar loop with a prefetch |
 
 `expected.txt` has the findings that `asmway diff` must give for `kernel`, written from the assembly before the tool gave its first answer. For the 13 cases from `arc-clone-in-loop` on, the file was made from the answer of the tool, and then compared with a reading of the assembly by one who did not know that answer. Its first line is the number of instructions on each side that can be reached, the padding inside the function included, but not the `ud2` after a panic call: when that is not right, the compiler makes other code, and the file has to be written again. `sh tools/check.sh` compares them.
+
+`expected-wasm.txt` and `expected-a64.txt` have the findings for wasm32 with `simd128` and, of the C and C++ cases, for aarch64-linux-gnu. They were made and compared in the same way. Where the reading and the file say different things, it is this:
+
+- `cpp-struct-of-arrays`, wasm: loads of one lane count as shuffles, as inserts from memory do on x86-64.
+- `cpp-virtual-to-direct`: the load of the function from the vtable is not counted, because its address is itself loaded in the turn.
+- `float-sum-lanes`, wasm: the loop that adds up the lanes and the elements left over counts as the loop for the rest, not as a source loop of its own.
+- `c-loop-interchange`, AArch64: no finding, though the inner loop is a vector loop only for a matrix of one column before, and for every matrix after. The tool takes the vector loop for the main loop on both sides.
 
 `bounds-check-already-hoisted`, `same-loop-new-shape`, `cpp-quiet-span`, `copy-loop-to-copy-from-slice`, `max-by-hand` and `widen-before-divide` are there for false findings: the code differs and there is nothing to report about the loops.

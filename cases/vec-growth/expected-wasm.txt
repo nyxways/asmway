@@ -1,0 +1,9 @@
+instructions 80 104
++ 1 allocation check outside the loops
++ 1 call to __rustc::__rust_alloc outside the loops
++ 1 call to __rustc::__rust_no_alloc_shim_is_unstable_v2 outside the loops
++ 16-byte vectors in the main loop
+- 1 branch in the main loop
+- 1 call to <alloc::raw_vec::RawVec<u32>>::grow_one in the main loop
+- 1 store to a fixed address in the main loop
+- 2 loads from a fixed address in the main loop

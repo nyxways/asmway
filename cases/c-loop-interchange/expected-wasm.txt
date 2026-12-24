@@ -1,0 +1,2 @@
+instructions 275 168
++ 16-byte vectors in the main loop

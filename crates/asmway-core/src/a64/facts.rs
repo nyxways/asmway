@@ -2,7 +2,7 @@
 
 use yaxpeax_arm::armv8::a64::{Instruction, Opcode, Operand, SIMDSizeCode, ShiftStyle, SizeCode};
 
-use crate::model::{Class, Facts, FrameAddress, Mem, Reg, RegSet, Step, VecSet};
+use crate::model::{Class, Facts, FrameAddress, Mem, Reg, RegSet, Sum, VecSet};
 
 /// What AAPCS64 lets a callee overwrite: x0 to x18 and x30, in the numbers of the model.
 const CALL_WRITES: RegSet = RegSet(0xe007_ffcf);
@@ -58,11 +58,11 @@ pub(super) fn facts(insn: &Instruction, address: u64) -> Facts {
     facts.mem = mem(insn, address);
     facts.kind = crate::isa::kind(std::mem::discriminant(&insn.opcode));
 
-    if let Some((reg, by)) = adjustment(insn).or_else(|| writeback(insn)) {
-        if reg == Reg::SP {
-            facts.sp_change = by;
-        } else {
-            facts.step = Some(Step { reg, by });
+    if let Some(sum) = sum(insn).or_else(|| writeback(insn)) {
+        if sum.to != Reg::SP {
+            facts.sets = Some(sum);
+        } else if sum.base == Some(Reg::SP) && sum.index.is_none() {
+            facts.sp_change = sum.disp;
         }
     }
     facts.frame_address = frame_address(insn);
@@ -582,28 +582,74 @@ fn mem(insn: &Instruction, address: u64) -> Option<Mem> {
     })
 }
 
-/// The register that an address writes back to, and what it adds.
-fn writeback(insn: &Instruction) -> Option<(Reg, i64)> {
-    insn.operands.into_iter().find_map(|operand| match operand {
-        Operand::RegPreIndex(base, offset, true) | Operand::RegPostIndex(base, offset) => {
-            index_register(base, true).map(|reg| (reg, i64::from(offset)))
-        }
-        _ => None,
-    })
+/// `to = base + index * scale`, where a register that is added once and alone becomes the base.
+fn scaled(to: Reg, base: Option<Reg>, index: Option<Reg>, scale: i64) -> Sum {
+    match index {
+        Some(_) if base.is_none() && scale == 1 => Sum { to, base: index, index: None, scale, disp: 0 },
+        Some(_) => Sum { to, base, index, scale, disp: 0 },
+        None => Sum { to, base, index: None, scale: 1, disp: 0 },
+    }
 }
 
-/// An add or a sub of an immediate to one register.
-fn adjustment(insn: &Instruction) -> Option<(Reg, i64)> {
+/// `first + sign * second`, for a second operand that is a constant or a register that is shifted left or extended from
+/// 32 bits.
+fn added(to: Reg, first: Option<Reg>, second: Operand, sign: i64) -> Option<Sum> {
+    use ShiftStyle as S;
+    if let Some(value) = immediate(Some(second)) {
+        return Some(Sum { to, base: first, index: None, scale: 1, disp: value.wrapping_mul(sign) });
+    }
+    let Operand::RegShift(style, amount, _, n) = second else { return None };
+    if !matches!(style, S::LSL | S::UXTW | S::SXTW | S::UXTX | S::SXTX) {
+        return None;
+    }
+    let scale = 1_i64.checked_shl(u32::from(amount))?.wrapping_mul(sign);
+    Some(scaled(to, first, index_register(n, false), scale))
+}
+
+/// What arithmetic, a move or a shift sets a register to. That register can be the stack pointer.
+fn sum(insn: &Instruction) -> Option<Sum> {
     use Opcode as O;
-    let [to, from, amount, _] = insn.operands;
-    let value = immediate(Some(amount))?;
-    let by = match insn.opcode {
-        O::ADD | O::ADDS => value,
-        O::SUB | O::SUBS => value.wrapping_neg(),
-        _ => return None,
-    };
+    let [to, first, second, third] = insn.operands;
     let reg = general(to)?;
-    (general(from) == Some(reg)).then_some((reg, by))
+    let bits: i64 = if width(to) == 4 { 32 } else { 64 };
+    // A write of 32 bits clears the upper half.
+    let constant = |value: i64| {
+        let disp = if bits == 32 { value & 0xffff_ffff } else { value };
+        Sum { to: reg, base: None, index: None, scale: 1, disp }
+    };
+    match insn.opcode {
+        _ if clears_itself(insn) => Some(constant(0)),
+        O::ADD | O::ADDS => added(reg, general(first), second, 1),
+        O::SUB | O::SUBS => added(reg, general(first), second, -1),
+        // mov of a register or of a constant.
+        O::ORR if is_zero_register(first) => added(reg, None, second, 1),
+        O::MOVZ => immediate(Some(first)).map(constant),
+        O::MOVN => immediate(Some(first)).map(|value| constant(!value)),
+        // lsl by a constant.
+        O::UBFM => {
+            let (rotate, last) = (immediate(Some(second))?, immediate(Some(third))?);
+            if last.checked_add(1) != Some(rotate) {
+                return None;
+            }
+            let shift = u32::try_from(bits.checked_sub(rotate)?).ok()?;
+            Some(scaled(reg, None, general(first), 1_i64.checked_shl(shift)?))
+        }
+        _ => None,
+    }
+}
+
+/// What an address that writes back sets its base to.
+fn writeback(insn: &Instruction) -> Option<Sum> {
+    insn.operands.into_iter().find_map(|operand| {
+        let (base, index, disp) = match operand {
+            Operand::RegPreIndex(base, offset, true) | Operand::RegPostIndex(base, offset) => {
+                (base, None, i64::from(offset))
+            }
+            Operand::RegPostIndexReg(base, index) => (base, index_register(index, false), 0),
+            _ => return None,
+        };
+        index_register(base, true).map(|to| Sum { to, base: Some(to), index, scale: 1, disp })
+    })
 }
 
 fn frame_address(insn: &Instruction) -> Option<FrameAddress> {
@@ -1145,6 +1191,7 @@ mod tests {
     use yaxpeax_arm::armv8::a64::InstDecoder;
 
     use super::*;
+    use crate::model::Step;
 
     fn one(word: u32) -> Facts {
         let bytes = word.to_le_bytes();
@@ -1188,7 +1235,7 @@ mod tests {
         // stp x29, x30, [sp, #-16]!
         let push = one(0xa9bf_7bfd);
         assert_eq!((push.class, push.mem), (Class::Move, mem_at(31, -16, 16, false)));
-        assert_eq!((push.sp_change, push.step), (-16, None));
+        assert_eq!((push.sp_change, push.step()), (-16, None));
         assert_eq!((push.reads, push.writes), (regs(&[29, 30, 31]), regs(&[31])));
         // ldp x29, x30, [sp], #16
         let pop = one(0xa8c1_7bfd);
@@ -1197,16 +1244,16 @@ mod tests {
         // ldp q0, q1, [x0]
         let pair = one(0xad40_0400);
         assert_eq!((pair.packed, pair.mem), (16, mem_at(0, 0, 32, true)));
-        assert_eq!((pair.vectors_written, pair.step), (vecs(&[0, 1]), None));
+        assert_eq!((pair.vectors_written, pair.step()), (vecs(&[0, 1]), None));
         // ldr q0, [x9], #16
         let post = one(0x3cc1_0520);
         assert_eq!((post.class, post.packed, post.mem), (Class::Move, 16, mem_at(9, 0, 16, true)));
-        assert_eq!(post.step, Some(Step { reg: Reg(9), by: 16 }));
+        assert_eq!(post.step(), Some(Step { reg: Reg(9), by: 16 }));
         assert_eq!((post.reads, post.writes, post.vectors_written), (regs(&[9]), regs(&[9]), vecs(&[0])));
         // ld1 { v0.4s, v1.4s }, [x0], #32
         let list = one(0x4cdf_a800);
         assert_eq!((list.packed, list.mem, list.vectors_written), (16, mem_at(0, 0, 32, true), vecs(&[0, 1])));
-        assert_eq!(list.step, Some(Step { reg: Reg(0), by: 32 }));
+        assert_eq!(list.step(), Some(Step { reg: Reg(0), by: 32 }));
     }
 
     #[test]
@@ -1231,16 +1278,16 @@ mod tests {
     #[test]
     fn steps_and_the_stack() {
         // add x8, x8, #4
-        assert_eq!(one(0x9100_1108).step, Some(Step { reg: Reg(8), by: 4 }));
+        assert_eq!(one(0x9100_1108).step(), Some(Step { reg: Reg(8), by: 4 }));
         // subs x6, x6, #4
         let count = one(0xf100_10c6);
-        assert_eq!((count.class, count.step), (Class::IntAdd, Some(Step { reg: Reg(6), by: -4 })));
+        assert_eq!((count.class, count.step()), (Class::IntAdd, Some(Step { reg: Reg(6), by: -4 })));
         // cmp x6, #24
         let compare = one(0xf100_60df);
-        assert_eq!((compare.class, compare.writes, compare.step), (Class::Compare, regs(&[]), None));
+        assert_eq!((compare.class, compare.writes, compare.step()), (Class::Compare, regs(&[]), None));
         // sub sp, sp, #64
         let sub = one(0xd101_03ff);
-        assert_eq!((sub.sp_change, sub.step, sub.frame_address), (-64, None, None));
+        assert_eq!((sub.sp_change, sub.step(), sub.frame_address), (-64, None, None));
         // mov x29, sp
         let frame = one(0x9100_03fd);
         assert_eq!(frame.class, Class::Move);
@@ -1347,6 +1394,77 @@ mod tests {
         // fcadd v0.4s, v1.4s, v2.4s, #90
         let complex = one(0x6e82_e420);
         assert_eq!((complex.class, complex.packed), (Class::FloatAdd, 16));
+    }
+
+    fn sum_of(to: u8, base: Option<u8>, index: Option<u8>, scale: i64, disp: i64) -> Option<Sum> {
+        let reg = |number| register(number, true).unwrap();
+        Some(Sum { to: reg(to), base: base.map(reg), index: index.map(reg), scale, disp })
+    }
+
+    #[test]
+    fn copies_and_constants() {
+        // mov x0, x1 and mov w0, w1
+        assert_eq!(one(0xaa01_03e0).sets, sum_of(0, Some(1), None, 1, 0));
+        assert_eq!(one(0x2a01_03e0).sets, sum_of(0, Some(1), None, 1, 0));
+        // mov x8, xzr and eor x0, x0, x0
+        assert_eq!(one(0xaa1f_03e8).sets, sum_of(8, None, None, 1, 0));
+        assert_eq!(one(0xca00_0000).sets, sum_of(0, None, None, 1, 0));
+        // movz x0, #1, lsl #16
+        assert_eq!(one(0xd2a0_0020).sets, sum_of(0, None, None, 1, 0x1_0000));
+        // movn x0, #0 and movn w0, #0
+        assert_eq!(one(0x9280_0000).sets, sum_of(0, None, None, 1, -1));
+        assert_eq!(one(0x1280_0000).sets, sum_of(0, None, None, 1, 0xffff_ffff));
+        // orr x0, xzr, #0x5555555555555555
+        assert_eq!(one(0xb200_f3e0).sets, sum_of(0, None, None, 1, 0x5555_5555_5555_5555));
+        // add x1, sp, #16
+        assert_eq!(one(0x9100_43e1).sets, sum_of(1, Some(31), None, 1, 16));
+    }
+
+    #[test]
+    fn additions() {
+        // add x0, x1, #4 and sub x0, x1, #4
+        assert_eq!(one(0x9100_1020).sets, sum_of(0, Some(1), None, 1, 4));
+        assert_eq!(one(0xd100_1020).sets, sum_of(0, Some(1), None, 1, -4));
+        // add x0, x1, x2 and sub x0, x1, x2
+        assert_eq!(one(0x8b02_0020).sets, sum_of(0, Some(1), Some(2), 1, 0));
+        assert_eq!(one(0xcb02_0020).sets, sum_of(0, Some(1), Some(2), -1, 0));
+        // add x0, x1, x1 and add x0, xzr, x2
+        assert_eq!(one(0x8b01_0020).sets, sum_of(0, Some(1), Some(1), 1, 0));
+        assert_eq!(one(0x8b02_03e0).sets, sum_of(0, Some(2), None, 1, 0));
+        // neg x0, x1
+        assert_eq!(one(0xcb01_03e0).sets, sum_of(0, None, Some(1), -1, 0));
+        // add x0, x1, x2, lsl #3
+        assert_eq!(one(0x8b02_0c20).sets, sum_of(0, Some(1), Some(2), 8, 0));
+        // add x0, x1, w2, sxtw #2 and uxtw #2
+        assert_eq!(one(0x8b22_c820).sets, sum_of(0, Some(1), Some(2), 4, 0));
+        assert_eq!(one(0x8b22_4820).sets, sum_of(0, Some(1), Some(2), 4, 0));
+        // add x0, x1, w2, uxtb and add x0, x1, x2, lsr #1
+        assert_eq!(one(0x8b22_0020).sets, None);
+        assert_eq!(one(0x8b42_0420).sets, None);
+    }
+
+    #[test]
+    fn shifts_and_writeback() {
+        // lsl x0, x1, #3 and lsl w0, w1, #2
+        assert_eq!(one(0xd37d_f020).sets, sum_of(0, None, Some(1), 8, 0));
+        assert_eq!(one(0x531e_7420).sets, sum_of(0, None, Some(1), 4, 0));
+        // lsr x0, x1, #3
+        assert_eq!(one(0xd343_fc20).sets, None);
+        // str x0, [x1, #-8]!
+        assert_eq!(one(0xf81f_8c20).sets, sum_of(1, Some(1), None, 1, -8));
+        // ld1 { v0.4s }, [x0], x1
+        assert_eq!(one(0x4cc1_7800).sets, sum_of(0, Some(0), Some(1), 1, 0));
+    }
+
+    #[test]
+    fn what_sets_no_sum() {
+        // movk x0, #1, csel x0, x1, x2, eq and ldr x0, [x1]
+        for word in [0xf280_0020, 0x9a82_0020, 0xf940_0020] {
+            assert_eq!(one(word).sets, None);
+        }
+        // mov sp, x29
+        let restore = one(0x9100_03bf);
+        assert_eq!((restore.sets, restore.sp_change), (None, 0));
     }
 
     #[test]

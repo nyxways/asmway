@@ -1,4 +1,4 @@
-//! The findings of each case against `cases/<case>/expected.txt`, on the files that `tools/build-cases.sh` makes.
+//! The findings of each case against the answers in `cases/<case>/`, on the files that `tools/build-cases.sh` makes.
 
 // WHY: clippy lets only functions marked #[test] do this, not their helpers.
 #![allow(clippy::panic, clippy::expect_used)]
@@ -12,12 +12,19 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn open(case: &str, side: &str) -> Image {
+/// What the cases are built for: the file with the answer, the build and what belongs to it.
+const TARGETS: [(&str, &str, Option<&str>); 3] = [
+    ("expected.txt", "kernel.dll", Some("kernel.pdb")),
+    ("expected-a64.txt", "a64/kernel.o", None),
+    ("expected-wasm.txt", "wasm/kernel.wasm", None),
+];
+
+fn open(case: &str, side: &str, file: &str, pdb: Option<&str>) -> Image {
     let dir = root().join("target/cases").join(case).join(side);
     let read = |name: &str| {
         fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{case}/{side}/{name}: {e}; run sh tools/build-cases.sh"))
     };
-    load::load(&read("kernel.dll"), Some(&read("kernel.pdb"))).unwrap_or_else(|e| panic!("{case}/{side}: {e:?}"))
+    load::load(&read(file), pdb.map(read).as_deref()).unwrap_or_else(|e| panic!("{case}/{side}/{file}: {e:?}"))
 }
 
 /// Instructions of `kernel` that can be reached, which tell whether the compiler still makes the code that was read.
@@ -37,14 +44,21 @@ fn cases_have_their_findings() {
     names.sort();
     assert!(!names.is_empty());
     let mut wrong = String::new();
-    for case in &names {
-        let expected = fs::read_to_string(root().join("cases").join(case).join("expected.txt")).unwrap();
+    for (case, (answer, file, pdb)) in names.iter().flat_map(|case| TARGETS.map(|target| (case, target))) {
+        let dir = root().join("cases").join(case);
+        // WHY: Rust for AArch64 needs a target that is not installed with the toolchain.
+        if answer == "expected-a64.txt" && dir.join("before.rs").exists() {
+            continue;
+        }
+        let path = dir.join(answer);
+        let expected = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let mut lines = expected.lines();
         let read_from = lines.next().unwrap_or_default().to_owned();
         let mut expected: Vec<&str> = lines.collect();
         expected.sort_unstable();
 
-        let (old, new) = (open(case, "before"), open(case, "after"));
+        let (old, new) = (open(case, "before", file, pdb), open(case, "after", file, pdb));
+        let case = format!("{case}, {file}");
         let sizes = format!("instructions {} {}", size(&old), size(&new));
         let diffs = diff::diff(&old, &new);
         let kernel = diffs.iter().find(|d| d.new_name.as_deref() == Some("kernel")).expect("kernel is not paired");
@@ -68,6 +82,6 @@ fn cases_have_their_findings() {
 /// Everything but the kernel is the same library code, so a finding there is a false one.
 #[test]
 fn the_same_file_has_no_findings() {
-    let image = open("vec-growth", "before");
+    let image = open("vec-growth", "before", "kernel.dll", Some("kernel.pdb"));
     assert_eq!(diff::diff(&image, &image).iter().map(|d| d.findings.len()).sum::<usize>(), 0);
 }

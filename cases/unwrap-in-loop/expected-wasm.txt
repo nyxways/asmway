@@ -1,0 +1,4 @@
+instructions 40 104
++ 1 branch in the main loop
++ unrolled by 2 in the main loop (inferred)
+- 1 unwrap check in the main loop

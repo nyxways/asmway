@@ -209,7 +209,7 @@ fn values(
         let Some(&(at, block)) = writer.get(index) else {
             continue;
         };
-        let step = cfg.insns.get(at).and_then(|insn| insn.facts.step);
+        let step = cfg.insns.get(at).and_then(|insn| insn.facts.step());
         let Some(step) = step.filter(|step| usize::from(step.reg.0) == index) else {
             continue;
         };
@@ -509,7 +509,7 @@ fn chain(cfg: &Cfg, pass: &Pass, source: usize, group: Set, link: &mut [usize]) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Block, Class, Flow, Insn, RegSet, Step, VecSet};
+    use crate::model::{Block, Class, Flow, Insn, RegSet, Sum, VecSet};
 
     const RAX: u8 = 0;
     const RCX: u8 = 1;
@@ -542,7 +542,7 @@ mod tests {
             writes,
             vectors_read,
             vectors_written,
-            step: None,
+            sets: None,
             frame_address: None,
             sp_change: 0,
             kind: 0,
@@ -550,7 +550,8 @@ mod tests {
     }
 
     fn add(reg: u8, by: i64) -> Facts {
-        Facts { step: Some(Step { reg: Reg(reg), by }), ..op(&[reg], &[reg]) }
+        let sum = Sum { to: Reg(reg), base: Some(Reg(reg)), index: None, scale: 1, disp: by };
+        Facts { sets: Some(sum), ..op(&[reg], &[reg]) }
     }
 
     fn graph(blocks: &[Vec<Facts>], edges: &[(usize, usize)]) -> Cfg {

@@ -276,7 +276,7 @@ mod tests {
             mem: None,
             reads: regs(reads),
             writes: regs(writes),
-            step: None,
+            sets: None,
             frame_address: None,
             vectors_read: VecSet::default(),
             vectors_written: VecSet::default(),

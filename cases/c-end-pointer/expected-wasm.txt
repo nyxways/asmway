@@ -1,0 +1,2 @@
+instructions 74 26
+- unrolled by 2 in the main loop (inferred)

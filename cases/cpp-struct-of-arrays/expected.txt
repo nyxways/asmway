@@ -1,2 +1,2 @@
 instructions 234 87
-- 68 shuffles in the main loop
+- 17 shuffles in the main loop

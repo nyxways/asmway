@@ -5,7 +5,7 @@ use iced_x86::{
     OpKind, Register,
 };
 
-use crate::model::{Class, Facts, FrameAddress, Mem, Reg, RegSet, Step, VecSet};
+use crate::model::{Class, Facts, FrameAddress, Mem, Reg, RegSet, Sum, VecSet};
 
 /// What the System V and the Windows convention both let a callee overwrite: rax, rcx, rdx, r8 to r11.
 const CALL_WRITES: RegSet = RegSet(0x0f07);
@@ -21,7 +21,7 @@ pub(super) fn facts(insn: &Instruction) -> Facts {
         mem: None,
         reads: RegSet::default(),
         writes: RegSet::default(),
-        step: None,
+        sets: None,
         frame_address: None,
         vectors_read: VecSet::default(),
         vectors_written: VecSet::default(),
@@ -73,9 +73,10 @@ pub(super) fn facts(insn: &Instruction) -> Facts {
     }
 
     facts.mem = mem(insn, info);
-    facts.step = step(insn);
+    let sum = sum(insn);
+    facts.sets = sum.filter(|sum| sum.to != Reg::SP);
     facts.frame_address = frame_address(insn);
-    facts.sp_change = sp_change(insn);
+    facts.sp_change = sp_change(insn, sum);
     facts
 }
 
@@ -121,49 +122,82 @@ fn mem(insn: &Instruction, info: &InstructionInfo) -> Option<Mem> {
     })
 }
 
-/// The immediate second operand, as it counts for the width of the first.
-fn constant(insn: &Instruction) -> Option<i64> {
-    let value = insn.try_immediate(1).ok()?.cast_signed();
+/// An immediate operand, as it counts for the width of the first.
+fn constant(insn: &Instruction, operand: u32) -> Option<i64> {
+    let value = insn.try_immediate(operand).ok()?.cast_signed();
     // `add eax, -1` in its long form holds 0xffff_ffff.
     Some(if insn.op0_register().size() == 4 { i64::from(value as i32) } else { value })
 }
 
-/// What `lea` adds to `base`, when that is all it computes.
-fn lea_offset(insn: &Instruction, base: Register) -> Option<i64> {
-    let plain = insn.memory_base().full_register() == base && insn.memory_index() == Register::None;
-    plain.then(|| i64::from(insn.memory_displacement64() as i32))
+/// The displacement of the address that a `lea` computes.
+fn lea_disp(insn: &Instruction) -> i64 {
+    let disp = insn.memory_displacement64();
+    // Relative to rip it is the target itself. Otherwise 32-bit addressing gives it without its sign.
+    if insn.is_ip_rel_memory_operand() { disp.cast_signed() } else { i64::from(disp as i32) }
 }
 
-fn step(insn: &Instruction) -> Option<Step> {
-    if insn.op0_kind() != OpKind::Register {
+/// The register of 32 or 64 bits that the instruction sets to a sum, the stack pointer included.
+fn sum(insn: &Instruction) -> Option<Sum> {
+    use Mnemonic as M;
+    if insn.op0_kind() != OpKind::Register || insn.op0_register().size() < 4 {
         return None;
     }
-    let register = insn.op0_register();
-    let reg = general(register)?;
-    if register.size() < 4 || reg == Reg::SP {
-        return None;
-    }
-    let by = match insn.mnemonic() {
-        Mnemonic::Inc => 1,
-        Mnemonic::Dec => -1,
-        Mnemonic::Add => constant(insn)?,
-        Mnemonic::Sub => constant(insn)?.wrapping_neg(),
-        Mnemonic::Lea => lea_offset(insn, register.full_register())?,
+    let to = general(insn.op0_register())?;
+    let register_at = |operand| match insn.op_kind(operand) {
+        OpKind::Register => general(insn.op_register(operand)),
+        _ => None,
+    };
+    let zero = Sum { to, base: None, index: None, scale: 1, disp: 0 };
+    let itself = Sum { base: Some(to), ..zero };
+    let sum = match insn.mnemonic() {
+        M::Xor | M::Sub if clears_itself(insn) => zero,
+        M::Mov if insn.op1_kind() == OpKind::Register => Sum { base: Some(register_at(1)?), ..zero },
+        // Not `constant`: a 32-bit move fills the upper half with zeros, so the value is the one without a sign.
+        M::Mov => Sum { disp: insn.try_immediate(1).ok()?.cast_signed(), ..zero },
+        M::Movsxd => Sum { base: Some(register_at(1)?), ..zero },
+        M::Add | M::Sub => {
+            let sign = if insn.mnemonic() == M::Add { 1 } else { -1 };
+            if insn.op1_kind() == OpKind::Register {
+                Sum { index: Some(register_at(1)?), scale: sign, ..itself }
+            } else {
+                Sum { disp: constant(insn, 1)?.wrapping_mul(sign), ..itself }
+            }
+        }
+        M::Inc => Sum { disp: 1, ..itself },
+        M::Dec => Sum { disp: -1, ..itself },
+        M::Neg => Sum { index: Some(to), scale: -1, ..zero },
+        M::Lea => {
+            let index = general(insn.memory_index());
+            let scale = if index.is_some() { i64::from(insn.memory_index_scale()) } else { 1 };
+            Sum { to, base: general(insn.memory_base()), index, scale, disp: lea_disp(insn) }
+        }
+        M::Shl | M::Sal => {
+            // The processor uses only the low bits of the count.
+            let bits = if insn.op0_register().size() == 4 { 31 } else { 63 };
+            let count = (insn.try_immediate(1).ok()? & bits) as u32;
+            Sum { index: Some(to), scale: 1_i64.wrapping_shl(count), ..zero }
+        }
+        // With one operand it writes rdx and rax, not the operand.
+        M::Imul if insn.op_count() == 3 => Sum { index: Some(register_at(1)?), scale: constant(insn, 2)?, ..zero },
         _ => return None,
     };
-    Some(Step { reg, by })
+    // A register that is added once is the base.
+    Some(match sum {
+        Sum { base: None, index, scale: 1, .. } => Sum { base: index, index: None, ..sum },
+        _ => sum,
+    })
 }
 
 fn frame_address(insn: &Instruction) -> Option<FrameAddress> {
     let of_frame = |register: Register| general(register).filter(|&reg| reg == Reg::SP || reg == Reg::BP);
     match insn.mnemonic() {
-        Mnemonic::Lea => {
-            let register = insn.memory_base().full_register();
-            match of_frame(register) {
-                Some(base) => Some(FrameAddress { base, offset: lea_offset(insn, register) }),
-                None => of_frame(insn.memory_index()).map(|base| FrameAddress { base, offset: None }),
+        Mnemonic::Lea => match of_frame(insn.memory_base().full_register()) {
+            Some(base) => {
+                let offset = (insn.memory_index() == Register::None).then(|| lea_disp(insn));
+                Some(FrameAddress { base, offset })
             }
-        }
+            None => of_frame(insn.memory_index()).map(|base| FrameAddress { base, offset: None }),
+        },
         Mnemonic::Mov if insn.op1_kind() == OpKind::Register => {
             of_frame(insn.op1_register()).map(|base| FrameAddress { base, offset: Some(0) })
         }
@@ -171,17 +205,16 @@ fn frame_address(insn: &Instruction) -> Option<FrameAddress> {
     }
 }
 
-fn sp_change(insn: &Instruction) -> i64 {
+fn sp_change(insn: &Instruction, sum: Option<Sum>) -> i64 {
     let to_rsp = insn.op0_kind() == OpKind::Register && insn.op0_register().full_register() == Register::RSP;
-    let change = match insn.mnemonic() {
-        Mnemonic::Push | Mnemonic::Pushfq => Some(-8),
-        Mnemonic::Pop | Mnemonic::Popfq if !to_rsp => Some(8),
-        Mnemonic::Add if to_rsp => constant(insn),
-        Mnemonic::Sub if to_rsp => constant(insn).map(i64::wrapping_neg),
-        Mnemonic::Lea if to_rsp => lea_offset(insn, Register::RSP),
-        _ => None,
-    };
-    change.unwrap_or(0)
+    match insn.mnemonic() {
+        Mnemonic::Push | Mnemonic::Pushfq => -8,
+        Mnemonic::Pop | Mnemonic::Popfq if !to_rsp => 8,
+        // Only a constant added to the stack pointer itself is a known change.
+        _ => sum
+            .filter(|sum| sum.to == Reg::SP && sum.base == Some(Reg::SP) && sum.index.is_none())
+            .map_or(0, |sum| sum.disp),
+    }
 }
 
 /// The width of the widest vector register among the operands, 0 without one.
@@ -1224,6 +1257,7 @@ mod tests {
     use iced_x86::{Decoder, DecoderOptions, IcedError};
 
     use super::*;
+    use crate::model::Step;
 
     fn decoded(bytes: &[u8]) -> Facts {
         facts(&Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE).decode())
@@ -1271,20 +1305,79 @@ mod tests {
     #[test]
     fn steps_and_stack_pointer() {
         let add = one(|a| a.add(rax, 8));
-        assert_eq!(add.step, Some(Step { reg: Reg(0), by: 8 }));
+        assert_eq!(add.step(), Some(Step { reg: Reg(0), by: 8 }));
         assert_eq!((add.reads, add.writes), (regs(&[0]), regs(&[0])));
-        assert_eq!(one(|a| a.sub(ecx, -1)).step, Some(Step { reg: Reg(1), by: 1 }));
-        assert_eq!(one(|a| a.lea(eax, ptr(rax - 4))).step, Some(Step { reg: Reg(0), by: -4 }));
-        assert_eq!(one(|a| a.lea(eax, ptr(rcx + 4))).step, None);
-        assert_eq!(one(|a| a.inc(al)).step, None);
+        assert_eq!(one(|a| a.sub(ecx, -1)).step(), Some(Step { reg: Reg(1), by: 1 }));
+        assert_eq!(one(|a| a.lea(eax, ptr(rax - 4))).step(), Some(Step { reg: Reg(0), by: -4 }));
+        assert_eq!(one(|a| a.lea(eax, ptr(rcx + 4))).step(), None);
+        assert_eq!(one(|a| a.inc(al)).step(), None);
 
         let sub = one(|a| a.sub(rsp, 40));
-        assert_eq!((sub.step, sub.sp_change), (None, -40));
+        assert_eq!((sub.step(), sub.sp_change), (None, -40));
         assert_eq!(one(|a| a.lea(rsp, ptr(rsp + 16))).sp_change, 16);
         assert_eq!(one(|a| a.and(rsp, -32)).sp_change, 0);
         let push = one(|a| a.push(rbx));
         assert_eq!((push.sp_change, push.mem), (-8, None));
         assert_eq!((push.reads, push.writes), (regs(&[3, 4]), regs(&[4])));
+    }
+
+    fn sets(to: u8, base: Option<u8>, index: Option<u8>, scale: i64, disp: i64) -> Option<Sum> {
+        Some(Sum { to: Reg(to), base: base.map(Reg), index: index.map(Reg), scale, disp })
+    }
+
+    #[test]
+    fn copies_and_constants() {
+        assert_eq!(one(|a| a.mov(rax, rcx)).sets, sets(0, Some(1), None, 1, 0));
+        assert_eq!(one(|a| a.mov(eax, ecx)).sets, sets(0, Some(1), None, 1, 0));
+        assert_eq!(one(|a| a.movsxd(rax, ecx)).sets, sets(0, Some(1), None, 1, 0));
+        assert_eq!(one(|a| a.mov(rbx, rsp)).sets, sets(3, Some(4), None, 1, 0));
+        assert_eq!(one(|a| a.mov(rax, -1_i64)).sets, sets(0, None, None, 1, -1));
+        assert_eq!(one(|a| a.mov(eax, -1)).sets, sets(0, None, None, 1, 0xffff_ffff));
+        assert_eq!(one(|a| a.xor(eax, eax)).sets, sets(0, None, None, 1, 0));
+        assert_eq!(one(|a| a.sub(rdx, rdx)).sets, sets(2, None, None, 1, 0));
+    }
+
+    #[test]
+    fn sums_and_products() {
+        assert_eq!(one(|a| a.add(rax, 8)).sets, sets(0, Some(0), None, 1, 8));
+        assert_eq!(one(|a| a.sub(rax, 8)).sets, sets(0, Some(0), None, 1, -8));
+        assert_eq!(one(|a| a.add(rax, rcx)).sets, sets(0, Some(0), Some(1), 1, 0));
+        assert_eq!(one(|a| a.add(rax, rax)).sets, sets(0, Some(0), Some(0), 1, 0));
+        assert_eq!(one(|a| a.sub(rax, rcx)).sets, sets(0, Some(0), Some(1), -1, 0));
+        assert_eq!(one(|a| a.add(rax, rsp)).sets, sets(0, Some(0), Some(4), 1, 0));
+        assert_eq!(one(|a| a.inc(rcx)).sets, sets(1, Some(1), None, 1, 1));
+        assert_eq!(one(|a| a.dec(ecx)).sets, sets(1, Some(1), None, 1, -1));
+        assert_eq!(one(|a| a.neg(rax)).sets, sets(0, None, Some(0), -1, 0));
+        assert_eq!(one(|a| a.shl(rax, 3)).sets, sets(0, None, Some(0), 8, 0));
+        assert_eq!(one(|a| a.shl(eax, 1)).sets, sets(0, None, Some(0), 2, 0));
+        assert_eq!(one(|a| a.imul_3(rax, rcx, 12)).sets, sets(0, None, Some(1), 12, 0));
+        assert_eq!(one(|a| a.imul_3(eax, ecx, -3)).sets, sets(0, None, Some(1), -3, 0));
+    }
+
+    #[test]
+    fn addresses_as_sums() {
+        assert_eq!(one(|a| a.lea(rax, ptr(rcx + rdx * 4 + 8))).sets, sets(0, Some(1), Some(2), 4, 8));
+        assert_eq!(one(|a| a.lea(eax, ptr(rcx + rcx))).sets, sets(0, Some(1), Some(1), 1, 0));
+        assert_eq!(one(|a| a.lea(rax, ptr(rcx * 8))).sets, sets(0, None, Some(1), 8, 0));
+        assert_eq!(one(|a| a.lea(rax, ptr(rsp - 16))).sets, sets(0, Some(4), None, 1, -16));
+        // lea rax, [rip + 0xff9], seven bytes long, at 0x1000.
+        let relative = decoded(&[0x48, 0x8d, 0x05, 0xf9, 0x0f, 0x00, 0x00]);
+        assert_eq!(relative.sets, sets(0, None, None, 1, 0x2000));
+    }
+
+    #[test]
+    fn values_that_are_no_sum() {
+        assert_eq!(one(|a| a.mov(ax, cx)).sets, None);
+        assert_eq!(one(|a| a.add(al, 1)).sets, None);
+        assert_eq!(one(|a| a.cmove(rax, rcx)).sets, None);
+        assert_eq!(one(|a| a.mov(rax, qword_ptr(rcx))).sets, None);
+        assert_eq!(one(|a| a.add(rax, qword_ptr(rcx))).sets, None);
+        assert_eq!(one(|a| a.mov(qword_ptr(rax), rcx)).sets, None);
+        assert_eq!(one(|a| a.shl(rax, cl)).sets, None);
+        assert_eq!(one(|a| a.imul_2(rax, rcx)).sets, None);
+        assert_eq!(one(|a| a.imul(rcx)).sets, None);
+        assert_eq!(one(|a| a.sub(rsp, 40)).sets, None);
+        assert_eq!(one(|a| a.mov(rsp, rbp)).sets, None);
     }
 
     #[test]

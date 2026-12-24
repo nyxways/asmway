@@ -343,7 +343,7 @@ mod tests {
             mem: None,
             reads: RegSet::default(),
             writes: RegSet::default(),
-            step: None,
+            sets: None,
             frame_address: None,
             vectors_read: VecSet::default(),
             vectors_written: VecSet::default(),

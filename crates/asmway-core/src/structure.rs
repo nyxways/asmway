@@ -579,7 +579,7 @@ mod tests {
             writes: RegSet::default(),
             vectors_read: VecSet::default(),
             vectors_written: VecSet::default(),
-            step: None,
+            sets: None,
             frame_address: None,
             sp_change: 0,
             kind: 0,

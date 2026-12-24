@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::model::{Block, Callee, Cfg, Check, CheckKind, Class, Flow, Image, Insn, Loop, Mem, Reg, Shape, Spills};
+use crate::model::{
+    Block, Callee, Cfg, Check, CheckKind, Class, Facts, Flow, Image, Insn, Loop, Mem, Reg, Shape, Spills,
+};
+use crate::turn::Turn;
 
 /// How many blocks a check is followed through to the call that does not return.
 const PANIC_PATH: usize = 8;
@@ -10,8 +13,8 @@ const PANIC_PATH: usize = 8;
 /// How many blocks a branch is followed through to the inner loop that they make ready.
 const PREHEADER_PATH: usize = 8;
 
-/// Loops with more blocks than this have no stride: finding the blocks of every turn is quadratic.
-const STRIDE_BLOCKS: usize = 512;
+/// Loops with more blocks than this are not followed through a turn.
+const TURN_BLOCKS: usize = 512;
 
 /// One shape for each loop, then the one of the instructions in no loop.
 #[must_use]
@@ -53,7 +56,12 @@ pub fn shapes(image: &Image, cfg: &Cfg, loops: &[Loop], spills: &Spills) -> (Vec
 
 /// The shape of the blocks `own`: those of `around` that are in no inner loop, or those in no loop.
 fn shape(image: &Image, cfg: &Cfg, around: Option<&Loop>, own: &[usize], spills: &Spills, framed: bool) -> Shape {
+    let turn = around.filter(|one| one.blocks.len() <= TURN_BLOCKS).map(|one| Turn::of(cfg, one, own));
     let written = around.map_or([0; 64], |one| writes(cfg, one));
+    let fixed = |index: usize, mem: &Mem| {
+        let known = turn.as_ref().and_then(|turn| turn.grows(turn.address(index)?));
+        invariant(mem, &written) || known == Some(0)
+    };
     let mut shape = Shape { copies: 1, ..Shape::default() };
     let mut accesses = Vec::new();
     let mut work: BTreeMap<(Class, u16), u32> = BTreeMap::new();
@@ -62,13 +70,16 @@ fn shape(image: &Image, cfg: &Cfg, around: Option<&Loop>, own: &[usize], spills:
         for (index, insn) in (here.first..).zip(cfg.insns_of(block)) {
             let facts = &insn.facts;
             shape.insns = shape.insns.saturating_add(1);
-            if !matches!(facts.class, Class::Control | Class::Nothing) {
+            // What comes out the same in every turn is no work on an element, though the compiler left it in the loop.
+            let same = around.is_some() && comes_out_the_same(facts, &written);
+            if !same && !matches!(facts.class, Class::Control | Class::Nothing) {
                 let count = shape.classes.entry(facts.class).or_default();
                 *count = count.saturating_add(1);
             }
             // `Move` and `IntAdd` are the loop's own as much as its work.
             let call = matches!(insn.flow, Flow::Call(_));
-            if call || !matches!(facts.class, Class::Move | Class::Control | Class::IntAdd | Class::Nothing) {
+            let works = !matches!(facts.class, Class::Move | Class::Control | Class::IntAdd | Class::Nothing);
+            if call || (works && !same) {
                 let count = work.entry((facts.class, facts.kind)).or_default();
                 *count = count.saturating_add(1);
             }
@@ -99,19 +110,21 @@ fn shape(image: &Image, cfg: &Cfg, around: Option<&Loop>, own: &[usize], spills:
                 !spills.shared.contains(&index) && (mem.base == Some(Reg::SP) || (framed && mem.base == Some(Reg::BP)));
             if mem.read && !spill_load {
                 shape.loads = shape.loads.saturating_add(1);
-                let constant = mem.base.is_none() && mem.index.is_none();
-                if around.is_some() && !stack && !constant && invariant(&mem, &written) {
+                let sum = turn.as_ref().and_then(|turn| turn.address(index));
+                let constant =
+                    (mem.base.is_none() && mem.index.is_none()) || sum.is_some_and(|sum| sum.parts().next().is_none());
+                if around.is_some() && !stack && !constant && fixed(index, &mem) {
                     shape.fixed_loads.push(insn.address);
                 }
             }
             if mem.write && !spill_store {
                 shape.stores = shape.stores.saturating_add(1);
-                if around.is_some() && !stack && invariant(&mem, &written) {
+                if around.is_some() && !stack && fixed(index, &mem) {
                     shape.fixed_stores.push(insn.address);
                 }
             }
             if !spill_store && !spill_load {
-                accesses.push((mem, facts.class));
+                accesses.extend(Access::of(turn.as_ref(), index, mem, facts));
             }
         }
         let check = check(image, cfg, here);
@@ -128,7 +141,8 @@ fn shape(image: &Image, cfg: &Cfg, around: Option<&Loop>, own: &[usize], spills:
     }
     if let Some(one) = around {
         shape.branches_passed = most_passed(cfg, one, &shape.branches);
-        shape.stride = stride(cfg, one, own, &written, &accesses);
+        shape.shuffles_passed = most_passed(cfg, one, &shape.shuffles);
+        shape.stride = stride(&accesses);
         shape.copies = copies(&accesses, shape.stride, &work);
     }
     shape
@@ -195,12 +209,13 @@ fn choice(cfg: &Cfg, around: &Loop, own: &[usize], block: &Block) -> Option<u64>
     chooses.then_some(last.address)
 }
 
-/// The most of these branches that are on one way through the loop, from the header until it comes back to it or leaves.
-fn most_passed(cfg: &Cfg, around: &Loop, branches: &[u64]) -> u32 {
-    if branches.is_empty() {
+/// The most of the instructions at these addresses that are on one way through the loop, from the header until it comes back to it or leaves.
+fn most_passed(cfg: &Cfg, around: &Loop, counted: &[u64]) -> u32 {
+    if counted.is_empty() {
         return 0;
     }
-    // Blocks that are left for good, with the most branches from there on. A block that is open and met again is the
+    let counted: BTreeSet<u64> = counted.iter().copied().collect();
+    // Blocks that are left for good, with the most of them from there on. A block that is open and met again is the
     // start of an inner loop, whose way back is not followed.
     let mut done: BTreeMap<usize, u32> = BTreeMap::new();
     let mut open = BTreeSet::from([around.header]);
@@ -215,8 +230,8 @@ fn most_passed(cfg: &Cfg, around: &Loop, branches: &[u64]) -> u32 {
             continue;
         }
         let after = here.next.iter().filter_map(|next| done.get(next)).max().copied().unwrap_or(0);
-        let own = last_insn(cfg, here).is_some_and(|last| branches.contains(&last.address));
-        done.insert(at, after.saturating_add(u32::from(own)));
+        let own = cfg.insns_of(at).iter().filter(|insn| counted.contains(&insn.address)).count();
+        done.insert(at, after.saturating_add(u32::try_from(own).unwrap_or(u32::MAX)));
     }
     done.get(&around.header).copied().unwrap_or(0)
 }
@@ -259,88 +274,78 @@ fn count_of(written: &[u32; 64], reg: Reg) -> u32 {
     written.get(usize::from(reg.0 & 63)).copied().unwrap_or_default()
 }
 
+/// Whether the instruction only computes, from general registers that the loop does not write.
+fn comes_out_the_same(facts: &Facts, written: &[u32; 64]) -> bool {
+    let from = facts.reads.0;
+    facts.mem.is_none()
+        && from != 0
+        && facts.vectors_read.0 == 0
+        && facts.writes.0 != 0
+        && (0..64).map(Reg).filter(|&reg| facts.reads.has(reg)).all(|reg| count_of(written, reg) == 0)
+}
+
 /// Whether the address is the same in every turn of the loop.
 fn invariant(mem: &Mem, written: &[u32; 64]) -> bool {
     [mem.base, mem.index].into_iter().flatten().all(|reg| count_of(written, reg) == 0)
 }
 
-/// Whether no path goes from the header round to the header without this block.
-fn in_every_turn(cfg: &Cfg, around: &Loop, block: usize) -> bool {
-    if block == around.header {
-        return true;
-    }
-    let mut seen = BTreeSet::new();
-    let mut open = vec![around.header];
-    while let Some(at) = open.pop() {
-        let Some(here) = cfg.blocks.get(at) else { continue };
-        for &next in &here.next {
-            if next == around.header {
-                return false;
-            }
-            if next != block && around.blocks.binary_search(&next).is_ok() && seen.insert(next) {
-                open.push(next);
-            }
-        }
-    }
-    true
-}
-
-fn stride(cfg: &Cfg, around: &Loop, own: &[usize], written: &[u32; 64], accesses: &[(Mem, Class)]) -> Option<u64> {
-    if around.blocks.len() > STRIDE_BLOCKS {
-        return None;
-    }
-    let mut steps = BTreeMap::new();
-    for &block in own {
-        let found: Vec<_> = cfg
-            .insns_of(block)
-            .iter()
-            .filter_map(|insn| insn.facts.step)
-            .filter(|step| count_of(written, step.reg) == 1)
-            .collect();
-        if !found.is_empty() && in_every_turn(cfg, around, block) {
-            steps.extend(found.into_iter().map(|step| (step.reg, step.by)));
-        }
-    }
-    let step_of = |reg: Option<Reg>| match reg {
-        Some(reg) if count_of(written, reg) != 0 => steps.get(&reg).copied(),
-        _ => Some(0),
-    };
-    let mut counts: BTreeMap<u64, u32> = BTreeMap::new();
-    for (mem, _) in accesses {
-        if mem.base == Some(Reg::SP) || invariant(mem, written) {
-            continue;
-        }
-        let (Some(base), Some(index)) = (step_of(mem.base), step_of(mem.index)) else { continue };
-        let by = base.wrapping_add(index.wrapping_mul(i64::from(mem.scale))).unsigned_abs();
-        if by != 0 {
-            let count = counts.entry(by).or_default();
-            *count = count.saturating_add(1);
-        }
-    }
-    counts.into_iter().max_by_key(|&(by, count)| (count, by)).map(|(by, _)| by)
+/// One load or store of a turn.
+struct Access {
+    alike: Alike,
+    disp: i64,
+    /// How far the address gets from one turn to the next. `None`: not known, or the stack.
+    by: Option<u64>,
 }
 
 /// Accesses that differ in the displacement only. The class keeps apart the compare and the load of one element,
 /// which an unrolled loop can have at displacements of their own.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Alike {
-    base: Option<Reg>,
-    index: Option<Reg>,
-    scale: u8,
+    /// Registers with what each is multiplied by: at the start of the turn where that is known.
+    parts: Vec<(Reg, i64)>,
     size: u16,
     read: bool,
     write: bool,
     class: Class,
 }
 
-fn copies(accesses: &[(Mem, Class)], stride: Option<u64>, work: &BTreeMap<(Class, u16), u32>) -> u32 {
+impl Access {
+    /// Two for an instruction that loads or stores two vectors.
+    fn of(turn: Option<&Turn>, index: usize, mem: Mem, facts: &Facts) -> impl Iterator<Item = Self> + use<> {
+        let Mem { base, index: by, scale, disp, size, read, write } = mem;
+        let vector = u16::from(facts.packed);
+        let pair = vector != 0 && size == vector.saturating_mul(2);
+        let size = if pair { vector } else { size };
+        let sum = turn.and_then(|turn| turn.address(index));
+        let raw = || base.map(|reg| (reg, 1)).into_iter().chain(by.map(|reg| (reg, i64::from(scale)))).collect();
+        let parts = sum.map_or_else(raw, |sum| sum.parts().collect());
+        let by = turn.zip(sum).filter(|_| base != Some(Reg::SP)).and_then(|(turn, sum)| turn.grows(sum));
+        let alike = Alike { parts, size, read, write, class: facts.class };
+        let disp = sum.map_or(disp, |sum| sum.constant);
+        let by = by.map(i64::unsigned_abs);
+        let second = pair.then(|| disp.wrapping_add(size.into()));
+        [Some(disp), second].into_iter().flatten().map(move |disp| Self { alike: alike.clone(), disp, by })
+    }
+
+    fn on_stack(&self) -> bool {
+        self.alike.parts.iter().any(|&(reg, _)| reg == Reg::SP)
+    }
+}
+
+/// How far most of the accesses get in one turn.
+fn stride(accesses: &[Access]) -> Option<u64> {
+    let mut counts: BTreeMap<u64, u32> = BTreeMap::new();
+    for by in accesses.iter().filter_map(|access| access.by).filter(|&by| by != 0) {
+        let count = counts.entry(by).or_default();
+        *count = count.saturating_add(1);
+    }
+    counts.into_iter().max_by_key(|&(by, count)| (count, by)).map(|(by, _)| by)
+}
+
+fn copies(accesses: &[Access], stride: Option<u64>, work: &BTreeMap<(Class, u16), u32>) -> u32 {
     let mut groups: BTreeMap<Alike, BTreeSet<i64>> = BTreeMap::new();
-    for &(mem, class) in accesses {
-        if mem.base == Some(Reg::SP) || (mem.base.is_none() && mem.index.is_none()) {
-            continue;
-        }
-        let Mem { base, index, scale, size, read, write, disp } = mem;
-        groups.entry(Alike { base, index, scale, size, read, write, class }).or_default().insert(disp);
+    for access in accesses.iter().filter(|access| !access.on_stack() && !access.alike.parts.is_empty()) {
+        groups.entry(access.alike.clone()).or_default().insert(access.disp);
     }
     // Work is there once for each copy. Counts of 1 are left out: the loop's own compare is one.
     let mut classes: BTreeMap<Class, u32> = BTreeMap::new();
@@ -351,30 +356,49 @@ fn copies(accesses: &[(Mem, Class)], stride: Option<u64>, work: &BTreeMap<(Class
     let least = classes.into_values().filter(|&count| count > 1).min();
     // Compilers do not write every copy the same way, but one operation at least is in all of them.
     let most = work.values().copied().max();
+    // Gathering the fields of one element takes several shuffles.
+    let apart = work.iter().filter(|((class, _), _)| *class != Class::Shuffle).map(|(_, &count)| count).max();
+    let worked = |copies: u32| most.is_none_or(|most| most >= copies && least.is_some_and(|least| least >= copies));
     let mut found: BTreeMap<u32, u32> = BTreeMap::new();
     for disps in groups.values() {
-        let mut gaps = disps.iter().zip(disps.iter().skip(1)).map(|(low, high)| high.abs_diff(*low));
-        let Some(gap) = gaps.next() else { continue };
-        if !gaps.all(|other| other == gap) {
-            continue;
-        }
         let Ok(members) = u32::try_from(disps.len()) else { continue };
-        if stride.is_some_and(|stride| gap.checked_mul(u64::from(members)) != Some(stride)) {
-            continue;
-        }
-        if most.is_some_and(|most| most < members) || (most.is_some() && least.is_none_or(|least| least < members)) {
-            continue;
-        }
-        let count = found.entry(members).or_default();
+        // An element can have several fields, so that there are fewer copies than places.
+        let several = (2..=members).rev().filter(|copies| members.checked_rem(*copies) == Some(0));
+        let copies = match stride {
+            Some(stride) => several.into_iter().find(|&copies| {
+                // With fields, no operation is there more often than there are copies: else it is unknown what repeats.
+                repeats(disps, stride, copies) && worked(copies) && (copies == members || apart == Some(copies))
+            }),
+            None => even(disps).then_some(members).filter(|&copies| copies > 1 && worked(copies)),
+        };
+        let Some(copies) = copies else { continue };
+        let count = found.entry(copies).or_default();
         *count = count.saturating_add(1);
     }
-    found.into_iter().max_by_key(|&(members, count)| (count, members)).map_or(1, |(members, _)| members)
+    found.into_iter().max_by_key(|&(copies, count)| (count, copies)).map_or(1, |(copies, _)| copies)
+}
+
+/// Whether the places of one turn are those of one copy, again and again.
+fn repeats(disps: &BTreeSet<i64>, stride: u64, copies: u32) -> bool {
+    let Some(shift) = stride.checked_div(copies.into()).filter(|_| stride.checked_rem(copies.into()) == Some(0)) else {
+        return false;
+    };
+    let (Ok(stride), Ok(shift)) = (i64::try_from(stride), i64::try_from(shift)) else { return false };
+    let within = |disp: i64| disp.checked_rem_euclid(stride);
+    let places: BTreeSet<_> = disps.iter().map(|&disp| within(disp)).collect();
+    places.len() == disps.len() && disps.iter().all(|&disp| places.contains(&within(disp.wrapping_add(shift))))
+}
+
+/// Whether each of the places is as far from the next.
+fn even(disps: &BTreeSet<i64>) -> bool {
+    let mut gaps = disps.iter().zip(disps.iter().skip(1)).map(|(low, high)| high.abs_diff(*low));
+    gaps.next().is_some_and(|first| gaps.all(|gap| gap == first))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Facts, FrameAddress, RegSet, Step, VecSet};
+    use crate::model::{FrameAddress, RegSet, Sum, VecSet};
 
     const RCX: Reg = Reg(1);
     const R10: Reg = Reg(10);
@@ -386,7 +410,7 @@ mod tests {
             mem: None,
             reads: RegSet::default(),
             writes: RegSet::default(),
-            step: None,
+            sets: None,
             frame_address: None,
             vectors_read: VecSet::default(),
             vectors_written: VecSet::default(),
@@ -409,7 +433,7 @@ mod tests {
     fn add(reg: Reg, by: i64) -> Insn {
         let mut one = plain(Class::IntAdd);
         one.facts.writes.add(reg);
-        one.facts.step = Some(Step { reg, by });
+        one.facts.sets = Some(Sum { to: reg, base: Some(reg), index: None, scale: 1, disp: by });
         one
     }
 

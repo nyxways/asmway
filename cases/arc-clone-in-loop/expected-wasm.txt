@@ -1,0 +1,7 @@
+instructions 82 106
++ 16-byte vectors in the main loop
+- 1 branch in the main loop
+- 1 call to <alloc::sync::Arc<u32>>::drop_slow in the main loop
+- 1 other check in the main loop
+- 3 loads from a fixed address in the main loop
+- 3 stores to a fixed address in the main loop

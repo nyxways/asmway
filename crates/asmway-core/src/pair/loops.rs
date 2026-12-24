@@ -107,8 +107,15 @@ fn kind(class: Class) -> u8 {
     }
 }
 
+/// A fused operation counts as the two that it does: the vector loop and what is left over can differ in that.
 fn work_classes(shape: &Shape) -> BTreeSet<Class> {
-    shape.classes.iter().filter(|&(&class, &count)| count > 0 && kind(class) != 0).map(|(&class, _)| class).collect()
+    let there = shape.classes.iter().filter(|&(&class, &count)| count > 0 && kind(class) != 0).map(|(&class, _)| class);
+    there
+        .flat_map(|class| match class {
+            Class::FloatFused => vec![Class::FloatAdd, Class::FloatMul],
+            _ => vec![class],
+        })
+        .collect()
 }
 
 /// How far a turn gets. Without a stride: every copy handles at least one vector, or one 4-byte value.
@@ -118,7 +125,9 @@ fn advance(shape: &Shape) -> u64 {
 
 /// Whether `small` can be what runs before or after `big` for the elements that `big` does not take.
 fn serves(small: &Shape, big: &Shape) -> bool {
-    let less = advance(small) < advance(big);
+    // A scalar loop that gets as far as the vector loop is there for data on which vectors cannot be used.
+    let instead = small.packed == 0 && big.packed != 0 && advance(small) == advance(big);
+    let less = instead || advance(small) < advance(big);
     let fits = match (small.stride, big.stride) {
         (Some(s), Some(b)) => less && b.checked_rem(s) == Some(0),
         _ => less,

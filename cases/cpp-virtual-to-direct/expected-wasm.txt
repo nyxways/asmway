@@ -1,0 +1,5 @@
+instructions 82 103
+- 1 call to a function without a name in the main loop
+- 1 call to a function without a name outside the loops
+- 1 load from a fixed address in the main loop
+~ unrolled by 2 -> 4 in the main loop (inferred)

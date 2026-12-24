@@ -11,7 +11,7 @@ use wasmparser::{
     SubType,
 };
 
-use crate::model::{Class, Facts, Flow, FrameAddress, Function, Image, Insn, Mem, Reg, RegSet, Signature, Step};
+use crate::model::{Class, Facts, Flow, FrameAddress, Function, Image, Insn, Mem, Reg, RegSet, Signature, Sum};
 use crate::names::check_kind;
 
 /// A higher operand stack is taken for damage: only calls with huge signatures, which no module has, grow one this
@@ -198,14 +198,14 @@ struct Term {
     scale: u8,
 }
 
-/// The sum of up to two terms and a constant.
+/// The sum of up to two terms of locals and a constant.
 #[derive(Debug, Clone, Copy)]
-struct Sum {
+struct Linear {
     terms: [Option<Term>; 2],
     constant: i64,
 }
 
-impl Sum {
+impl Linear {
     fn constant(constant: i64) -> Self {
         Self { terms: [None, None], constant }
     }
@@ -233,7 +233,7 @@ impl Sum {
 }
 
 /// What a stack place holds. `None`: not known.
-type Value = Option<Sum>;
+type Value = Option<Linear>;
 
 fn combine(op: &Operator<'_>, first: Value, second: Value) -> Value {
     let (first, second) = (first?, second?);
@@ -241,7 +241,7 @@ fn combine(op: &Operator<'_>, first: Value, second: Value) -> Value {
         Operator::I32Add | Operator::I64Add => first.add(second),
         Operator::I32Sub | Operator::I64Sub => {
             let by = second.only_constant()?;
-            Some(Sum { constant: first.constant.wrapping_sub(by), ..first })
+            Some(Linear { constant: first.constant.wrapping_sub(by), ..first })
         }
         Operator::I32Shl | Operator::I64Shl => {
             let by = second.only_constant().filter(|by| (0..=3).contains(by))?;
@@ -253,6 +253,16 @@ fn combine(op: &Operator<'_>, first: Value, second: Value) -> Value {
         },
         _ => None,
     }
+}
+
+/// `to = base + disp`: a copy without `disp`, a constant without `base`.
+fn plus(to: Reg, base: Option<Reg>, disp: i64) -> Sum {
+    Sum { to, base, index: None, scale: 1, disp }
+}
+
+/// `to = index * scale`.
+fn scaled(to: Reg, index: Reg, scale: i64) -> Sum {
+    Sum { to, base: None, index: Some(index), scale, disp: 0 }
 }
 
 fn local_register(local: u32) -> Option<Reg> {
@@ -546,10 +556,11 @@ impl Walk<'_> {
                     facts.reads.add(reg);
                 }
                 facts.writes = places(depth, depth.saturating_add(1));
+                facts.sets = place(depth).zip(local_register(local_index)).map(|(to, from)| plus(to, Some(from), 0));
                 let version = self.version(local_index);
                 let term = Term { local: local_index, version, scale: 1 };
                 self.replace(depth, 1)?;
-                *self.stack.last_mut()? = Some(Sum { terms: [Some(term), None], constant: 0 });
+                *self.stack.last_mut()? = Some(Linear { terms: [Some(term), None], constant: 0 });
                 self.emit(at, after, Flow::Next, facts);
             }
             Operator::LocalSet { local_index } => self.set(local_index, false, at, after)?,
@@ -593,17 +604,22 @@ impl Walk<'_> {
         facts.reads = places(top, top.saturating_add(1));
         if let Some(reg) = local_register(local) {
             facts.writes.add(reg);
-            if let Some(Sum { terms: [Some(term), None], constant }) = value
+            // A step is said of the local itself, not of the place that the value comes through.
+            if let Some(Linear { terms: [Some(term), None], constant }) = value
                 && (term.local, term.version, term.scale) == (local, version, 1)
                 && constant != 0
             {
                 facts.class = Class::IntAdd;
                 facts.reads.add(reg);
-                facts.step = Some(Step { reg, by: constant });
+                facts.sets = Some(plus(reg, Some(reg), constant));
+            } else if let Some(constant) = value.and_then(Linear::only_constant) {
+                facts.sets = Some(plus(reg, None, constant));
+            } else {
+                facts.sets = place(top).map(|from| plus(reg, Some(from), 0));
             }
         }
         match value {
-            Some(Sum { terms: [Some(Term { local: STACK, scale: 1, .. }), None], .. }) => {
+            Some(Linear { terms: [Some(Term { local: STACK, scale: 1, .. }), None], .. }) => {
                 self.frame_locals.insert(local)
             }
             _ => self.frame_locals.remove(&local),
@@ -612,7 +628,7 @@ impl Walk<'_> {
         self.versions.insert(local, version);
         if keep {
             let term = Term { local, version, scale: 1 };
-            *self.stack.last_mut()? = Some(Sum { terms: [Some(term), None], constant: 0 });
+            *self.stack.last_mut()? = Some(Linear { terms: [Some(term), None], constant: 0 });
         } else {
             self.stack.truncate(top);
         }
@@ -637,10 +653,10 @@ impl Walk<'_> {
             }
         }
         let result = match *op {
-            Operator::I32Const { value } => Some(Sum::constant(value.into())),
-            Operator::I64Const { value } => Some(Sum::constant(value)),
+            Operator::I32Const { value } => Some(Linear::constant(value.into())),
+            Operator::I64Const { value } => Some(Linear::constant(value)),
             Operator::GlobalGet { global_index: 0 } => {
-                Some(Sum { terms: [Some(Term { local: STACK, version: 0, scale: 1 }), None], constant: 0 })
+                Some(Linear { terms: [Some(Term { local: STACK, version: 0, scale: 1 }), None], constant: 0 })
             }
             _ => match self.stack.get(low..) {
                 Some(&[first, second]) => combine(op, first, second),
@@ -648,12 +664,13 @@ impl Walk<'_> {
             },
         };
         // The frame plus a constant is mostly an address for a call: LLVM puts the offset of an access into the access.
-        if let (Operator::I32Add, Some(Sum { terms: [Some(term), None], constant })) = (op, result)
+        if let (Operator::I32Add, Some(Linear { terms: [Some(term), None], constant })) = (op, result)
             && self.frame_locals.contains(&term.local)
             && term.scale == 1
         {
             facts.frame_address = Some(FrameAddress { base: Reg::SP, offset: Some(constant) });
         }
+        facts.sets = self.sets(op, low, result);
         self.replace(low, pushes)?;
         facts.writes = places(low, self.stack.len());
         if let (1, Some(top)) = (pushes, self.stack.last_mut()) {
@@ -661,6 +678,50 @@ impl Walk<'_> {
         }
         self.emit(at, after, Flow::Next, facts);
         Some(())
+    }
+
+    /// What the operator sets the place of its result to, from its operands in the places from `low` up.
+    fn sets(&self, op: &Operator<'_>, low: usize, result: Value) -> Option<Sum> {
+        let to = place(low)?;
+        if let Some(constant) = result.and_then(Linear::only_constant) {
+            return Some(plus(to, None, constant));
+        }
+        let known = |depth: usize| self.stack.get(depth).copied().flatten().and_then(Linear::only_constant);
+        // The first operand is in `to`.
+        let above = low.checked_add(1)?;
+        let second = place(above);
+        match op {
+            Operator::GlobalGet { global_index: 0 } => Some(plus(to, Some(Reg::SP), 0)),
+            Operator::I32WrapI64 | Operator::I64ExtendI32S => {
+                Some(known(low).map_or_else(|| plus(to, Some(to), 0), |value| plus(to, None, value)))
+            }
+            Operator::I64ExtendI32U => Some(
+                known(low).map_or_else(|| plus(to, Some(to), 0), |value| plus(to, None, value & i64::from(u32::MAX))),
+            ),
+            Operator::I32Add | Operator::I64Add => Some(match (known(low), known(above)) {
+                (_, Some(by)) => plus(to, Some(to), by),
+                (Some(by), None) => plus(to, Some(second?), by),
+                (None, None) => Sum { to, base: Some(to), index: Some(second?), scale: 1, disp: 0 },
+            }),
+            Operator::I32Sub | Operator::I64Sub => Some(match (known(low), known(above)) {
+                (_, Some(by)) => plus(to, Some(to), by.wrapping_neg()),
+                (from, None) => Sum {
+                    to,
+                    base: from.is_none().then_some(to),
+                    index: Some(second?),
+                    scale: -1,
+                    disp: from.unwrap_or(0),
+                },
+            }),
+            Operator::I32Mul | Operator::I64Mul => match (known(low), known(above)) {
+                (_, Some(factor)) => Some(scaled(to, to, factor)),
+                (Some(factor), None) => Some(scaled(to, second?, factor)),
+                (None, None) => None,
+            },
+            Operator::I32Shl => known(above).map(|by| scaled(to, to, 1 << (by & 31))),
+            Operator::I64Shl => known(above).map(|by| scaled(to, to, 1_i64.wrapping_shl((by & 63) as u32))),
+            _ => None,
+        }
     }
 
     fn on_stack(&self, local: u32) -> bool {
@@ -733,7 +794,7 @@ impl Walk<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Arch, Segment, Wasm};
+    use crate::model::{Arch, Segment, Step, Wasm};
 
     fn image(code: &[u8], wasm: Wasm) -> Image {
         let segment = Segment { address: 0x100, bytes: code.to_vec(), executable: true, writable: false };
@@ -801,12 +862,67 @@ mod tests {
         assert_eq!(at(&found, 0x111).mem, Some(store));
         assert_eq!(at(&found, 0x111).reads, set(&[0, 63, 62]));
         assert_eq!(at(&found, 0x10F).writes, set(&[3]));
-        assert_eq!(at(&found, 0x10F).step, None);
-        assert_eq!(at(&found, 0x119).step, Some(Step { reg: Reg(2), by: 16 }));
+        assert_eq!(at(&found, 0x10F).step(), None);
+        assert_eq!(at(&found, 0x119).step(), Some(Step { reg: Reg(2), by: 16 }));
         assert_eq!(at(&found, 0x119).class, Class::IntAdd);
         // Local 4 is register 6.
-        assert_eq!(at(&found, 0x122).step, Some(Step { reg: Reg(6), by: 2 }));
+        assert_eq!(at(&found, 0x122).step(), Some(Step { reg: Reg(6), by: 2 }));
         assert_eq!(at(&found, 0x122).writes, set(&[6]));
+    }
+
+    #[test]
+    fn sums_of_arithmetic() {
+        let code = [
+            0x20, 0x00, // 100 local.get 0
+            0x41, 0x05, // 102 i32.const 5
+            0x6A, // 104 i32.add
+            0x20, 0x01, // 105 local.get 1
+            0x6B, // 107 i32.sub
+            0x41, 0x03, // 108 i32.const 3
+            0x6C, // 10a i32.mul
+            0x41, 0x02, // 10b i32.const 2
+            0x74, // 10d i32.shl
+            0xAD, // 10e i64.extend_i32_u
+            0x1A, // 10f drop
+            0x0B, // 110 end
+        ];
+        let found = of(&code);
+        let sets = |address| at(&found, address).sets;
+        let top = Reg(63);
+        assert_eq!(sets(0x100), Some(plus(top, Some(Reg(0)), 0)));
+        assert_eq!(sets(0x102), Some(plus(Reg(62), None, 5)));
+        assert_eq!(sets(0x104), Some(plus(top, Some(top), 5)));
+        let difference = Sum { to: top, base: Some(top), index: Some(Reg(62)), scale: -1, disp: 0 };
+        assert_eq!(sets(0x107), Some(difference));
+        assert_eq!(sets(0x10A), Some(scaled(top, top, 3)));
+        assert_eq!(sets(0x10D), Some(scaled(top, top, 4)));
+        assert_eq!(sets(0x10E), Some(plus(top, Some(top), 0)));
+        assert_eq!(sets(0x10F), None);
+    }
+
+    #[test]
+    fn sums_of_constants_copies_and_loads() {
+        let code = [
+            0x41, 0x08, // 100 i32.const 8
+            0x20, 0x00, // 102 local.get 0
+            0x6B, // 104 i32.sub
+            0x21, 0x02, // 105 local.set 2
+            0x41, 0x07, // 107 i32.const 7
+            0x22, 0x02, // 109 local.tee 2
+            0x28, 0x02, 0x00, // 10b i32.load
+            0x1A, // 10e drop
+            0x23, 0x00, // 10f global.get 0
+            0x1A, // 111 drop
+            0x0B, // 112 end
+        ];
+        let found = of(&code);
+        let sets = |address| at(&found, address).sets;
+        let difference = Sum { to: Reg(63), base: None, index: Some(Reg(62)), scale: -1, disp: 8 };
+        assert_eq!(sets(0x104), Some(difference));
+        assert_eq!(sets(0x105), Some(plus(Reg(2), Some(Reg(63)), 0)));
+        assert_eq!(sets(0x109), Some(plus(Reg(2), None, 7)));
+        assert_eq!(sets(0x10B), None);
+        assert_eq!(sets(0x10F), Some(plus(Reg(63), Some(Reg::SP), 0)));
     }
 
     #[test]

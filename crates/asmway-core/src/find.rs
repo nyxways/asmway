@@ -173,8 +173,7 @@ fn widest(body: &Body, loops: &[usize], of: impl Fn(&Shape) -> u32) -> u32 {
 fn shuffles(body: &Body, loops: &[usize]) -> Tally {
     let mut total = Tally::default();
     for shape in loops.iter().filter_map(|&at| body.shapes.get(at)) {
-        let turns = usize::try_from(shape.unrolled()).unwrap_or(usize::MAX).max(1);
-        total.count = total.count.saturating_add(saturate(shape.shuffles.len().div_ceil(turns)));
+        total.count = total.count.saturating_add(shape.shuffles_passed.div_ceil(shape.unrolled().max(1)));
         total.at.extend(&shape.shuffles);
     }
     total
@@ -315,7 +314,7 @@ mod tests {
                 mem: None,
                 reads: RegSet::default(),
                 writes: RegSet::default(),
-                step: None,
+                sets: None,
                 frame_address: None,
                 vectors_read: VecSet::default(),
                 vectors_written: VecSet::default(),
@@ -445,10 +444,19 @@ mod tests {
 
     #[test]
     fn shuffles_are_news_when_they_halve_or_double() {
-        let of =
-            |packed, shuffles: &[u64]| body(vec![Shape { packed, shuffles: shuffles.to_vec(), ..shape() }], shape());
-        let four = Shape { packed: 32, copies: 4, stride: Some(128), shuffles: (1..=8).collect(), ..shape() };
-        let none = Shape { shuffles: Vec::new(), ..four.clone() };
+        let of = |packed, shuffles: &[u64]| {
+            let shuffles_passed = saturate(shuffles.len());
+            body(vec![Shape { packed, shuffles: shuffles.to_vec(), shuffles_passed, ..shape() }], shape())
+        };
+        let four = Shape {
+            packed: 32,
+            copies: 4,
+            stride: Some(128),
+            shuffles: (1..=8).collect(),
+            shuffles_passed: 8,
+            ..shape()
+        };
+        let none = Shape { shuffles: Vec::new(), shuffles_passed: 0, ..four.clone() };
         let found = findings(&body(vec![four], shape()), &body(vec![none], shape()), &single());
         let at: Vec<u64> = (1..=8).collect();
         assert_eq!(found, [finding(Change::Shuffle, Place::Main, (2, &at), (0, &[]), Basis::Read)]);
