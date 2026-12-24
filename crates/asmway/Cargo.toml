@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 asmway-core = { path = "../asmway-core" }
+asmway-watch = { path = "../asmway-watch" }
 
 [lints]
 workspace = true
