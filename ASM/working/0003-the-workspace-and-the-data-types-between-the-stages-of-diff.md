@@ -4,6 +4,8 @@ priority: 1
 kind: design
 area: core
 parent: #ASM-2
+owner: Ore U
+branch: feat/diff
 ---
 
 ## Why
