@@ -27,6 +27,7 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
     TRACE_PROFILE_INTERVAL, ThreadGuid, TraceProfileSourceConfigInfo, TraceProfileSourceListInfo,
     TraceQueryInformation, TraceSampledProfileIntervalInfo, TraceSetInformation, WNODE_FLAG_TRACED_GUID,
 };
+use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcessToken};
 use windows_sys::core::{BOOL, GUID};
 
@@ -42,11 +43,14 @@ const THREAD_START: u8 = 1;
 const THREAD_RUNDOWN: u8 = 3;
 /// Addresses from here on are those of the system, not of the process.
 const SYSTEM_SPACE: u64 = 0xffff_8000_0000_0000;
-/// The result of a source that already counts.
-const ERROR_WMI_ALREADY_ENABLED: u32 = 4212;
+/// The first build whose sessions take the system providers. An older one accepts them and sends nothing.
+const SYSTEM_PROVIDERS_BUILD: u32 = 20_348;
 
 /// The session that runs now, for when the console ends us before it is dropped. 0 for none.
 static RUNNING: AtomicU64 = AtomicU64::new(0);
+
+/// The intervals that were there before, packed, for the same case. 0 for none.
+static BEFORE: [AtomicU64; EVENTS.len()] = [const { AtomicU64::new(0) }; EVENTS.len()];
 
 /// A running count of the events of one process.
 pub(super) struct Counting {
@@ -60,6 +64,9 @@ pub(super) struct Counting {
 impl Counting {
     /// Starts to count before the process runs. `main_thread` is the thread that it already has.
     pub(super) fn start(process: u32, main_thread: u32) -> Result<Self, WatchError> {
+        if system_build()? < SYSTEM_PROVIDERS_BUILD {
+            return Err(WatchError::Failed("count before Windows build 20348", ERROR_NOT_SUPPORTED));
+        }
         let listed = sources()?;
         let chosen: Vec<(Event, &Source)> = EVENTS
             .iter()
@@ -71,10 +78,11 @@ impl Counting {
             return Err(WatchError::NoCounters);
         }
         allow_profiling()?;
-        let mut intervals = Intervals(Vec::new());
+        // WHY: declared before the session, so that it is dropped after it.
+        let intervals = Intervals::new();
         let mut counters = Vec::new();
-        for &(event, source) in &chosen {
-            counters.push((event, u64::from(intervals.set(source)?)));
+        for (slot, &(event, source)) in chosen.iter().enumerate() {
+            counters.push((event, u64::from(intervals.set(slot, source)?)));
         }
         let ids: Vec<u32> = chosen.iter().map(|(_, source)| source.id).collect();
         let (session, mut name) = Session::start()?;
@@ -87,9 +95,7 @@ impl Counting {
                 size_of_val(ids.as_slice()) as u32,
             )
         };
-        if code != ERROR_WMI_ALREADY_ENABLED {
-            check("choose the counters", code)?;
-        }
+        check("choose the counters", code)?;
         let collected = Collected {
             process,
             threads: BTreeSet::from([main_thread]),
@@ -97,9 +103,12 @@ impl Counting {
             sources: ids,
         };
         let consumer = Consumer::start(&mut name, collected)?;
-        session.enable(&SystemProcessProviderGuid, SYSTEM_PROCESS_KW_THREAD)?;
-        session.enable(&SystemProfileProviderGuid, SYSTEM_PROFILE_KW_PMC_PROFILE)?;
-        Ok(Self { session, consumer, counters, _intervals: intervals })
+        // WHY: built before the providers are enabled: on a failure the fields are dropped in their order, and the
+        // session must be stopped before the reading is waited for.
+        let counting = Self { session, consumer, counters, _intervals: intervals };
+        counting.session.enable(&SystemProcessProviderGuid, SYSTEM_PROCESS_KW_THREAD)?;
+        counting.session.enable(&SystemProfileProviderGuid, SYSTEM_PROFILE_KW_PMC_PROFILE)?;
+        Ok(counting)
     }
 
     /// Ends the count, after the process has ended.
@@ -123,6 +132,24 @@ fn check(what: &'static str, code: u32) -> Result<(), WatchError> {
         ERROR_NOT_SUPPORTED => Err(WatchError::NoCounters),
         _ => Err(WatchError::Failed(what, code)),
     }
+}
+
+// WHY: declared here because windows-sys has it only behind the feature of the driver kit. `GetVersionExW` gives an old
+// version to a program without a manifest.
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn RtlGetVersion(version: *mut OSVERSIONINFOW) -> i32;
+}
+
+fn system_build() -> Result<u32, WatchError> {
+    let mut version =
+        OSVERSIONINFOW { dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32, ..OSVERSIONINFOW::default() };
+    // SAFETY: the structure says its size and is a place for the answer.
+    let status = unsafe { RtlGetVersion(&mut version) };
+    if status < 0 {
+        return Err(WatchError::Failed("read the version of the system", status as u32));
+    }
+    Ok(version.dwBuildNumber)
 }
 
 /// Turns on the privilege to profile the system, which an account that has it holds turned off.
@@ -211,28 +238,51 @@ fn interval_within(least: u32, most: u32) -> u32 {
     if most > 0 && least <= most { EVERY.clamp(least, most) } else { EVERY }
 }
 
-/// The intervals that were there before, which are of the whole machine and are put back on drop.
-struct Intervals(Vec<TRACE_PROFILE_INTERVAL>);
+/// Puts the intervals of the whole machine back, on drop or when the console ends us.
+struct Intervals;
 
 impl Intervals {
+    fn new() -> Self {
+        // SAFETY: the handler is a function of this program that may run on any thread.
+        unsafe { SetConsoleCtrlHandler(Some(stop_on_interrupt), 1) };
+        Self
+    }
+
     /// Sets the interval of a source and gives the one that the system took.
-    fn set(&mut self, source: &Source) -> Result<u32, WatchError> {
-        let before = query_interval(source.id);
+    fn set(&self, slot: usize, source: &Source) -> Result<u32, WatchError> {
+        // Kept before the change, so that there is no moment at which an interrupt leaves it changed.
+        if let (Some(before), Some(kept)) = (query_interval(source.id), BEFORE.get(slot)) {
+            kept.store(pack(&before), Ordering::SeqCst);
+        }
         let wanted = TRACE_PROFILE_INTERVAL { Source: source.id, Interval: interval_within(source.least, source.most) };
         check("set the interval of a counter", set_interval(&wanted))?;
-        if let Some(before) = before {
-            self.0.push(before);
-        }
         Ok(query_interval(source.id).map_or(wanted.Interval, |now| now.Interval))
     }
 }
 
 impl Drop for Intervals {
     fn drop(&mut self) {
-        for before in &self.0 {
-            set_interval(before);
+        restore_intervals();
+        // SAFETY: removes the handler that `new` added.
+        unsafe { SetConsoleCtrlHandler(Some(stop_on_interrupt), 0) };
+    }
+}
+
+fn restore_intervals() {
+    for kept in &BEFORE {
+        let packed = kept.swap(0, Ordering::SeqCst);
+        if packed != 0 {
+            set_interval(&unpack(packed));
         }
     }
+}
+
+fn pack(interval: &TRACE_PROFILE_INTERVAL) -> u64 {
+    (u64::from(interval.Source) << 32) | u64::from(interval.Interval)
+}
+
+fn unpack(packed: u64) -> TRACE_PROFILE_INTERVAL {
+    TRACE_PROFILE_INTERVAL { Source: (packed >> 32) as u32, Interval: packed as u32 }
 }
 
 fn query_interval(source: u32) -> Option<TRACE_PROFILE_INTERVAL> {
@@ -290,12 +340,14 @@ fn stop_session(handle: CONTROLTRACE_HANDLE, name: *const u16) -> (u32, u64) {
     (code, lost)
 }
 
-/// A session outlives the process that made it, so it is stopped also when the console ends us.
+/// A session and a changed interval outlive the process that made them, so they are undone also when the console ends
+/// us.
 unsafe extern "system" fn stop_on_interrupt(_: u32) -> BOOL {
     let handle = RUNNING.swap(0, Ordering::SeqCst);
     if handle != 0 {
         stop_session(CONTROLTRACE_HANDLE { Value: handle }, null());
     }
+    restore_intervals();
     // The next handler goes on as it would have.
     0
 }
@@ -339,8 +391,6 @@ impl Session {
         }
         check("start to count", code)?;
         RUNNING.store(handle.Value, Ordering::SeqCst);
-        // SAFETY: the handler is a function of this program that may run on any thread.
-        unsafe { SetConsoleCtrlHandler(Some(stop_on_interrupt), 1) };
         Ok((Self { handle, stopped: false }, name))
     }
 
@@ -368,8 +418,6 @@ impl Drop for Session {
         }
         // Another session may have taken the place.
         let _ = RUNNING.compare_exchange(self.handle.Value, 0, Ordering::SeqCst, Ordering::SeqCst);
-        // SAFETY: removes the handler that `start` added.
-        unsafe { SetConsoleCtrlHandler(Some(stop_on_interrupt), 0) };
     }
 }
 
@@ -579,6 +627,12 @@ mod tests {
         assert_eq!(interval_within(1, 1000), 1000);
         assert_eq!(interval_within(0, 0), EVERY);
         assert_eq!(interval_within(9, 3), EVERY);
+    }
+
+    #[test]
+    fn an_interval_is_kept_as_it_was() {
+        let kept = unpack(pack(&TRACE_PROFILE_INTERVAL { Source: u32::MAX, Interval: 65_536 }));
+        assert_eq!((kept.Source, kept.Interval), (u32::MAX, 65_536));
     }
 
     #[test]

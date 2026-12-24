@@ -1,6 +1,6 @@
 # Design
 
-Status: layers 1 to 4 work. `diff`, `show`, `why` and `export` read x86-64 and AArch64 PE, COFF objects and ELF, and WebAssembly modules.
+Status: layers 1 to 4 work; counting with `--counters` has only been run by an account without the right to it. `diff`, `show`, `why` and `export` read x86-64 and AArch64 PE, COFF objects and ELF, and WebAssembly modules.
 
 ## Purpose
 
