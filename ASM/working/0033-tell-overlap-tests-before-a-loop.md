@@ -3,6 +3,8 @@ title: Tell overlap tests before a loop
 priority: 4
 kind: feature
 area: diff
+owner: Ore U
+branch: feat/findings
 ---
 
 ## Why
