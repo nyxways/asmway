@@ -1,9 +1,310 @@
 //! ELF executables and shared libraries.
 
-use super::LoadError;
-use crate::model::Image;
+use std::collections::BTreeMap;
+
+use object::{
+    Architecture, Object, ObjectKind, ObjectSection, ObjectSymbol, ObjectSymbolTable, RelocationFlags,
+    RelocationTarget, SectionFlags, SymbolKind, elf,
+};
+
+use super::{Known, LoadError};
+use crate::model::{Image, Segment};
+
+/// A section header can claim any size for memory that the file does not hold.
+const ZERO_LIMIT: usize = 64 << 20;
 
 pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
-    let _ = file;
-    Err(LoadError::Format)
+    if !file.starts_with(b"\x7fELF") {
+        return Err(LoadError::Format);
+    }
+    let object = object::File::parse(file).map_err(|_| LoadError::Damaged("ELF headers"))?;
+    if !matches!(object.kind(), ObjectKind::Executable | ObjectKind::Dynamic) {
+        return Err(LoadError::Format);
+    }
+    if object.architecture() != Architecture::X86_64 {
+        return Err(LoadError::Machine);
+    }
+
+    // One limit for all, as many headers can name the same bytes of the file.
+    let segments = segments(&object, file.len().saturating_add(ZERO_LIMIT))?;
+
+    let symbols = functions_of(object.symbols());
+    let dynamic = functions_of(object.dynamic_symbols());
+    let mut names = BTreeMap::new();
+    for known in symbols.iter().chain(&dynamic) {
+        if let Some(name) = &known.name {
+            names.entry(known.address).or_insert_with(|| name.clone());
+        }
+    }
+    let slots = import_slots(&object);
+    for section in object.sections() {
+        if matches!(section.name_bytes(), Ok(b".plt" | b".plt.sec" | b".plt.got")) {
+            let code = section.data().map_err(|_| LoadError::Damaged("ELF section"))?;
+            name_stubs(section.address(), code, &slots, &mut names);
+        }
+    }
+    for (slot, name) in slots {
+        names.entry(slot).or_insert(name);
+    }
+
+    let entry = Some(object.entry()).filter(|&address| address != 0);
+    let entry = entry.map(|address| Known { address, size: None, name: None }).into_iter().collect();
+    let functions = super::functions(&segments, &[symbols, dynamic, entry]);
+    Ok(Image { segments, functions, names })
+}
+
+/// The allocated sections, not the program headers: those do not tell code from read-only data next to it.
+fn segments(object: &object::File<'_>, mut budget: usize) -> Result<Vec<Segment>, LoadError> {
+    let mut allocated = Vec::new();
+    for section in object.sections() {
+        let SectionFlags::Elf { sh_type, sh_flags } = section.flags() else {
+            continue;
+        };
+        // .tbss takes no room in memory: its addresses belong to what follows it.
+        let tbss = sh_type == elf::SHT_NOBITS && sh_flags.contains(elf::SHF_TLS);
+        if sh_flags.contains(elf::SHF_ALLOC) && !tbss {
+            allocated.push((section.address(), section, sh_flags));
+        }
+    }
+    allocated.sort_by_key(|&(address, ..)| address);
+
+    let mut segments = Vec::new();
+    let mut end = 0;
+    for (address, section, flags) in allocated {
+        let size = usize::try_from(section.size()).unwrap_or(usize::MAX).min(budget);
+        if size == 0 || address < end {
+            continue;
+        }
+        end = address.checked_add(size as u64).ok_or(LoadError::Damaged("ELF section address"))?;
+        budget -= size;
+        let data = section.data().map_err(|_| LoadError::Damaged("ELF section"))?;
+        let mut bytes = data.get(..size.min(data.len())).unwrap_or_default().to_vec();
+        bytes.resize(size, 0);
+        segments.push(Segment {
+            address,
+            bytes,
+            executable: flags.contains(elf::SHF_EXECINSTR),
+            writable: flags.contains(elf::SHF_WRITE),
+        });
+    }
+    Ok(segments)
+}
+
+fn name_of<'data>(symbol: &impl ObjectSymbol<'data>) -> Option<String> {
+    let name = symbol.name_bytes().ok().filter(|name| !name.is_empty())?;
+    Some(String::from_utf8_lossy(name).into_owned())
+}
+
+fn functions_of<'data, S: ObjectSymbol<'data>>(symbols: impl Iterator<Item = S>) -> Vec<Known> {
+    symbols
+        .filter(|symbol| symbol.kind() == SymbolKind::Text && symbol.is_definition() && symbol.address() != 0)
+        .map(|symbol| Known {
+            address: symbol.address(),
+            size: Some(symbol.size()).filter(|&size| size != 0),
+            name: name_of(&symbol),
+        })
+        .collect()
+}
+
+/// The GOT slots that the dynamic linker fills, each with the name of what it puts there.
+fn import_slots(object: &object::File<'_>) -> BTreeMap<u64, String> {
+    let (Some(table), Some(relocations)) = (object.dynamic_symbol_table(), object.dynamic_relocations()) else {
+        return BTreeMap::new();
+    };
+    relocations
+        .filter_map(|(slot, relocation)| {
+            let RelocationFlags::Elf { r_type } = relocation.flags() else {
+                return None;
+            };
+            if r_type != elf::R_X86_64_GLOB_DAT && r_type != elf::R_X86_64_JUMP_SLOT {
+                return None;
+            }
+            let RelocationTarget::Symbol(index) = relocation.target() else {
+                return None;
+            };
+            Some((slot, name_of(&table.symbol_by_index(index).ok()?)?))
+        })
+        .collect()
+}
+
+/// A stub is `jmp [rip+slot]` (FF 25), perhaps with a bnd prefix, perhaps after `endbr64`.
+fn name_stubs(address: u64, code: &[u8], slots: &BTreeMap<u64, String>, names: &mut BTreeMap<u64, String>) {
+    for (at, window) in code.windows(6).enumerate() {
+        let &[0xff, 0x25, a, b, c, d] = window else {
+            continue;
+        };
+        let next = address.wrapping_add(at as u64).wrapping_add(6);
+        let slot = next.wrapping_add_signed(i64::from(i32::from_le_bytes([a, b, c, d])));
+        let Some(name) = slots.get(&slot) else {
+            continue;
+        };
+        let mut before = code.get(..at).unwrap_or_default();
+        before = before.strip_suffix(&[0xf2][..]).unwrap_or(before);
+        before = before.strip_suffix(&[0xf3, 0x0f, 0x1e, 0xfa][..]).unwrap_or(before);
+        names.entry(address.wrapping_add(before.len() as u64)).or_insert_with(|| name.clone());
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::model::Function;
+
+    pub(crate) const PROGBITS: u32 = 1;
+    pub(crate) const SYMTAB: u32 = 2;
+    pub(crate) const STRTAB: u32 = 3;
+    pub(crate) const RELA: u32 = 4;
+    const NOBITS: u32 = 8;
+    const DYNSYM: u32 = 11;
+
+    /// Section `i` of the list is section `i + 1` of the file.
+    pub(crate) struct Section {
+        pub(crate) name: &'static str,
+        pub(crate) kind: u32,
+        pub(crate) flags: u64,
+        pub(crate) address: u64,
+        pub(crate) data: Vec<u8>,
+        pub(crate) link: u32,
+        pub(crate) info: u32,
+    }
+
+    pub(crate) fn file(kind: u16, machine: u16, entry: u64, sections: &[Section]) -> Vec<u8> {
+        let mut names = vec![0];
+        let mut body: Vec<u8> = Vec::new();
+        let mut headers = vec![0u8; 64];
+        let mut header =
+            |name: u32, kind: u32, flags: u64, address: u64, offset: u64, size: u64, link: u32, info: u32| {
+                headers.extend(name.to_le_bytes());
+                headers.extend(kind.to_le_bytes());
+                headers.extend(flags.to_le_bytes());
+                headers.extend(address.to_le_bytes());
+                headers.extend(offset.to_le_bytes());
+                headers.extend(size.to_le_bytes());
+                headers.extend(link.to_le_bytes());
+                headers.extend(info.to_le_bytes());
+                headers.extend(1u64.to_le_bytes());
+                let entry_size: u64 = if matches!(kind, SYMTAB | DYNSYM | RELA) { 24 } else { 0 };
+                headers.extend(entry_size.to_le_bytes());
+            };
+        for s in sections {
+            let name = names.len() as u32;
+            names.extend(s.name.bytes());
+            names.push(0);
+            let offset = 64 + body.len() as u64;
+            if s.kind != NOBITS {
+                body.extend(&s.data);
+            }
+            header(name, s.kind, s.flags, s.address, offset, s.data.len() as u64, s.link, s.info);
+        }
+        header(0, STRTAB, 0, 0, 64 + body.len() as u64, names.len() as u64, 0, 0);
+        body.extend(&names);
+
+        let count = sections.len() as u16 + 2;
+        let mut out = b"\x7fELF\x02\x01\x01".to_vec();
+        out.resize(16, 0);
+        out.extend(kind.to_le_bytes());
+        out.extend(machine.to_le_bytes());
+        out.extend(1u32.to_le_bytes());
+        out.extend(entry.to_le_bytes());
+        out.extend(0u64.to_le_bytes());
+        out.extend((64 + body.len() as u64).to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        for half in [64, 56, 0, 64, count, count - 1] {
+            out.extend(u16::to_le_bytes(half));
+        }
+        out.extend(body);
+        out.extend(headers);
+        out
+    }
+
+    /// The symbol table and its strings, from (name, info, section, value, size). Symbol 0 is added.
+    pub(crate) fn symbols(list: &[(&str, u8, u16, u64, u64)]) -> (Vec<u8>, Vec<u8>) {
+        let mut table = vec![0; 24];
+        let mut strings = vec![0];
+        for &(name, info, section, value, size) in list {
+            table.extend((strings.len() as u32).to_le_bytes());
+            table.extend([info, 0]);
+            table.extend(section.to_le_bytes());
+            table.extend(value.to_le_bytes());
+            table.extend(size.to_le_bytes());
+            strings.extend(name.bytes());
+            strings.push(0);
+        }
+        (table, strings)
+    }
+
+    /// From (offset, type, symbol, addend).
+    pub(crate) fn rela(list: &[(u64, u32, u64, i64)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for &(offset, kind, symbol, addend) in list {
+            out.extend(offset.to_le_bytes());
+            out.extend((symbol << 32 | u64::from(kind)).to_le_bytes());
+            out.extend(addend.to_le_bytes());
+        }
+        out
+    }
+
+    fn section(name: &'static str, kind: u32, flags: u64, address: u64, data: Vec<u8>, link: u32) -> Section {
+        Section { name, kind, flags, address, data, link, info: 0 }
+    }
+
+    fn library(machine: u16) -> Vec<u8> {
+        let mut plt = vec![0xf3, 0x0f, 0x1e, 0xfa, 0xf2, 0xff, 0x25];
+        plt.extend((0x3000i32 - 0x200b).to_le_bytes());
+        plt.resize(16, 0xcc);
+        plt.extend([0xff, 0x25]);
+        plt.extend((0x3008i32 - 0x2016).to_le_bytes());
+        // A jump through a slot that nothing fills.
+        plt.extend([0xff, 0x25, 0, 0, 0, 0]);
+        let (dynsym, dynstr) = symbols(&[("puts", 0x12, 0, 0, 0), ("free", 0x12, 0, 0, 0)]);
+        let (symtab, strtab) = symbols(&[("main", 0x12, 1, 0x1000, 3)]);
+        file(
+            3,
+            machine,
+            0x1000,
+            &[
+                section(".text", PROGBITS, 6, 0x1000, vec![0x31, 0xc0, 0xc3], 0),
+                section(".plt", PROGBITS, 6, 0x2000, plt, 0),
+                section(".got", PROGBITS, 3, 0x3000, vec![0; 16], 0),
+                section(".bss", NOBITS, 3, 0x4000, vec![0; 32], 0),
+                section(".dynsym", DYNSYM, 2, 0x5000, dynsym, 6),
+                section(".dynstr", STRTAB, 2, 0x6000, dynstr, 0),
+                section(".rela.plt", RELA, 2, 0x7000, rela(&[(0x3000, 7, 1, 0), (0x3008, 6, 2, 0)]), 5),
+                section(".symtab", SYMTAB, 0, 0, symtab, 9),
+                section(".strtab", STRTAB, 0, 0, strtab, 0),
+            ],
+        )
+    }
+
+    #[test]
+    fn sections_symbols_and_plt_stubs() {
+        let image = load(&library(62)).unwrap();
+        let addresses: Vec<u64> = image.segments.iter().map(|s| s.address).collect();
+        assert_eq!(addresses, [0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000]);
+        assert_eq!(image.read(0x4000, 32), Some(&[0; 32][..]));
+        assert!(image.segments[0].executable && !image.segments[0].writable);
+        assert!(!image.segments[3].executable && image.segments[3].writable);
+        assert_eq!(image.functions, [Function { address: 0x1000, size: 3, name: Some("main".into()) }]);
+        let names: Vec<(u64, &str)> = image.names.iter().map(|(&a, n)| (a, n.as_str())).collect();
+        assert_eq!(names, [(0x1000, "main"), (0x2000, "puts"), (0x2010, "free"), (0x3000, "puts"), (0x3008, "free")]);
+    }
+
+    #[test]
+    fn what_is_not_read() {
+        assert_eq!(load(b"MZ"), Err(LoadError::Format));
+        assert!(matches!(load(b"\x7fELF\x02\x01\x01"), Err(LoadError::Damaged(_))));
+        assert_eq!(load(&library(183)), Err(LoadError::Machine));
+        assert_eq!(load(&file(1, 62, 0, &[])), Err(LoadError::Format));
+    }
+
+    #[test]
+    fn a_huge_bss_is_cut() {
+        let mut bytes = file(2, 62, 0, &[section(".bss", NOBITS, 3, 0x1000, Vec::new(), 0)]);
+        let length = bytes.len();
+        // sh_size of the first real header; three headers end the file.
+        let at = length - 2 * 64 + 32;
+        bytes[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let image = load(&bytes).unwrap();
+        assert_eq!(image.segments[0].bytes.len(), length + ZERO_LIMIT);
+    }
 }

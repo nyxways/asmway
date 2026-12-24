@@ -5,7 +5,9 @@ mod object_file;
 mod pdb;
 mod pe;
 
-use crate::model::Image;
+use std::collections::BTreeMap;
+
+use crate::model::{Function, Image, Segment};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadError {
@@ -32,6 +34,187 @@ pub(crate) struct Known {
 /// # Errors
 /// When `file` or `debug` cannot be read.
 pub fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError> {
-    let _ = (pe::load(file, debug), elf::load(file), object_file::load(file));
-    Err(LoadError::Format)
+    match kind(file)? {
+        Kind::Pe => pe::load(file, debug),
+        Kind::Elf => elf::load(file),
+        Kind::Object => object_file::load(file),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Pe,
+    Elf,
+    Object,
+}
+
+const COFF_AMD64: u16 = 0x8664;
+const ELF_AMD64: u16 = 62;
+
+fn kind(file: &[u8]) -> Result<Kind, LoadError> {
+    if file.starts_with(b"MZ") {
+        let header = u32_at(file, 0x3c)
+            .and_then(|at| file.get(usize::try_from(at).ok()?..))
+            .filter(|header| header.starts_with(b"PE\0\0"))
+            .ok_or(LoadError::Format)?;
+        return x86_64(u16_at(header, 4), COFF_AMD64, Kind::Pe, "PE header");
+    }
+    if file.starts_with(b"\x7fELF") {
+        // Big-endian.
+        if file.get(5) == Some(&2) {
+            return Err(LoadError::Machine);
+        }
+        let kind = match u16_at(file, 16) {
+            Some(1) => Kind::Object,
+            Some(2 | 3) => Kind::Elf,
+            Some(_) => return Err(LoadError::Format),
+            None => return Err(LoadError::Damaged("ELF header")),
+        };
+        return x86_64(u16_at(file, 18), ELF_AMD64, kind, "ELF header");
+    }
+    match u16_at(file, 0) {
+        Some(COFF_AMD64) => Ok(Kind::Object),
+        // i386, ARM, ARM64, ARM64EC.
+        Some(0x014c | 0x01c4 | 0xaa64 | 0xa641) => Err(LoadError::Machine),
+        Some(0) if is_bigobj(file) => x86_64(u16_at(file, 6), COFF_AMD64, Kind::Object, "COFF header"),
+        _ => Err(LoadError::Format),
+    }
+}
+
+fn x86_64(machine: Option<u16>, wanted: u16, kind: Kind, what: &'static str) -> Result<Kind, LoadError> {
+    match machine {
+        Some(machine) if machine == wanted => Ok(kind),
+        Some(_) => Err(LoadError::Machine),
+        None => Err(LoadError::Damaged(what)),
+    }
+}
+
+fn is_bigobj(file: &[u8]) -> bool {
+    u16_at(file, 2) == Some(0xffff)
+        && u16_at(file, 4).is_some_and(|version| version >= 2)
+        && file.get(12..28) == Some(object::pe::ANON_OBJECT_HEADER_BIGOBJ_CLASS_ID.0.as_slice())
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
+    bytes.get(at..)?.first_chunk().map(|b| u16::from_le_bytes(*b))
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    bytes.get(at..)?.first_chunk().map(|b| u32::from_le_bytes(*b))
+}
+
+/// One function for each address that any list knows in an executable segment, sorted. An earlier list wins over a
+/// later one for the name and for the size. `segments` are sorted by address, without overlap.
+pub(crate) fn functions(segments: &[Segment], lists: &[Vec<Known>]) -> Vec<Function> {
+    let mut merged: BTreeMap<u64, (Option<u64>, Option<&str>)> = BTreeMap::new();
+    for known in lists.iter().flatten() {
+        let (size, name) = merged.entry(known.address).or_default();
+        *size = size.or(known.size.filter(|&size| size > 0));
+        *name = name.or(known.name.as_deref().filter(|name| !name.is_empty()));
+    }
+    let in_code = merged
+        .into_iter()
+        .filter_map(|(address, (size, name))| Some((address, executable_end(segments, address)?, size, name)))
+        .collect::<Vec<_>>();
+    let next = in_code.iter().skip(1).map(|f| Some(f.0)).chain([None]);
+    in_code
+        .iter()
+        .zip(next)
+        .map(|(&(address, end, size, name), next)| {
+            let room = end - address;
+            Function {
+                address,
+                size: size.unwrap_or_else(|| next.map_or(room, |next| next - address)).min(room),
+                name: name.map(str::to_owned),
+            }
+        })
+        .collect()
+}
+
+/// The end of the executable segment that holds `address`.
+fn executable_end(segments: &[Segment], address: u64) -> Option<u64> {
+    let at = segments.partition_point(|s| s.address <= address).checked_sub(1)?;
+    let segment = segments.get(at).filter(|s| s.executable)?;
+    let end = segment.address.saturating_add(segment.bytes.len() as u64);
+    (address < end).then_some(end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn segment(address: u64, len: usize, executable: bool) -> Segment {
+        Segment { address, bytes: vec![0; len], executable, writable: false }
+    }
+
+    fn known(address: u64, size: Option<u64>, name: Option<&str>) -> Known {
+        Known { address, size, name: name.map(str::to_owned) }
+    }
+
+    fn function(address: u64, size: u64, name: Option<&str>) -> Function {
+        Function { address, size, name: name.map(str::to_owned) }
+    }
+
+    #[test]
+    fn merges_lists() {
+        let segments = [segment(0x1000, 0x100, true), segment(0x2000, 0x100, false), segment(0x3000, 0x10, true)];
+        let first = vec![known(0x1040, None, None), known(0x1000, None, Some("a")), known(0x2000, None, Some("data"))];
+        let second = vec![
+            known(0x1000, Some(0x20), Some("b")),
+            known(0x1040, None, Some("c")),
+            known(0x3000, Some(0x100), None),
+            known(0x0fff, None, None),
+            known(0x1100, None, None),
+        ];
+        assert_eq!(
+            functions(&segments, &[first, second]),
+            [function(0x1000, 0x20, Some("a")), function(0x1040, 0xc0, Some("c")), function(0x3000, 0x10, None)]
+        );
+    }
+
+    #[test]
+    fn missing_size_runs_to_the_next_function() {
+        let list = vec![known(0x1010, None, None), known(0x1000, Some(0), None)];
+        assert_eq!(
+            functions(&[segment(0x1000, 0x20, true)], &[list]),
+            [function(0x1000, 0x10, None), function(0x1010, 0x10, None)]
+        );
+    }
+
+    #[test]
+    fn recognizes_formats() {
+        let mut elf = [0; 20];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        elf[5] = 1;
+        elf[16] = 1;
+        elf[18] = 62;
+        assert_eq!(kind(&elf), Ok(Kind::Object));
+        elf[16] = 3;
+        assert_eq!(kind(&elf), Ok(Kind::Elf));
+        elf[18] = 183;
+        assert_eq!(kind(&elf), Err(LoadError::Machine));
+        assert_eq!(kind(&elf[..17]), Err(LoadError::Damaged("ELF header")));
+        assert_eq!(kind(&[0x64, 0x86]), Ok(Kind::Object));
+        assert_eq!(kind(&[0x4c, 0x01]), Err(LoadError::Machine));
+
+        let mut bigobj = [0; 56];
+        bigobj[2..4].copy_from_slice(&[0xff, 0xff]);
+        bigobj[4] = 2;
+        bigobj[6..8].copy_from_slice(&[0x64, 0x86]);
+        bigobj[12..28].copy_from_slice(&object::pe::ANON_OBJECT_HEADER_BIGOBJ_CLASS_ID.0);
+        assert_eq!(kind(&bigobj), Ok(Kind::Object));
+        // A short import library member starts the same way.
+        bigobj[4] = 0;
+        assert_eq!(kind(&bigobj), Err(LoadError::Format));
+    }
+
+    #[test]
+    fn rejects_other_bytes() {
+        assert_eq!(load(b"", None), Err(LoadError::Format));
+        assert_eq!(load(b"MZ", None), Err(LoadError::Format));
+        let mut mz = [0; 0x40];
+        mz[..2].copy_from_slice(b"MZ");
+        mz[0x3c..].copy_from_slice(&[0xff; 4]);
+        assert_eq!(load(&mz, None), Err(LoadError::Format));
+    }
 }
