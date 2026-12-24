@@ -3,6 +3,8 @@ title: asmway export: a build as a tree of files
 priority: 2
 kind: feature
 area: view
+owner: Ore U
+branch: feat/views
 ---
 
 ## Why
