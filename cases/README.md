@@ -46,14 +46,17 @@ The table is what the machine code shows with rustc 1.98.1 (LLVM 22.1.8), `-C op
 | `banded-alignment` | one of two bounds checks in the inner loop | the test of the band |
 | `bfs-seen-bits` | | a bounds check and more stack loads for each edge, a second `memset` before the loops |
 | `bitmap-filter` | the test of each bit | a loop over the words around one over their set bits |
+| `histogram-lanes` | | a loop that adds up the four tables, a second `memset` and a stack probe before the loops |
+| `helper-not-inlined` | the vector loop over the cells | a call for each cell |
+| `c-interval-merge` | nothing | nothing: the same loops, one of them over a pointer in place of an index |
 
 `expected.txt` has the findings that `asmway diff` must give for `kernel`, written from the assembly before the tool gave its first answer. For the 13 cases from `arc-clone-in-loop` on, the file was made from the answer of the tool, and then compared with a reading of the assembly by one who did not know that answer. Its first line is the number of instructions on each side that can be reached, the padding inside the function included, but not the `ud2` after a panic call: when that is not right, the compiler makes other code, and the file has to be written again. `sh tools/check.sh` compares them.
 
-The five from `depth-scan-stats` on are from the pairs of [`docs/experiments/unseen-pairs.md`](../docs/experiments/unseen-pairs.md), whose rules the tool did not have when it first saw them. Their files are its answers after the repairs, compared with the assembly by others.
+The eight from `depth-scan-stats` on are from the pairs of [`docs/experiments/unseen-pairs.md`](../docs/experiments/unseen-pairs.md), whose rules the tool did not have when it first saw them. Their files are its answers after the repairs, compared with the assembly by others.
 
 `expected-wasm.txt` and `expected-a64.txt` have the findings for wasm32 with `simd128` and, of the C and C++ cases, for aarch64-linux-gnu. They were made and compared in the same way. Where the reading and the file say different things, it is this:
 
 - `cpp-struct-of-arrays`, wasm: loads of one lane count as shuffles, as inserts from memory do on x86-64.
 - `cpp-virtual-to-direct`: the load of the function from the vtable is not counted, because its address is itself loaded in the turn.
 
-`bounds-check-already-hoisted`, `same-loop-new-shape`, `cpp-quiet-span`, `copy-loop-to-copy-from-slice`, `max-by-hand` and `widen-before-divide` are there for false findings: the code differs and there is nothing to report about the loops.
+`bounds-check-already-hoisted`, `same-loop-new-shape`, `cpp-quiet-span`, `copy-loop-to-copy-from-slice`, `max-by-hand`, `widen-before-divide` and `c-interval-merge` are there for false findings: the code differs and there is nothing to report about the loops.

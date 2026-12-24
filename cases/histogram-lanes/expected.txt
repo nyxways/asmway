@@ -1,0 +1,4 @@
+instructions 395 444
++ 1 call to __chkstk outside the loops
++ 1 loop (inferred)
+~ 1 -> 2 calls to memset outside the loops
