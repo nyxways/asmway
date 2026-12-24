@@ -3,6 +3,8 @@ title: Relocations of thread-local variables in AArch64 ELF objects
 priority: 4
 kind: feature
 area: aarch64
+owner: Ore U
+branch: feat/findings
 ---
 
 ## Why
