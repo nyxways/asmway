@@ -3,7 +3,12 @@
 use crate::model::CheckKind;
 use rustc_demangle::try_demangle;
 
-/// For people: demangled, without hashes.
+/// Generic arguments nest a few deep in real names. A damaged one must not make rewriting it quadratic.
+const MAX_DEPTH: usize = 64;
+
+const GLOBAL: &str = "alloc::alloc::Global";
+
+/// For people: demangled, without hashes. Rust names from a PDB are shown as Rust writes them.
 #[must_use]
 pub fn display(raw: &str) -> String {
     // LLVM adds it to a private name that another unit of the same crate uses.
@@ -13,6 +18,10 @@ pub fn display(raw: &str) -> String {
     };
     match try_demangle(raw) {
         Ok(name) => format!("{name:#}{}", raw.get(name.as_str().len()..).unwrap_or_default()),
+        Err(_) if has_rust_forms(raw) => {
+            let style = Style { display: true, demangled: false, fold: false };
+            rewrite(raw, style).unwrap_or_else(|| raw.to_owned())
+        }
         Err(_) => raw.to_owned(),
     }
 }
@@ -26,7 +35,14 @@ pub fn key(raw: &str) -> String {
     }
     let name = without_suffixes(raw);
     match try_demangle(name) {
-        Ok(name) => format!("{name:#}"),
+        Ok(name) => {
+            let text = format!("{name:#}");
+            rewrite(&text, Style { display: false, demangled: true, fold: true }).unwrap_or(text)
+        }
+        Err(_) if name.contains(['<', '$']) => {
+            let fold = is_surely_rust(name);
+            rewrite(name, Style { display: false, demangled: false, fold }).unwrap_or_else(|| name.to_owned())
+        }
         Err(_) => name.to_owned(),
     }
 }
@@ -79,6 +95,356 @@ fn without_suffixes(mut name: &str) -> &str {
         }
         name = rest;
     }
+}
+
+/// How to write a name again. A PDB spells Rust names the CodeView way (`ref$<str$>`, `closure$0`), symbols the Rust
+/// way (`&str`, `{closure#0}`); a key has to be one text for both.
+#[derive(Clone, Copy)]
+struct Style {
+    /// For people, else for a key.
+    display: bool,
+    /// The text came from a symbol, else from debug information.
+    demangled: bool,
+    /// Move all generic arguments of a path to its end. The two spellings put them on different parts of it: a symbol
+    /// writes `<T<u32>>::f`, a PDB `T<u32>::f<u32>` or `T::f<u32>`. Also leaves out the default allocator.
+    fold: bool,
+}
+
+impl Style {
+    fn comma(self) -> &'static str {
+        if self.display { ", " } else { "," }
+    }
+
+    fn semicolon(self) -> &'static str {
+        if self.display { "; " } else { ";" }
+    }
+
+    fn equals(self) -> &'static str {
+        if self.display { " = " } else { "=" }
+    }
+}
+
+/// A path or type, with the generic arguments that wait for its end.
+#[derive(Default)]
+struct Item {
+    path: String,
+    args: Vec<String>,
+}
+
+impl Item {
+    fn is_empty(&self) -> bool {
+        self.path.is_empty() && self.args.is_empty()
+    }
+
+    fn flush(&mut self, style: Style) {
+        if !self.args.is_empty() {
+            self.path.push('<');
+            self.path.push_str(&self.args.join(style.comma()));
+            self.path.push('>');
+            self.args.clear();
+        }
+    }
+
+    fn text(mut self, style: Style) -> String {
+        self.flush(style);
+        self.path
+    }
+}
+
+/// What is between a bracket and its end, or the whole name.
+#[derive(Default)]
+struct Group {
+    open: char,
+    /// `<T>` or `<T as Trait>`, not generic arguments.
+    qualified: bool,
+    done: Vec<Item>,
+    current: Item,
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// A word of a path, the CodeView names of unnamed things turned into the Rust ones.
+fn word_text(word: &str, style: Style) -> String {
+    match word {
+        "str$" => return "str".to_owned(),
+        "never$" => return "!".to_owned(),
+        _ => {}
+    }
+    if let Some((label, number)) = word.split_once('$')
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+    {
+        let base = label.strip_suffix("_env").unwrap_or(label);
+        let coroutine = matches!(
+            base,
+            "closure"
+                | "async_fn"
+                | "async_block"
+                | "async_closure"
+                | "async_gen_fn"
+                | "async_gen_block"
+                | "async_gen_closure"
+                | "gen_fn"
+                | "gen_block"
+                | "gen_closure"
+                | "coroutine"
+        );
+        if coroutine {
+            // Symbols call every kind of these a closure.
+            let shown = if style.display { base } else { "closure" };
+            return format!("{{{shown}#{number}}}");
+        }
+        if label == "constant" {
+            return format!("{{constant#{number}}}");
+        }
+    }
+    word.to_owned()
+}
+
+/// Has a spelling that only rustc's CodeView names have.
+fn has_rust_forms(name: &str) -> bool {
+    let forms = [
+        "enum2$<",
+        "ref$<",
+        "ref_mut$<",
+        "ptr_const$<",
+        "ptr_mut$<",
+        "slice2$<",
+        "array$<",
+        "tuple$<",
+        "dyn$<",
+        "str$",
+        "never$",
+        "impl$",
+    ];
+    let style = Style { display: true, demangled: false, fold: false };
+    forms.iter().any(|form| name.contains(form))
+        || name.split(|c| !is_word(c)).any(|word| word.contains('$') && word_text(word, style) != word)
+}
+
+/// A C++ name must not have its generic arguments moved: it can have both `T<int>::f` and `T<int>::f<int>`.
+fn is_surely_rust(name: &str) -> bool {
+    let without_pointers = name.replace("(*)", "");
+    if without_pointers.contains(['`', '&', '*']) || name.contains("operator") {
+        return false;
+    }
+    has_rust_forms(name)
+        || name.contains("core::")
+        || name.contains("alloc::")
+        || name.split(|c| !is_word(c)).any(|word| {
+            matches!(
+                word,
+                "u8" | "u16"
+                    | "u32"
+                    | "u64"
+                    | "u128"
+                    | "usize"
+                    | "i8"
+                    | "i16"
+                    | "i32"
+                    | "i64"
+                    | "i128"
+                    | "isize"
+                    | "f32"
+                    | "f64"
+            )
+        })
+}
+
+/// `None` when the brackets do not match, as in `operator<`. No recursion: the input decides the depth.
+fn rewrite(name: &str, style: Style) -> Option<String> {
+    let mut outer: Vec<Group> = Vec::new();
+    let mut group = Group::default();
+    let mut rest = name;
+    while let Some(c) = rest.chars().next() {
+        if is_word(c) {
+            let end = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+            let (word, after) = rest.split_at_checked(end)?;
+            group.current.path.push_str(&word_text(word, style));
+            rest = after;
+            continue;
+        }
+        rest = rest.get(c.len_utf8()..)?;
+        match c {
+            '<' | '(' | '[' => {
+                let mut qualified = false;
+                if c == '<' {
+                    let path = &mut group.current.path;
+                    if style.demangled && path.ends_with("::") {
+                        path.truncate(path.len().saturating_sub(2));
+                    } else {
+                        qualified = path.is_empty() || path.ends_with([' ', '&', ':']);
+                    }
+                } else {
+                    group.current.flush(style);
+                }
+                if outer.len() >= MAX_DEPTH {
+                    return None;
+                }
+                let inner = Group { open: c, qualified, ..Group::default() };
+                outer.push(std::mem::replace(&mut group, inner));
+            }
+            '>' | ')' | ']' => {
+                let parent = outer.pop()?;
+                let closed = std::mem::replace(&mut group, parent);
+                if !matches!((closed.open, c), ('<', '>') | ('(', ')') | ('[', ']')) {
+                    return None;
+                }
+                close(&mut group, closed, rest, style);
+            }
+            ',' => {
+                group.done.push(std::mem::take(&mut group.current));
+            }
+            // The arrow of a function type closes nothing.
+            '-' if rest.starts_with('>') => {
+                group.current.flush(style);
+                group.current.path.push_str("->");
+                rest = rest.get(1..)?;
+            }
+            ' ' => {
+                let next = rest.trim_start().chars().next();
+                let path = &group.current.path;
+                let before_mark = matches!(next, Some('>' | ',' | ')' | ']' | '=' | ';'));
+                if before_mark || path.is_empty() || path.ends_with([' ', '=', ';']) {
+                    continue;
+                }
+                group.current.flush(style);
+                group.current.path.push(' ');
+            }
+            ':' | '{' | '}' | '#' => group.current.path.push(c),
+            _ => {
+                group.current.flush(style);
+                match c {
+                    ';' => group.current.path.push_str(style.semicolon()),
+                    '=' => group.current.path.push_str(style.equals()),
+                    _ => group.current.path.push(c),
+                }
+            }
+        }
+    }
+    (outer.is_empty() && group.done.is_empty()).then(|| group.current.text(style))
+}
+
+/// Puts a group that has ended into the one around it. `rest` is what follows in the name.
+fn close(parent: &mut Group, closed: Group, rest: &str, style: Style) {
+    let Group { open, qualified, done: mut items, current } = closed;
+    let trailing_comma = current.is_empty() && !items.is_empty();
+    items.push(current);
+    items.retain(|item| !item.is_empty());
+    match open {
+        '<' if qualified => {
+            // `<a::T<u32>>::f` is `a::T<u32>::f`. Other types keep the brackets: a PDB names their impl by a number.
+            let named = |item: &Item| {
+                item.path.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                    && item.path.contains("::")
+                    && !item.path.contains(' ')
+            };
+            if style.demangled
+                && !style.display
+                && parent.current.is_empty()
+                && rest.starts_with("::")
+                && items.len() == 1
+                && items.first().is_some_and(named)
+                && let Some(item) = items.pop()
+            {
+                parent.current = item;
+            } else {
+                let inner = texts(items, style).join(style.comma());
+                parent.current.path.push('<');
+                parent.current.path.push_str(&inner);
+                parent.current.path.push('>');
+            }
+        }
+        '<' => close_arguments(parent, items, style),
+        '(' => {
+            let count = items.len();
+            let mut inner = texts(items, style).join(style.comma());
+            if trailing_comma && count == 1 {
+                inner.push(',');
+            }
+            let path = &mut parent.current.path;
+            // `u8 (*)(u16)` is `fn(u16) -> u8`.
+            if (style.fold || style.display)
+                && let Some(result) = path.strip_suffix("(*)")
+            {
+                let result = result.trim_end();
+                *path = if result == "void" { format!("fn({inner})") } else { format!("fn({inner}) -> {result}") };
+            } else {
+                path.push('(');
+                path.push_str(&inner);
+                path.push(')');
+            }
+        }
+        _ => {
+            let inner = texts(items, style).join(style.comma());
+            parent.current.path.push('[');
+            parent.current.path.push_str(&inner);
+            parent.current.path.push(']');
+        }
+    }
+}
+
+fn texts(items: Vec<Item>, style: Style) -> Vec<String> {
+    items.into_iter().map(|item| item.text(style)).collect()
+}
+
+fn close_arguments(parent: &mut Group, mut items: Vec<Item>, style: Style) {
+    // `ref$<..>` and the like are types spelled as generics, `impl$<..>` stays as it is.
+    if parent.current.path.ends_with('$') {
+        let label = std::mem::take(&mut parent.current.path);
+        if label == "enum2$"
+            && items.len() == 1
+            && let Some(item) = items.pop()
+        {
+            parent.current = item;
+            return;
+        }
+        let inner = texts(items, style);
+        parent.current.path =
+            type_form(&label, &inner, style).unwrap_or_else(|| format!("{label}<{}>", inner.join(style.comma())));
+        return;
+    }
+    let mut list = texts(items, style);
+    if !style.fold {
+        let inner = list.join(style.comma());
+        parent.current.path.push('<');
+        parent.current.path.push_str(&inner);
+        parent.current.path.push('>');
+        return;
+    }
+    // Symbols leave the default allocator out. In the first of several places it is no default.
+    let len = list.len();
+    list = list
+        .into_iter()
+        .enumerate()
+        .filter(|(at, arg)| arg.as_str() != GLOBAL || (*at == 0 && len > 1))
+        .map(|(_, arg)| arg)
+        .collect();
+    // A PDB repeats the arguments of the type on its method.
+    let args = &mut parent.current.args;
+    if !style.demangled && !args.is_empty() && list.starts_with(args) {
+        *args = list;
+    } else {
+        args.append(&mut list);
+    }
+}
+
+fn type_form(label: &str, inner: &[String], style: Style) -> Option<String> {
+    Some(match (label, inner) {
+        ("ref$", [to]) => format!("&{to}"),
+        ("ref_mut$", [to]) => format!("&mut {to}"),
+        ("ptr_const$", [to]) => format!("*const {to}"),
+        ("ptr_mut$", [to]) => format!("*mut {to}"),
+        ("slice2$", [of]) => format!("[{of}]"),
+        ("array$", [of, len]) => format!("[{of}{}{len}]", style.semicolon()),
+        ("tuple$", [one]) => format!("({one},)"),
+        ("tuple$", _) => format!("({})", inner.join(style.comma())),
+        ("dyn$", [_, ..]) => format!("dyn {}", inner.join(" + ")),
+        ("assoc$", [name, to]) => format!("{name}{}{to}", style.equals()),
+        _ => return None,
+    })
 }
 
 fn is_c_exit(name: &str) -> bool {
@@ -236,7 +602,7 @@ mod tests {
 
     #[test]
     fn leaves_other_names_alone() {
-        for name in ["memcpy", "?f@@YAXXZ", "_ZN3foo3barEv", "enum2$<a::B>", "_R", ""] {
+        for name in ["memcpy", "?f@@YAXXZ", "_ZN3foo3barEv", "_R", ""] {
             assert_eq!(display(name), name);
             assert_eq!(key(name), name);
         }
@@ -246,12 +612,116 @@ mod tests {
     fn key_ignores_hashes_and_suffixes_but_not_generics() {
         assert_eq!(key("_RNvCs1F21stXub8a_6kernel3mix"), key("_RNvCs8xEFJqa6dYS_6kernel3mix"));
         assert_eq!(key("_ZN3foo17h05af221e174051e9E"), key("_ZN3foo17h0123456789abcdefE"));
-        assert_eq!(key("_RINvCs1F21stXub8a_6kernel3mixmE"), "kernel::mix::<u32>");
+        assert_eq!(key("_RINvCs1F21stXub8a_6kernel3mixmE"), "kernel::mix<u32>");
         assert_eq!(key("_RNvCs1F21stXub8a_6kernel3mix.llvm.123"), "kernel::mix");
         assert_eq!(key("f.part.0.cold"), "f");
         assert_eq!(key("f.constprop.2.isra.0"), "f");
         assert_eq!(key("f.other.1"), "f.other.1");
         assert_eq!(key(".cold"), ".cold");
+    }
+
+    #[test]
+    fn a_symbol_and_a_pdb_name_get_one_key() {
+        let grow_one = "_RNvMs4_NtCsfQUUnEvlYZE_5alloc7raw_vecINtB5_6RawVecmE8grow_oneCs1F21stXub8a_6kernel";
+        let finish = "_RNvMs5_NtCsfQUUnEvlYZE_5alloc7raw_vecNtB5_11RawVecInner11finish_growCs1F21stXub8a_6kernel";
+        for (symbol, pdb, expected) in [
+            (
+                grow_one,
+                "alloc::raw_vec::RawVec<u32,alloc::alloc::Global>::grow_one<u32,alloc::alloc::Global>",
+                "alloc::raw_vec::RawVec::grow_one<u32>",
+            ),
+            (
+                grow_one,
+                "alloc::raw_vec::RawVec::grow_one<u32,alloc::alloc::Global>",
+                "alloc::raw_vec::RawVec::grow_one<u32>",
+            ),
+            (
+                finish,
+                "alloc::raw_vec::RawVecInner<alloc::alloc::Global>::finish_grow<alloc::alloc::Global>",
+                "alloc::raw_vec::RawVecInner::finish_grow",
+            ),
+        ] {
+            assert_eq!(key(symbol), expected);
+            assert_eq!(key(pdb), expected);
+        }
+        assert_eq!(key("asmway::compare::closure$0::closure$0"), "asmway::compare::{closure#0}::{closure#0}");
+        assert_eq!(key("a::f::async_fn$0"), "a::f::{closure#0}");
+    }
+
+    /// The symbol side as the demangler prints it.
+    fn symbol_key(text: &str) -> String {
+        rewrite(text, Style { display: false, demangled: true, fold: true }).unwrap()
+    }
+
+    #[test]
+    fn types_and_generic_arguments_have_one_spelling() {
+        for (symbol, pdb) in [
+            (
+                "core::ptr::drop_glue::<core::option::Option<i32>>",
+                "core::ptr::drop_glue<enum2$<core::option::Option<i32> > >",
+            ),
+            ("a::f::<&str, &mut [u8]>", "a::f<ref$<str$>,ref_mut$<slice2$<u8> > >"),
+            ("a::f::<[(u8, u16); 2], (u8,), ()>", "a::f<array$<tuple$<u8,u16>,2>,tuple$<u8>,tuple$<> >"),
+            ("a::f::<*const u8, *mut !>", "a::f<ptr_const$<u8>,ptr_mut$<never$> >"),
+            ("a::f::<fn(u8) -> u16, fn()>", "a::f<u16 (*)(u8),void (*)()>"),
+            (
+                "a::f::<alloc::boxed::Box<dyn core::any::Any + core::marker::Send>>",
+                "a::f<alloc::boxed::Box<dyn$<core::any::Any,core::marker::Send>,alloc::alloc::Global> >",
+            ),
+            (
+                "a::f::<dyn core::ops::function::Fn<(u8,), Output = u8>>",
+                "a::f<dyn$<core::ops::function::Fn<tuple$<u8>,assoc$<Output,u8> > > >",
+            ),
+            ("a::f::<u32>::{closure#0}", "a::f::closure$0<u32>"),
+            ("<a::T<u32>>::f::<u32>", "a::T<u32>::f<u32,u32>"),
+            ("<a::V<u16>>::extend::<a::I>", "a::V::extend<u16,alloc::alloc::Global,a::I>"),
+            ("<core::option::Option<u8>>::map::<u16>", "enum2$<core::option::Option<u8> >::map<u8,u16>"),
+        ] {
+            assert_eq!(symbol_key(symbol), key(pdb), "{symbol}");
+        }
+    }
+
+    #[test]
+    fn different_functions_keep_different_keys() {
+        // An impl of a trait is only a number in a PDB.
+        assert_eq!(key("a::impl$6::f"), "a::impl$6::f");
+        assert_eq!(symbol_key("<a::T as b::U>::f"), "<a::T as b::U>::f");
+        assert_eq!(symbol_key("<[u8]>::len"), "<[u8]>::len");
+        assert_eq!(key("a::f<u32>"), "a::f<u32>");
+        assert_ne!(key("a::T<u32>::f<u32>"), key("a::T<u32>::f<u64>"));
+        assert_ne!(key("a::f<alloc::alloc::Global,u8>"), key("a::f<u8,alloc::alloc::Global>"));
+        // C++ keeps its arguments where they are.
+        assert_eq!(key("ns::T<int>::f<int>"), "ns::T<int>::f<int>");
+        assert_eq!(key("std::vector<int,std::allocator<int> >::f"), "std::vector<int,std::allocator<int>>::f");
+    }
+
+    #[test]
+    fn displays_pdb_names_as_rust_writes_them() {
+        for (pdb, shown) in [
+            ("ref$<str$>", "&str"),
+            ("enum2$<a::B>", "a::B"),
+            ("a::f::closure$0", "a::f::{closure#0}"),
+            ("a::f::async_fn$0", "a::f::{async_fn#0}"),
+            (
+                "a::g<tuple$<ptr_mut$<u8>,void (*)(ptr_mut$<u8>)>,array$<u8,4> >",
+                "a::g<(*mut u8, fn(*mut u8)), [u8; 4]>",
+            ),
+            ("a::impl$3::f<enum2$<a::E<u8> > >", "a::impl$3::f<a::E<u8>>"),
+        ] {
+            assert_eq!(display(pdb), shown);
+        }
+        for name in ["std::vector<int,std::allocator<int> >::f", "`main'::`1'::fin$0", "a::f<u8,u16>"] {
+            assert_eq!(display(name), name);
+        }
+    }
+
+    #[test]
+    fn damaged_names_stay_as_they_are() {
+        let deep = "ref$<".repeat(10_000);
+        for name in ["enum2$<a", "ref$<str$> >", "a::operator<<<u8>", "tuple$<u8]", "str$,str$", deep.as_str()] {
+            assert_eq!(display(name), name);
+            assert_eq!(key(name), name);
+        }
     }
 
     #[test]
