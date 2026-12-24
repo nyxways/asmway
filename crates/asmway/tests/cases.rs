@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use asmway_core::model::{Image, Lines};
 use asmway_core::{diff, load, report};
@@ -37,18 +38,10 @@ fn size(image: &Image) -> usize {
     diff::body(image, kernel).cfg.insns.len()
 }
 
-#[test]
-fn cases_have_their_findings() {
-    let mut names: Vec<_> = fs::read_dir(root().join("cases"))
-        .unwrap()
-        .map(|e| e.unwrap())
-        .filter(|e| e.file_type().unwrap().is_dir())
-        .map(|e| e.file_name().into_string().unwrap())
-        .collect();
-    names.sort();
-    assert!(!names.is_empty());
+/// What is not as the answers of the case say.
+fn differences(case: &str) -> String {
     let mut wrong = String::new();
-    for (case, (answer, file, pdb)) in names.iter().flat_map(|case| TARGETS.map(|target| (case, target))) {
+    for (answer, file, pdb) in TARGETS {
         let dir = root().join("cases").join(case);
         // WHY: Rust for AArch64 needs a target that is not installed with the toolchain.
         if answer == "expected-a64.txt" && dir.join("before.rs").exists() {
@@ -80,6 +73,31 @@ fn cases_have_their_findings() {
             );
         }
     }
+    wrong
+}
+
+#[test]
+fn cases_have_their_findings() {
+    let mut names: Vec<_> = fs::read_dir(root().join("cases"))
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_type().unwrap().is_dir())
+        .map(|e| e.file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert!(!names.is_empty());
+    let next = AtomicUsize::new(0);
+    let work = || {
+        std::iter::from_fn(|| names.get(next.fetch_add(1, Ordering::Relaxed))).map(|case| differences(case)).collect()
+    };
+    let wrong: String = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..8).map(|_| scope.spawn(work)).collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect::<Vec<String>>()
+    })
+    .concat();
     assert!(wrong.is_empty(), "{wrong}");
 }
 
