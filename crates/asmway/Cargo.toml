@@ -1,0 +1,11 @@
+[package]
+name = "asmway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+asmway-core = { path = "../asmway-core" }
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "asmway-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
+object = { version = "0.41", default-features = false, features = ["std", "read"] }
+pdb = "0.8"
+rustc-demangle = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info", "encoder", "code_asm"] }
+
+[lints]
+workspace = true

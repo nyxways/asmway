@@ -1,0 +1,389 @@
+//! What the stages hand to each other. A stage uses these types and no other stage's internals.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A built file, laid out as it is in memory.
+///
+/// An object file has no addresses, so its loader gives each section one, applies the relocations, and gives every
+/// symbol from outside an address of its own past the last section. No later stage knows relocations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Image {
+    /// Sorted by address, without overlap.
+    pub segments: Vec<Segment>,
+    /// Sorted by address, one for each address.
+    pub functions: Vec<Function>,
+    /// Raw symbol names of addresses that code can refer to: functions, imports, symbols from outside.
+    pub names: BTreeMap<u64, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Segment {
+    pub address: u64,
+    pub bytes: Vec<u8>,
+    pub executable: bool,
+    pub writable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Function {
+    pub address: u64,
+    /// Where the file does not say, up to the next function or the end of the segment, so it can hold padding.
+    pub size: u64,
+    /// As in the file, not demangled.
+    pub name: Option<String>,
+}
+
+impl Image {
+    /// `None` when a part of the range is in no segment.
+    #[must_use]
+    pub fn read(&self, address: u64, len: usize) -> Option<&[u8]> {
+        let at = self.segments.partition_point(|s| s.address <= address).checked_sub(1)?;
+        let segment = self.segments.get(at)?;
+        let start = usize::try_from(address - segment.address).ok()?;
+        segment.bytes.get(start..start.checked_add(len)?)
+    }
+
+    #[must_use]
+    pub fn name_at(&self, address: u64) -> Option<&str> {
+        self.names.get(&address).map(String::as_str)
+    }
+}
+
+/// A general register by its number in the instruction set: rax 0, rcx 1, rdx 2, rbx 3, rsp 4, rbp 5, rsi 6, rdi 7,
+/// r8 to r15. A part of a register (`eax`, `al`) is the whole one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Reg(pub u8);
+
+impl Reg {
+    pub const SP: Self = Self(4);
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RegSet(pub u16);
+
+impl RegSet {
+    #[must_use]
+    pub fn has(self, reg: Reg) -> bool {
+        self.0 & (1 << (reg.0 & 15)) != 0
+    }
+
+    pub fn add(&mut self, reg: Reg) {
+        self.0 |= 1 << (reg.0 & 15);
+    }
+
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Insn {
+    pub address: u64,
+    pub len: u8,
+    pub flow: Flow,
+    pub facts: Facts,
+}
+
+/// Where control goes after an instruction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Flow {
+    Next,
+    /// To an instruction of the same function.
+    Jump(u64),
+    /// To the address or to the next instruction, both in the same function.
+    Branch(u64),
+    /// Through a jump table that could be read.
+    Switch(Vec<u64>),
+    /// A jump to another function, which is a call in tail position. `None`: through a register or memory.
+    TailCall(Option<u64>),
+    /// A conditional jump to another function, or on to the next instruction.
+    TailBranch(u64),
+    /// Goes on to the next instruction. `None`: through a register or memory that names no known address.
+    Call(Option<u64>),
+    /// A call to a function that never returns.
+    LastCall(Option<u64>),
+    Return,
+    /// `ud2`, `int3`, `hlt`, or bytes that are no instruction.
+    Stop,
+}
+
+/// What kind of work an instruction does, the same for its scalar and its vector form, so that a loop and its
+/// vectorized form can be recognized as one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Class {
+    /// Moves, loads, stores, extensions, broadcasts, conditional moves.
+    Move,
+    /// `lea`, and add, sub, inc, dec, neg on integers.
+    IntAdd,
+    IntMul,
+    IntDiv,
+    /// and, or, xor, not, andn, and clearing a register.
+    Logic,
+    /// Shifts and rotates.
+    Shift,
+    FloatAdd,
+    FloatMul,
+    FloatDiv,
+    /// Multiply and add in one.
+    FloatFused,
+    /// Square root and rounding.
+    FloatOther,
+    /// Between integer and float, or between widths of float.
+    Convert,
+    /// cmp, test, min, max, set on a flag, vector compares.
+    Compare,
+    /// Vector shuffles, inserts, extracts, blends, packs.
+    Shuffle,
+    /// Jumps, calls, returns.
+    Control,
+    /// `rep movs`, `rep stos`.
+    Block,
+    /// nop, `vzeroupper`, `endbr64`.
+    Nothing,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Facts {
+    pub class: Class,
+    /// Bytes that a packed vector instruction works on at a time: 16, 32 or 64. 0 for a scalar one, also in a
+    /// vector register (`addss`).
+    pub packed: u8,
+    pub mem: Option<Mem>,
+    /// General registers, those of the address of `mem` included.
+    pub reads: RegSet,
+    pub writes: RegSet,
+    /// The instruction adds a constant to a general register and does nothing else to registers.
+    pub step: Option<Step>,
+    /// Copies the stack pointer, or an address made from it, to another register or to memory: `lea` or `mov`.
+    pub takes_stack_address: bool,
+    /// Adds this to the stack pointer: -8 for a push, 8 for a pop. 0 for a call, whose return undoes it.
+    pub sp_change: i64,
+}
+
+/// The one memory operand of an instruction. A push, a pop, `lea` and a prefetch have none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mem {
+    pub base: Option<Reg>,
+    pub index: Option<Reg>,
+    pub scale: u8,
+    /// Without base and index, or relative to the instruction pointer, the address itself.
+    pub disp: i64,
+    /// In bytes.
+    pub size: u16,
+    pub read: bool,
+    pub write: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Step {
+    pub reg: Reg,
+    pub by: i64,
+}
+
+/// A decoded function as blocks. Block 0 is the entry; blocks are sorted by address after it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cfg {
+    /// Sorted by address.
+    pub insns: Vec<Insn>,
+    pub blocks: Vec<Block>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    /// Into `Cfg::insns`.
+    pub first: usize,
+    /// One past the last.
+    pub end: usize,
+    /// Blocks, each once. Empty when the function ends here.
+    pub next: Vec<usize>,
+    pub before: Vec<usize>,
+    /// Every path from here ends in `Flow::Stop` or `Flow::LastCall`: a panic or an abort.
+    pub never_returns: bool,
+}
+
+impl Cfg {
+    #[must_use]
+    pub fn insns_of(&self, block: usize) -> &[Insn] {
+        self.blocks.get(block).and_then(|b| self.insns.get(b.first..b.end)).unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loop {
+    pub header: usize,
+    /// Sorted, those of inner loops included.
+    pub blocks: Vec<usize>,
+    /// The innermost loop around this one, into the list that holds this loop.
+    pub parent: Option<usize>,
+    /// Blocks other than the header that are entered from outside. Not empty: the loop has several entries.
+    pub other_entries: Vec<usize>,
+}
+
+/// Instructions, by their index in `Cfg::insns`, that keep a value on the stack because registers ran out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Spills {
+    pub stores: BTreeSet<usize>,
+    pub loads: BTreeSet<usize>,
+}
+
+/// What a set of instructions does: a loop without its inner loops, or a function without its loops.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Shape {
+    pub insns: u32,
+    /// Without `Control` and `Nothing`.
+    pub classes: BTreeMap<Class, u32>,
+    /// The widest packed instruction, in bytes. 0: all scalar.
+    pub packed: u8,
+    /// How far, in bytes, the data advances in one turn of the loop. `None`: not known, or not a loop.
+    pub stride: Option<u64>,
+    /// How many times the body of the loop is there one after the other. 1 when it is not unrolled.
+    pub copies: u32,
+    pub checks: Vec<Check>,
+    /// Calls that return.
+    pub calls: Vec<Callee>,
+    pub divisions: Vec<u64>,
+    pub spill_stores: Vec<u64>,
+    pub spill_loads: Vec<u64>,
+    /// Loads and stores that are no spills.
+    pub loads: u32,
+    pub stores: u32,
+    /// Stores in a loop whose address is the same in every turn, and which are no spills.
+    pub fixed_stores: Vec<u64>,
+    /// Branches out of the loop that are no checks. A loop that ends in one place has 1.
+    pub exits: Vec<u64>,
+}
+
+/// A branch to code that never returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    /// Of the branch.
+    pub address: u64,
+    pub kind: CheckKind,
+    /// Raw name of the function that the code ends in.
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CheckKind {
+    /// An index against a length.
+    Bounds,
+    /// A range against a length.
+    Slice,
+    /// `unwrap` or `expect` on `Option` or `Result`.
+    Unwrap,
+    /// Overflow of an operation, division by zero included.
+    Arithmetic,
+    /// Memory ran out, or a capacity overflowed.
+    Allocation,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Callee {
+    /// Of the call.
+    pub address: u64,
+    pub target: Option<u64>,
+    /// Raw.
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Body {
+    pub cfg: Cfg,
+    pub loops: Vec<Loop>,
+    /// One for each of `loops`.
+    pub shapes: Vec<Shape>,
+    /// Instructions in no loop.
+    pub outside: Shape,
+}
+
+/// Indexes into `Image::functions`. At least one side is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionPair {
+    pub old: Option<usize>,
+    pub new: Option<usize>,
+    pub by: PairedBy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairedBy {
+    Name,
+    /// The same instructions under different names.
+    Code,
+    /// One side only.
+    Nothing,
+}
+
+/// Loops of both sides that come from the same source loops: the main loop, the loops before and after it that do
+/// what is left over, and the parts of a loop that was split. Indexes into `Body::loops`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoopGroup {
+    /// Each side is a list of source loops as far as the machine code shows them.
+    pub old: Vec<LoopFamily>,
+    pub new: Vec<LoopFamily>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopFamily {
+    /// Does the most work in a turn.
+    pub main: usize,
+    /// Does what `main` leaves over, or runs up to where `main` can start.
+    pub rest: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub change: Change,
+    pub place: Place,
+    /// How much of it there was and is: a count, or bytes for `Vector`, or copies for `Unrolled`. They differ.
+    pub old: u32,
+    pub new: u32,
+    /// Where it is in the machine code.
+    pub old_at: Vec<u64>,
+    pub new_at: Vec<u64>,
+    pub basis: Basis,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Change {
+    Check(CheckKind),
+    /// The raw name of what is called.
+    Call(Option<String>),
+    Division,
+    /// Stack loads and stores together.
+    Spill,
+    FixedStore,
+    /// An exit from the middle of a loop.
+    EarlyExit,
+    Vector,
+    Unrolled,
+    /// The number of source loops.
+    Loops,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Place {
+    /// The loop that does the most work in a turn.
+    Main,
+    /// A loop that does what the main one leaves over.
+    Rest,
+    Outside,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Basis {
+    Read,
+    Inferred,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionDiff {
+    pub pair: FunctionPair,
+    /// Raw names.
+    pub old_name: Option<String>,
+    pub new_name: Option<String>,
+    /// Empty when nothing worth saying changed. A function of one side only has none.
+    pub findings: Vec<Finding>,
+}
