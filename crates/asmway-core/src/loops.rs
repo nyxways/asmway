@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use crate::model::{Cfg, Class, Flow, Insn, Loop, Reg, VecSet};
+use crate::model::{Cfg, Class, Facts, Flow, Insn, Loop, Reg, VecSet};
 
 /// No block, no number.
 const NONE: usize = usize::MAX;
@@ -338,7 +338,8 @@ fn nest(cfg: &Cfg, mut loops: Vec<Loop>) -> Vec<Loop> {
 struct Values {
     /// What the inner loop left, or a constant away from it.
     carried: u64,
-    /// Is the same in each turn of the outer loop: it writes no other value there, or a constant.
+    /// Is the same in each turn of the outer loop: it writes no other value there, or a constant, or what it reloads
+    /// from a slot that it leaves as it is.
     same: u64,
 }
 
@@ -355,11 +356,12 @@ fn join_repeats(cfg: &Cfg, order: &[usize], loops: Vec<Loop>) -> Vec<Loop> {
     for (number, &block) in order.iter().enumerate() {
         set(&mut place, block, number);
     }
+    let frame = Frame::new(cfg);
     let repeats: Vec<bool> = loops
         .iter()
         .map(|inner| {
             let outer = inner.parent.and_then(|parent| loops.get(parent));
-            outer.is_some_and(|outer| only_repeats(cfg, &place, outer, inner))
+            outer.is_some_and(|outer| only_repeats(cfg, &place, &frame, outer, inner))
         })
         .collect();
     // For each loop, its new index, or that of the loop which takes it in.
@@ -381,11 +383,134 @@ fn bit(reg: Reg) -> u64 {
     1 << (reg.0 & 63)
 }
 
+/// Which parts of the stack frame nothing but the accesses that name them can reach.
+struct Frame {
+    /// The function makes rbp a frame pointer. Without that, rbp is a register like any other.
+    pointer: bool,
+    /// From these offsets to rsp and to rbp up, another pointer or an index can reach the frame: where an array
+    /// that begins there ends is not in the code.
+    sp: i64,
+    bp: i64,
+}
+
+impl Frame {
+    fn new(cfg: &Cfg) -> Self {
+        let pointer = cfg.insns.iter().any(|insn| {
+            let from_sp = insn.facts.frame_address.is_some_and(|address| address.base == Reg::SP);
+            from_sp && insn.facts.writes.0 == bit(Reg::BP)
+        });
+        let mut frame = Self { pointer, sp: i64::MAX, bp: i64::MAX };
+        for facts in cfg.insns.iter().map(|insn| &insn.facts) {
+            if let Some(mem) = facts.mem.filter(|mem| mem.index.is_some())
+                && let Some(base) = mem.base
+            {
+                frame.reached(base, Some(mem.disp));
+            }
+            // Setting up the frame gives no address away.
+            if facts.writes.0 == bit(Reg::BP) || facts.writes.has(Reg::SP) {
+                continue;
+            }
+            if let Some(address) = facts.frame_address {
+                frame.reached(address.base, address.offset);
+            } else if matches!(facts.class, Class::Move | Class::IntAdd)
+                && (facts.writes.0 != 0 || facts.mem.is_some_and(|mem| mem.write))
+            {
+                // The pointer is used as a value, as in `add rax, rsp`.
+                for reg in [Reg::SP, Reg::BP] {
+                    let in_address = facts.mem.is_some_and(|m| m.base == Some(reg) || m.index == Some(reg));
+                    if facts.reads.has(reg) && !in_address {
+                        frame.reached(reg, None);
+                    }
+                }
+            }
+        }
+        frame
+    }
+
+    fn holds(&self, base: Reg) -> bool {
+        base == Reg::SP || (base == Reg::BP && self.pointer)
+    }
+
+    /// How far rbp is from rsp is not followed, so an address from one says nothing about the offsets to the other.
+    fn reached(&mut self, base: Reg, offset: Option<i64>) {
+        if !self.holds(base) {
+            return;
+        }
+        let (own, other) = if base == Reg::SP { (&mut self.sp, &mut self.bp) } else { (&mut self.bp, &mut self.sp) };
+        *own = (*own).min(offset.unwrap_or(i64::MIN));
+        *other = i64::MIN;
+    }
+
+    /// The addresses, sorted, of the loads in the loop that give the same value in each of its turns: plain loads of a
+    /// stack slot that nothing in the loop writes and that no other pointer can reach.
+    fn reloads(&self, cfg: &Cfg, outer: &Loop) -> Vec<u64> {
+        let insns: Vec<&Insn> = outer.blocks.iter().flat_map(|&block| cfg.insns_of(block)).collect();
+        let moves = |facts: &Facts| {
+            facts.sp_change != 0
+                || (facts.class != Class::Control && facts.writes.has(Reg::SP))
+                || (self.pointer && facts.writes.has(Reg::BP))
+        };
+        if insns.iter().any(|insn| moves(&insn.facts)) {
+            return Vec::new();
+        }
+        let mut stores: Vec<(Reg, i64, i64)> = insns
+            .iter()
+            .filter_map(|insn| insn.facts.mem.filter(|mem| mem.write))
+            .filter_map(|mem| {
+                let base = mem.base.filter(|&base| self.holds(base))?;
+                Some((base, mem.disp, mem.disp.saturating_add(i64::from(mem.size))))
+            })
+            .collect();
+        stores.sort_unstable_by_key(|&(base, from, _)| (base.0, from));
+        // Each end becomes the highest one of the stores to the same base up to there.
+        let mut highest: Option<(Reg, i64)> = None;
+        for (base, _, to) in &mut stores {
+            if let Some((other, end)) = highest
+                && other == *base
+            {
+                *to = (*to).max(end);
+            }
+            highest = Some((*base, *to));
+        }
+        let pointers = bit(Reg::SP) | bit(Reg::BP);
+        let mut reloads: Vec<u64> = insns
+            .iter()
+            .filter(|insn| {
+                let facts = &insn.facts;
+                let Some(mem) = facts.mem.filter(|mem| mem.read && !mem.write && mem.index.is_none()) else {
+                    return false;
+                };
+                let Some(base) = mem.base.filter(|&base| self.holds(base)) else {
+                    return false;
+                };
+                let Some(end) = mem.disp.checked_add(i64::from(mem.size)) else {
+                    return false;
+                };
+                // A conditional move also reads what it writes.
+                let plain =
+                    facts.class == Class::Move && facts.reads.0 & !pointers == 0 && facts.writes.0 & bit(Reg::SP) == 0;
+                let own = end <= if base == Reg::SP { self.sp } else { self.bp };
+                // A store to the other pointer can be to any slot.
+                let below = stores.partition_point(|&(other, from, _)| (other.0, from) < (base.0, end));
+                let written = stores.iter().take(1).chain(stores.last()).any(|&(other, _, _)| other != base)
+                    || below
+                        .checked_sub(1)
+                        .and_then(|last| stores.get(last))
+                        .is_some_and(|&(other, _, to)| other == base && to > mem.disp);
+                plain && own && !written
+            })
+            .map(|insn| insn.address)
+            .collect();
+        reloads.sort_unstable();
+        reloads
+    }
+}
+
 /// Whether the inner loop has no start of its own: the registers it hands from turn to turn hold on entry what it left
 /// there on an earlier way round the outer loop, and it reads nothing that the outer loop makes anew.
 ///
 /// A loop that calls, uses vector registers or stores to the frame is left alone: it can have state that is not followed.
-fn only_repeats(cfg: &Cfg, place: &[usize], outer: &Loop, inner: &Loop) -> bool {
+fn only_repeats(cfg: &Cfg, place: &[usize], frame: &Frame, outer: &Loop, inner: &Loop) -> bool {
     if outer.blocks.len() > LOOKED_AT || !outer.other_entries.is_empty() || !inner.other_entries.is_empty() {
         return false;
     }
@@ -401,7 +526,7 @@ fn only_repeats(cfg: &Cfg, place: &[usize], outer: &Loop, inner: &Loop) -> bool 
     }
     let live = read_first(cfg, inner) & !bit(Reg::SP);
     let carried = live & written;
-    let entry = entered(cfg, place, outer, inner, written);
+    let entry = entered(cfg, place, &frame.reloads(cfg, outer), outer, inner, written);
     carried != 0 && carried & !entry.carried == 0 && live & !(entry.carried | entry.same) == 0
 }
 
@@ -430,8 +555,8 @@ fn read_first(cfg: &Cfg, inner: &Loop) -> u64 {
 }
 
 /// What the registers hold where the outer loop enters the inner one, whose registers `written` are. The first turn of
-/// the outer loop is not looked at.
-fn entered(cfg: &Cfg, place: &[usize], outer: &Loop, inner: &Loop, written: u64) -> Values {
+/// the outer loop is not looked at. `reloads`: see `Frame::reloads`.
+fn entered(cfg: &Cfg, place: &[usize], reloads: &[u64], outer: &Loop, inner: &Loop, written: u64) -> Values {
     let within = |block: usize| inner.blocks.binary_search(&block).is_ok();
     let compares: Vec<u64> = outer
         .blocks
@@ -482,7 +607,7 @@ fn entered(cfg: &Cfg, place: &[usize], outer: &Loop, inner: &Loop, written: u64)
                 continue;
             }
             for insn in cfg.insns_of(block) {
-                pass(&mut values, insn, &compares);
+                pass(&mut values, insn, &compares, reloads);
             }
             if let Ok(i) = outer.blocks.binary_search(&block)
                 && let Some(slot) = after.get_mut(i)
@@ -497,10 +622,15 @@ fn entered(cfg: &Cfg, place: &[usize], outer: &Loop, inner: &Loop, written: u64)
 }
 
 /// What the registers hold after the instruction. `compares`: what each compare of the outer loop reads.
-fn pass(values: &mut Values, insn: &Insn, compares: &[u64]) {
+fn pass(values: &mut Values, insn: &Insn, compares: &[u64], reloads: &[u64]) {
     let facts = &insn.facts;
     let written = facts.writes.0;
     if written == 0 {
+        return;
+    }
+    if reloads.binary_search(&insn.address).is_ok() {
+        values.carried &= !written;
+        values.same |= written;
         return;
     }
     let anew = matches!(insn.flow, Flow::Call(_)) || facts.sp_change != 0 || facts.mem.is_some_and(|mem| mem.read);
@@ -532,7 +662,7 @@ fn pass(values: &mut Values, insn: &Insn, compares: &[u64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Block, Facts, Mem, Sum};
+    use crate::model::{Block, FrameAddress, Mem, Sum};
 
     /// One instruction in each block, at the given address.
     fn graph_at(addresses: &[u64], edges: &[(usize, usize)]) -> Cfg {
@@ -614,6 +744,58 @@ mod tests {
         let mut load = facts(Class::Move, &[5], &[3]);
         load.mem = Some(Mem { base: Some(Reg(5)), index: None, scale: 1, disp: 0, size: 8, read: true, write: false });
         assert_eq!(around(vec![load], Vec::new()), both);
+    }
+
+    fn slot(base: Reg, disp: i64, write: bool) -> Facts {
+        let (reads, writes): (&[u8], &[u8]) = if write { (&[base.0, 3], &[]) } else { (&[base.0], &[3]) };
+        let mem = Mem { base: Some(base), index: None, scale: 1, disp, size: 8, read: !write, write };
+        Facts { mem: Some(mem), ..facts(Class::Move, reads, writes) }
+    }
+
+    fn address(base: Reg, offset: i64, to: u8) -> Facts {
+        let made = FrameAddress { base, offset: Some(offset) };
+        Facts { frame_address: Some(made), ..facts(Class::IntAdd, &[base.0], &[to]) }
+    }
+
+    #[test]
+    fn a_bound_reloaded_from_a_slot_that_nothing_writes_stays_the_same() {
+        let one = [a_loop(1, &[1, 2, 3], None, &[])];
+        let both = [a_loop(1, &[1, 2, 3], None, &[]), a_loop(2, &[2], Some(0), &[])];
+        let load = || vec![slot(Reg::SP, 16, false)];
+        assert_eq!(around(load(), Vec::new()), one);
+        // Another slot is written, and an address above the slot is given away.
+        assert_eq!(around(load(), vec![slot(Reg::SP, 24, true)]), one);
+        assert_eq!(around(load(), vec![address(Reg::SP, 24, 6)]), one);
+        // The slot, or a part of it, is written.
+        assert_eq!(around(load(), vec![slot(Reg::SP, 16, true)]), both);
+        assert_eq!(around(load(), vec![slot(Reg::SP, 12, true)]), both);
+        // Its address can be in another register.
+        assert_eq!(around(load(), vec![address(Reg::SP, 16, 6)]), both);
+        assert_eq!(around(load(), vec![address(Reg::SP, i64::MIN, 6)]), both);
+        // rbp is a pointer to anything, unless the function makes it the frame pointer.
+        assert_eq!(around(vec![slot(Reg::BP, -8, false)], Vec::new()), both);
+    }
+
+    #[test]
+    fn slots_of_a_frame_pointer_set_up_before_the_loop() {
+        let cfg = |list: Vec<Facts>| {
+            let insns: Vec<Insn> =
+                (0..).zip(list).map(|(address, facts)| Insn { address, len: 1, flow: Flow::Next, facts }).collect();
+            let block = Block { first: 1, end: insns.len(), next: vec![], before: vec![], never_returns: false };
+            Cfg { insns, blocks: vec![block] }
+        };
+        let body = a_loop(0, &[0], None, &[]);
+        let reloads = |list: Vec<Facts>| {
+            let cfg = cfg(list);
+            Frame::new(&cfg).reloads(&cfg, &body)
+        };
+        let set_up = || address(Reg::SP, 64, Reg::BP.0);
+        assert_eq!(reloads(vec![set_up(), slot(Reg::BP, -8, false), slot(Reg::BP, -16, true)]), [1]);
+        assert_eq!(reloads(vec![address(Reg::BP, 8, Reg::BP.0), slot(Reg::BP, -8, false)]), [0; 0]);
+        // How far the two pointers are apart is not followed.
+        assert_eq!(reloads(vec![set_up(), slot(Reg::BP, -8, false), slot(Reg::SP, 0, true)]), [0; 0]);
+        let wild = vec![set_up(), slot(Reg::BP, i64::MAX, false), slot(Reg::BP, i64::MAX, true)];
+        assert_eq!(reloads(wild), [0; 0]);
     }
 
     #[test]

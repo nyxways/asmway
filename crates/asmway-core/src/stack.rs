@@ -201,6 +201,22 @@ impl Accesses {
         mixed
     }
 
+    /// Where slots begin that share bytes with another one which makes them no plain argument: one of the two is
+    /// written, or they begin inside one word of 8 bytes. Each argument has such words of its own, so a read of several
+    /// at once, as into a vector register, leaves them arguments.
+    fn torn(&self) -> BTreeSet<i64> {
+        let mut torn = BTreeSet::new();
+        for (&low, head) in &self.slots {
+            let end = low.saturating_add(head.size);
+            for (&high, tail) in self.slots.range(low..).skip(1).take_while(|&(&high, _)| high < end) {
+                if high.wrapping_sub(low) % 8 != 0 || !head.stores.is_empty() || !tail.stores.is_empty() {
+                    torn.extend([low, high]);
+                }
+            }
+        }
+        torn
+    }
+
     /// Whether a slot above the lowest address that is given or indexed is still the compiler's own. How far an array
     /// reaches is not in the code. In a function without calls, a whole register that is only moved there and read back,
     /// at an address that nobody takes and below every index, is taken for one.
@@ -233,6 +249,7 @@ impl Accesses {
         }
         // An address that is not known can be one of an argument.
         let args_own = self.open > i64::MIN && !self.args_reached;
+        let torn = self.torn();
         let mut parked = Vec::new();
         for (&offset, slot) in &self.slots {
             let end = offset.saturating_add(slot.size);
@@ -241,7 +258,7 @@ impl Accesses {
             // WHY: offset 0 is the first argument on AArch64; on x86-64 it is the return address, which is not read.
             // The caller stored the argument, so a load is enough.
             if offset >= 0 {
-                if args_own && !slot.loads.is_empty() && !restore_only && !mixed.contains(&offset) {
+                if args_own && !slot.loads.is_empty() && !restore_only && !torn.contains(&offset) {
                     spills.stores.extend(&slot.stores);
                     spills.loads.extend(slot.loads.iter().map(|&(index, _)| index));
                 }
@@ -522,6 +539,15 @@ mod tests {
         assert_eq!(line(vec![sp(-24), field(), unknown]), (vec![], vec![]));
         // Loads that share bytes and begin apart.
         assert_eq!(line(vec![sp(-24), field(), load(Reg::SP, 36, 4, CX)]), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_read_of_several_arguments_at_once_leaves_them_arguments() {
+        let got = line(vec![sp(-24), load(Reg::SP, 32, 16, AX), load(Reg::SP, 32, 8, CX), load(Reg::SP, 40, 8, BX)]);
+        assert_eq!(got, (vec![], vec![1, 2, 3]));
+        let written =
+            line(vec![sp(-24), load(Reg::SP, 32, 16, AX), store(Reg::SP, 40, 8, CX), load(Reg::SP, 32, 8, BX)]);
+        assert_eq!(written, (vec![], vec![]));
     }
 
     #[test]
