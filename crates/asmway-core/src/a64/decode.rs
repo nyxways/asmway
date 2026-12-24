@@ -13,31 +13,39 @@ const MAX_TABLE_ENTRIES: u64 = 4096;
 /// How many instructions before an indirect jump or call are searched for what made its register.
 const LOOKBACK: usize = 32;
 /// How many edges are followed, over all paths, to find the address that a register holds.
-const MAX_STEPS: u32 = 1024;
+const MAX_STEPS: u32 = 1 << 16;
+/// How often a function is decoded again, with less of the tables that did not hold, before all tables are given up.
+const MAX_ROUNDS: u32 = 8;
 
 /// The instructions that can be reached, sorted by address. See `isa::decode`.
 #[must_use]
 pub fn decode(image: &Image, function: &Function) -> Vec<Insn> {
     let code = code_of(image, function);
-    let mut walk = Walk {
-        image,
-        code,
-        start: function.address,
-        decoded: vec![None; code.len().div_ceil(4)],
-        insns: Vec::new(),
-        work: vec![0],
-        indirect: Vec::new(),
-        jumps: BTreeMap::new(),
-    };
+    // How many entries to read at most of the table of a jump, by the address of the jump.
+    let mut limits = BTreeMap::new();
+    let mut round = 0;
     loop {
-        while let Some(slot) = walk.work.pop() {
-            walk.run(slot);
+        let mut walk = Walk {
+            image,
+            code,
+            start: function.address,
+            decoded: vec![None; code.len().div_ceil(4)],
+            insns: Vec::new(),
+            work: vec![0],
+            indirect: Vec::new(),
+            jumps: BTreeMap::new(),
+            tables: BTreeSet::new(),
+            limits: &limits,
+        };
+        walk.follow(round < MAX_ROUNDS);
+        // A table is found when not all code is known yet. What it leads to can add a way to its jump.
+        let wrong = walk.unconfirmed();
+        if wrong.is_empty() {
+            return walk.finish();
         }
-        // Only now, so that the instructions before the jump are decoded, whatever order they were reached in.
-        let Some(index) = walk.indirect.pop() else { break };
-        walk.resolve(index);
+        limits.extend(wrong);
+        round += 1;
     }
-    walk.finish()
 }
 
 /// The bytes of the function, as far as its segment has them.
@@ -68,6 +76,9 @@ struct Walk<'a> {
     indirect: Vec<usize>,
     /// For each word that is jumped to, the words that jump to it.
     jumps: BTreeMap<usize, Vec<usize>>,
+    /// Where the tables start that were found so far.
+    tables: BTreeSet<u64>,
+    limits: &'a BTreeMap<u64, usize>,
 }
 
 /// An instruction that runs into a later one.
@@ -77,6 +88,8 @@ struct Earlier {
     writes: RegSet,
     /// Control leaves it by its jump, not by going on to the next word.
     jumped: bool,
+    /// All control to the instruction that it was found from comes from this one.
+    alone: bool,
 }
 
 /// How an instruction makes an address.
@@ -112,6 +125,19 @@ impl Walk<'_> {
     fn word(&self, slot: usize) -> Option<Instruction> {
         let bytes = self.code.get(slot.checked_mul(4)?..)?;
         InstDecoder::default().decode(&mut U8Reader::new(bytes)).ok()
+    }
+
+    fn follow(&mut self, tables: bool) {
+        loop {
+            while let Some(slot) = self.work.pop() {
+                self.run(slot);
+            }
+            // Only now, so that the instructions before the jump are decoded, whatever order they were reached in.
+            let Some(index) = self.indirect.pop() else { break };
+            if tables {
+                self.resolve(index);
+            }
+        }
     }
 
     /// Decodes from `slot` for as long as control goes straight on.
@@ -221,16 +247,9 @@ impl Walk<'_> {
 
     fn resolve(&mut self, index: usize) {
         let Some(slot) = self.insns.get(index).and_then(|insn| self.slot_of(insn.address)) else { return };
-        let Some(jump) = self.word(slot) else { return };
-        let [first, ..] = jump.operands;
-        let Some(table) = gpr(first).and_then(|register| self.table_of(register, slot)) else { return };
-        // Without a bound, narrow entries would nearly all look like places in the function.
-        let unbounded = if table.width >= 4 { MAX_TABLE_ENTRIES } else { 0 };
-        let count = table.bound.unwrap_or(unbounded).min(MAX_TABLE_ENTRIES);
-        let mut targets: Vec<u64> =
-            (0..count).map_while(|i| self.entry(&table, i).filter(|&target| self.slot_of(target).is_some())).collect();
-        targets.sort_unstable();
-        targets.dedup();
+        let Some(table) = self.table_at(slot) else { return };
+        self.tables.insert(table.address);
+        let (targets, _) = self.targets(&table, slot);
         if targets.is_empty() {
             return;
         }
@@ -242,6 +261,51 @@ impl Walk<'_> {
         if let Some(insn) = self.insns.get_mut(index) {
             insn.flow = Flow::Switch(targets);
         }
+    }
+
+    fn table_at(&self, slot: usize) -> Option<Table> {
+        let [first, ..] = self.word(slot)?.operands;
+        self.table_of(gpr(first)?, slot)
+    }
+
+    /// Where the jump at `slot` can go through its table, and how many entries of the table that is.
+    fn targets(&self, table: &Table, slot: usize) -> (Vec<u64>, usize) {
+        let landing = |index: u64| self.entry(table, index).filter(|&target| self.slot_of(target).is_some());
+        let mut targets: Vec<u64> = match table.bound {
+            Some(count) => (0..count).map(landing).collect::<Option<_>>().unwrap_or_default(),
+            // Narrow entries nearly all look like places in the function.
+            None if table.width < 4 => Vec::new(),
+            // Without a test of the index, as when a `match` names every value, the table ends where an entry leads out
+            // of the function, or where the next table starts.
+            None => {
+                let end = self.tables.range(table.address.saturating_add(1)..).next();
+                let room = end.map_or(u64::MAX, |end| end.wrapping_sub(table.address)) / u64::from(table.width);
+                (0..room.min(MAX_TABLE_ENTRIES)).map_while(landing).collect()
+            }
+        };
+        let jump = self.start.wrapping_add(slot as u64 * 4);
+        match self.limits.get(&jump) {
+            Some(_) if table.bound.is_some() => targets.clear(),
+            Some(&limit) => targets.truncate(limit),
+            None => {}
+        }
+        let count = targets.len();
+        targets.sort_unstable();
+        targets.dedup();
+        (targets, count)
+    }
+
+    /// The jumps whose table is not the same when it is searched again in all that is decoded now, with the entries
+    /// that hold.
+    fn unconfirmed(&self) -> Vec<(u64, usize)> {
+        let again = |insn: &Insn| {
+            let Flow::Switch(was) = &insn.flow else { return None };
+            let slot = self.slot_of(insn.address)?;
+            let Some(table) = self.table_at(slot) else { return Some((insn.address, 0)) };
+            let (now, count) = self.targets(&table, slot);
+            (now != *was).then_some((insn.address, count))
+        };
+        self.insns.iter().filter_map(again).collect()
     }
 
     fn entry(&self, table: &Table, index: u64) -> Option<u64> {
@@ -277,14 +341,17 @@ impl Walk<'_> {
         let mut found = Vec::new();
         let mut at = slot;
         while found.len() < LOOKBACK {
-            let (previous, jumped) = match (self.above(at), self.jumps.get(&at).map(Vec::as_slice)) {
+            let jumps = self.jumps.get(&at).map(Vec::as_slice);
+            let (previous, jumped) = match (self.above(at), jumps) {
                 (Some(previous), _) => (previous, false),
                 (None, Some(&[previous])) => (previous, true),
                 _ => break,
             };
             let Some(insn) = self.insn(previous) else { break };
             let Some(instruction) = self.word(previous) else { break };
-            found.push(Earlier { instruction, address: insn.address, writes: insn.facts.writes, jumped });
+            // The function's entry is a way of its own.
+            let alone = at != 0 && (jumped || jumps.is_none());
+            found.push(Earlier { instruction, address: insn.address, writes: insn.facts.writes, jumped, alone });
             at = previous;
         }
         found
@@ -495,6 +562,10 @@ fn bound_of(before: &[Earlier], index: Reg) -> Option<u64> {
     let mut guard = None;
     let mut mask = None;
     for earlier in before {
+        // Where two ways meet, a compare or a mask above holds for one of them only.
+        if !earlier.alone {
+            break;
+        }
         let [first, second, third, _] = earlier.instruction.operands;
         let writes = earlier.writes.has(register);
         match earlier.instruction.opcode {
@@ -511,8 +582,9 @@ fn bound_of(before: &[Earlier], index: Reg) -> Option<u64> {
                 if gpr(second) == Some(register)
                     && let Some(extra) = guard
                     && let Some(limit) = immediate(third)
+                    && limit < MAX_TABLE_ENTRIES
                 {
-                    return Some(limit.saturating_add(extra));
+                    return Some(limit + extra);
                 }
                 guard = None;
             }
@@ -527,8 +599,8 @@ fn bound_of(before: &[Earlier], index: Reg) -> Option<u64> {
                     Operand::Imm64(value) => value,
                     _ => break,
                 };
-                if bits & bits.wrapping_add(1) == 0 {
-                    mask = mask.or(Some(bits.saturating_add(1)));
+                if bits < MAX_TABLE_ENTRIES && bits & (bits + 1) == 0 {
+                    mask = mask.or(Some(bits + 1));
                 }
                 match gpr(second) {
                     Some(from) => register = from,
@@ -743,6 +815,42 @@ mod tests {
         ];
         let found = flows_in(vec![segment(0x1000, bytes(&code)), segment(0x2010, vec![0, 1, 1])], 48, &[]);
         assert_eq!(found.iter().find(|(at, _)| *at == 0x1024), Some(&(0x1024, Flow::Switch(vec![0x1028, 0x102C]))));
+    }
+
+    #[test]
+    fn a_table_whose_case_changes_the_base_is_given_up() {
+        // As above, but the first case is: mov x9, #0; b 0x1010
+        let code = [
+            0xB000_0009,
+            0x9100_4129,
+            b(8),
+            RET,
+            0x7100_091F,
+            0x5400_00E8,
+            0x3868_692B,
+            0x1000_006A,
+            0x8B0B_094A,
+            BR_X8 | 0x40,
+            0xD280_0009,
+            b(-0x1C),
+            RET,
+        ];
+        let found = flows_in(vec![segment(0x1000, bytes(&code)), segment(0x2010, vec![0, 2, 2])], 52, &[]);
+        assert_eq!(found.iter().find(|(at, _)| *at == 0x1024), Some(&(0x1024, Flow::TailCall(None))));
+        assert!(found.iter().all(|(at, _)| *at < 0x1028 || *at == 0x1030));
+    }
+
+    #[test]
+    fn a_table_without_a_bound_ends_where_an_entry_leads_out() {
+        // ldr w11, [x9, w8, uxtw #2]; add x10, x10, w11, sxtw #2, and no compare
+        let mut code = SWITCH;
+        code[0] = NOP;
+        code[1] = NOP;
+        code[5] = 0xB868_592B;
+        code[6] = 0x8B2B_C94A;
+        let table = bytes(&[0, 1, 3, 2]);
+        let found = flows_in(vec![segment(0x1000, bytes(&code)), segment(0x2010, table)], 44, &[]);
+        assert_eq!(found.get(7), Some(&(0x101C, Flow::Switch(vec![0x1020, 0x1024]))));
     }
 
     #[test]

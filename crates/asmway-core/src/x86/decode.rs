@@ -1,5 +1,7 @@
 //! The instructions of a function, found by following its control flow.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 
 use super::facts::facts;
@@ -9,30 +11,40 @@ use crate::names::check_kind;
 const MAX_TABLE_ENTRIES: u64 = 4096;
 /// How many instructions before an indirect jump are searched for the parts of its jump table.
 const LOOKBACK: usize = 32;
+/// How many edges are followed, over all paths, to find the address that a register holds.
+const MAX_STEPS: u32 = 1 << 16;
+/// How often a function is decoded again, with less of the tables that did not hold, before all tables are given up.
+const MAX_ROUNDS: u32 = 8;
 
 /// Sorted by address. Padding and data between instructions are left out.
 #[must_use]
 pub fn decode(image: &Image, function: &Function) -> Vec<Insn> {
     let code = code_of(image, function);
-    let mut walk = Walk {
-        image,
-        code,
-        start: function.address,
-        decoder: Decoder::with_ip(64, code, function.address, DecoderOptions::NONE),
-        marks: vec![Mark::Free; code.len()],
-        insns: Vec::new(),
-        work: vec![0],
-        indirect: Vec::new(),
-    };
+    // How many entries to read at most of the table of a jump, by the address of the jump.
+    let mut limits = BTreeMap::new();
+    let mut round = 0;
     loop {
-        while let Some(offset) = walk.work.pop() {
-            walk.run(offset);
+        let mut walk = Walk {
+            image,
+            code,
+            start: function.address,
+            marks: vec![Mark::Free; code.len()],
+            insns: Vec::new(),
+            work: vec![0],
+            indirect: Vec::new(),
+            jumps: BTreeMap::new(),
+            tables: BTreeSet::new(),
+            limits: &limits,
+        };
+        walk.follow(round < MAX_ROUNDS);
+        // A table is found when not all code is known yet. What it leads to can add a way to its jump.
+        let wrong = walk.unconfirmed();
+        if wrong.is_empty() {
+            return walk.finish();
         }
-        // Only now, so that the instructions before the jump are decoded, whatever order they were reached in.
-        let Some(index) = walk.indirect.pop() else { break };
-        walk.resolve(index);
+        limits.extend(wrong);
+        round += 1;
     }
-    walk.finish()
 }
 
 /// The bytes of the function, as far as its segment has them.
@@ -62,7 +74,6 @@ struct Walk<'a> {
     image: &'a Image,
     code: &'a [u8],
     start: u64,
-    decoder: Decoder<'a>,
     marks: Vec<Mark>,
     /// In the order they were decoded.
     insns: Vec<Insn>,
@@ -70,15 +81,36 @@ struct Walk<'a> {
     work: Vec<usize>,
     /// Indexes into `insns` of jumps that may go through a table.
     indirect: Vec<usize>,
+    /// For each offset that is jumped to, the offsets of the instructions that jump to it.
+    jumps: BTreeMap<usize, Vec<usize>>,
+    /// Where the tables start that were found so far.
+    tables: BTreeSet<u64>,
+    limits: &'a BTreeMap<u64, usize>,
 }
 
-/// The instructions that run straight into another one, the nearest first, with the registers each writes.
-type Before = [(Instruction, RegSet)];
+/// The only instruction that control can come from, to the one after it.
+struct Earlier {
+    instruction: Instruction,
+    offset: usize,
+    writes: RegSet,
+    /// Control leaves it by its jump, not by going on.
+    jumped: bool,
+}
 
 struct Table {
     address: u64,
     entries: Entries,
     bound: Option<u64>,
+}
+
+impl Table {
+    /// Bytes of one entry.
+    fn width(&self) -> u8 {
+        match self.entries {
+            Entries::Absolute => 8,
+            Entries::Signed(_) | Entries::Unsigned(_) => 4,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -96,10 +128,23 @@ impl Walk<'_> {
         (offset < self.code.len()).then_some(offset)
     }
 
-    fn decode_at(&mut self, offset: usize) -> Option<Instruction> {
-        self.decoder.set_position(offset).ok()?;
-        self.decoder.set_ip(self.start.wrapping_add(offset as u64));
-        Some(self.decoder.decode())
+    fn decode_at(&self, offset: usize) -> Option<Instruction> {
+        let bytes = self.code.get(offset..)?;
+        let ip = self.start.wrapping_add(offset as u64);
+        Some(Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE).decode())
+    }
+
+    fn follow(&mut self, tables: bool) {
+        loop {
+            while let Some(offset) = self.work.pop() {
+                self.run(offset);
+            }
+            // Only now, so that the instructions before the jump are decoded, whatever order they were reached in.
+            let Some(index) = self.indirect.pop() else { break };
+            if tables {
+                self.resolve(index);
+            }
+        }
     }
 
     /// Decodes from `offset` for as long as control goes straight on.
@@ -128,9 +173,15 @@ impl Walk<'_> {
                 self.indirect.push(index);
             }
             let then = match flow {
-                Flow::Jump(target) => self.offset_of(target),
+                Flow::Jump(target) => {
+                    let to = self.offset_of(target);
+                    self.jumps_to(to, offset);
+                    to
+                }
                 Flow::Branch(target) => {
-                    self.work.extend(self.offset_of(target));
+                    let to = self.offset_of(target);
+                    self.jumps_to(to, offset);
+                    self.work.extend(to);
                     Some(next)
                 }
                 Flow::Next | Flow::Call(_) | Flow::TailBranch(_) => Some(next),
@@ -139,6 +190,12 @@ impl Walk<'_> {
             self.insns.push(Insn { address: instruction.ip(), len: u8::try_from(len).unwrap_or(1), flow, facts });
             let Some(then) = then else { return };
             offset = then;
+        }
+    }
+
+    fn jumps_to(&mut self, to: Option<usize>, from: usize) {
+        if let Some(to) = to {
+            self.jumps.entry(to).or_default().push(from);
         }
     }
 
@@ -186,30 +243,69 @@ impl Walk<'_> {
 
     fn resolve(&mut self, index: usize) {
         let Some(offset) = self.insns.get(index).and_then(|insn| self.offset_of(insn.address)) else { return };
-        let Some(jump) = self.decode_at(offset) else { return };
-        let before = self.before(offset);
-        let Some(table) = table_of(&jump, &before) else { return };
-        let count = table.bound.unwrap_or(MAX_TABLE_ENTRIES).min(MAX_TABLE_ENTRIES);
-        let mut targets: Vec<u64> = (0..count)
-            .map_while(|i| self.entry(&table, i).filter(|&target| self.offset_of(target).is_some()))
-            .collect();
-        targets.sort_unstable();
-        targets.dedup();
+        let Some(table) = self.table_at(offset) else { return };
+        self.tables.insert(table.address);
+        let (targets, _) = self.targets(&table, offset);
         if targets.is_empty() {
             return;
         }
         let offsets: Vec<usize> = targets.iter().rev().filter_map(|&target| self.offset_of(target)).collect();
+        for &to in &offsets {
+            self.jumps_to(Some(to), offset);
+        }
         self.work.extend(offsets);
         if let Some(insn) = self.insns.get_mut(index) {
             insn.flow = Flow::Switch(targets);
         }
     }
 
-    fn entry(&self, table: &Table, index: u64) -> Option<u64> {
-        let width: u8 = match table.entries {
-            Entries::Absolute => 8,
-            Entries::Signed(_) | Entries::Unsigned(_) => 4,
+    fn table_at(&self, offset: usize) -> Option<Table> {
+        self.table_of(&self.decode_at(offset)?, offset)
+    }
+
+    /// Where the jump at `offset` can go through its table, and how many entries of the table that is.
+    fn targets(&self, table: &Table, offset: usize) -> (Vec<u64>, usize) {
+        let landing = |index: u64| {
+            let target = self.entry(table, index)?;
+            (self.marks.get(self.offset_of(target)?) != Some(&Mark::Inside)).then_some(target)
         };
+        let mut targets: Vec<u64> = match table.bound {
+            Some(count) => (0..count).map(landing).collect::<Option<_>>().unwrap_or_default(),
+            // Without a test of the index, as when a `match` names every value, the table ends where an entry leads out
+            // of the function, or where the next table starts.
+            None => {
+                let end = self.tables.range(table.address.saturating_add(1)..).next();
+                let room = end.map_or(u64::MAX, |end| end.wrapping_sub(table.address)) / u64::from(table.width());
+                (0..room.min(MAX_TABLE_ENTRIES)).map_while(landing).collect()
+            }
+        };
+        let jump = self.start.wrapping_add(offset as u64);
+        match self.limits.get(&jump) {
+            Some(_) if table.bound.is_some() => targets.clear(),
+            Some(&limit) => targets.truncate(limit),
+            None => {}
+        }
+        let count = targets.len();
+        targets.sort_unstable();
+        targets.dedup();
+        (targets, count)
+    }
+
+    /// The jumps whose table is not the same when it is searched again in all that is decoded now, with the entries
+    /// that hold.
+    fn unconfirmed(&self) -> Vec<(u64, usize)> {
+        let again = |insn: &Insn| {
+            let Flow::Switch(was) = &insn.flow else { return None };
+            let offset = self.offset_of(insn.address)?;
+            let Some(table) = self.table_at(offset) else { return Some((insn.address, 0)) };
+            let (now, count) = self.targets(&table, offset);
+            (now != *was).then_some((insn.address, count))
+        };
+        self.insns.iter().filter_map(again).collect()
+    }
+
+    fn entry(&self, table: &Table, index: u64) -> Option<u64> {
+        let width = table.width();
         let address = table.address.wrapping_add(index.wrapping_mul(u64::from(width)));
         let bytes = self.image.read(address, usize::from(width))?;
         match table.entries {
@@ -221,26 +317,147 @@ impl Walk<'_> {
         }
     }
 
-    fn before(&mut self, offset: usize) -> Vec<(Instruction, RegSet)> {
+    fn insn(&self, offset: usize) -> Option<&Insn> {
+        let Some(&Mark::Start(index)) = self.marks.get(offset) else { return None };
+        self.insns.get(index)
+    }
+
+    /// The instruction right before `offset`, when control goes on from it.
+    fn above(&self, offset: usize) -> Option<usize> {
+        // No x86 instruction is longer than 15 bytes.
+        let previous =
+            (1..=15).map_while(|back| offset.checked_sub(back)).find(|&p| self.marks.get(p) != Some(&Mark::Inside))?;
+        let insn = self.insn(previous)?;
+        let goes_on = matches!(insn.flow, Flow::Next | Flow::Branch(_) | Flow::TailBranch(_) | Flow::Call(_));
+        (goes_on && previous + usize::from(insn.len) == offset).then_some(previous)
+    }
+
+    fn jumpers(&self, offset: usize) -> &[usize] {
+        self.jumps.get(&offset).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// The instructions that all control to `offset` runs through, the nearest first. It ends where two ways meet.
+    fn before(&self, offset: usize) -> Vec<Earlier> {
         let mut found = Vec::new();
         let mut at = offset;
-        while found.len() < LOOKBACK {
-            // No x86 instruction is longer than 15 bytes.
-            let previous =
-                (1..=15).map_while(|back| at.checked_sub(back)).find(|&p| self.marks.get(p) != Some(&Mark::Inside));
-            let Some(previous) = previous else { break };
-            let Some(&Mark::Start(index)) = self.marks.get(previous) else { break };
-            let Some(insn) = self.insns.get(index) else { break };
-            let goes_on = matches!(insn.flow, Flow::Next | Flow::Branch(_) | Flow::TailBranch(_) | Flow::Call(_));
-            if !goes_on || previous + usize::from(insn.len) != at {
-                break;
-            }
-            let writes = insn.facts.writes;
+        // The function's entry is a way of its own.
+        while found.len() < LOOKBACK && at != 0 {
+            let (previous, jumped) = match (self.above(at), self.jumpers(at)) {
+                (Some(previous), []) => (previous, false),
+                (None, &[previous]) => (previous, true),
+                _ => break,
+            };
+            let Some(insn) = self.insn(previous) else { break };
             let Some(instruction) = self.decode_at(previous) else { break };
-            found.push((instruction, writes));
+            found.push(Earlier { instruction, offset: previous, writes: insn.facts.writes, jumped });
             at = previous;
         }
         found
+    }
+
+    /// The address that `register` holds before `offset`, when every known way there made the same one with a `lea`.
+    /// A compiler can make the address of a table before the loop that the jump is in.
+    fn address_at(&self, offset: usize, register: Reg) -> Option<u64> {
+        let mut states = vec![(offset, register)];
+        let mut seen = BTreeSet::new();
+        let mut found = None;
+        let mut steps = MAX_STEPS;
+        while let Some((at, register)) = states.pop() {
+            if !seen.insert((at, register.0)) {
+                continue;
+            }
+            // The function can be entered with anything in the register.
+            if at == 0 {
+                return None;
+            }
+            for previous in self.above(at).into_iter().chain(self.jumpers(at).iter().copied()) {
+                steps = steps.checked_sub(1)?;
+                if !self.insn(previous)?.facts.writes.has(register) {
+                    states.push((previous, register));
+                    continue;
+                }
+                let writer = self.decode_at(previous)?;
+                match writer.mnemonic() {
+                    Mnemonic::Lea if writer.op0_register().is_gpr64() && writer.is_ip_rel_memory_operand() => {
+                        let address = writer.ip_rel_memory_address();
+                        if found.replace(address).is_some_and(|other| other != address) {
+                            return None;
+                        }
+                    }
+                    Mnemonic::Mov if writer.op0_register().is_gpr64() && writer.op1_register().is_gpr64() => {
+                        states.push((previous, gpr(writer.op1_register())?));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        found
+    }
+
+    /// The table that an indirect jump goes through: `jmp [table+i*8]`, or `jmp reg` with the register loaded from a
+    /// table.
+    fn table_of(&self, jump: &Instruction, offset: usize) -> Option<Table> {
+        if jump.op0_kind() == OpKind::Memory {
+            return self.absolute(jump, offset);
+        }
+        if jump.op0_kind() != OpKind::Register {
+            return None;
+        }
+        let before = self.before(offset);
+        let writer = writer_of(&before, gpr(jump.op0_register())?)?;
+        let instruction = &writer.instruction;
+        match instruction.mnemonic() {
+            Mnemonic::Mov if instruction.op0_register().is_gpr64() && instruction.op1_kind() == OpKind::Memory => {
+                self.absolute(instruction, writer.offset)
+            }
+            Mnemonic::Add => self.relative(writer),
+            _ => None,
+        }
+    }
+
+    /// `load`, at `offset`, reads 8 bytes at `table+i*8`.
+    fn absolute(&self, load: &Instruction, offset: usize) -> Option<Table> {
+        if load.memory_index_scale() != 8 || load.segment_prefix() != Register::None {
+            return None;
+        }
+        let base = match load.memory_base() {
+            Register::None => 0,
+            base => self.address_at(offset, gpr(base)?)?,
+        };
+        Some(Table {
+            address: base.wrapping_add(load.memory_displacement64()),
+            entries: Entries::Absolute,
+            bound: bound_of(&self.before(offset), gpr(load.memory_index())?),
+        })
+    }
+
+    /// `add` sums an entry of the table and the address that the entries are relative to. LLVM makes that address the
+    /// table itself, or on Windows the image base, with the table at a displacement from it.
+    fn relative(&self, add: &Earlier) -> Option<Table> {
+        let instruction = &add.instruction;
+        if instruction.op0_kind() != OpKind::Register || instruction.op1_kind() != OpKind::Register {
+            return None;
+        }
+        let (first, second) = (gpr(instruction.op0_register())?, gpr(instruction.op1_register())?);
+        let before = self.before(add.offset);
+        [(first, second), (second, first)].into_iter().find_map(|(entry, base)| {
+            let load = writer_of(&before, entry)?;
+            let signed = match load.instruction.mnemonic() {
+                Mnemonic::Movsxd => true,
+                Mnemonic::Mov if load.instruction.op0_register().is_gpr32() => false,
+                _ => return None,
+            };
+            if load.instruction.op1_kind() != OpKind::Memory || load.instruction.memory_index_scale() != 4 {
+                return None;
+            }
+            let value = self.address_at(add.offset, base)?;
+            let table = self.address_at(load.offset, gpr(load.instruction.memory_base())?)?;
+            Some(Table {
+                address: table.wrapping_add(load.instruction.memory_displacement64()),
+                entries: if signed { Entries::Signed(value) } else { Entries::Unsigned(value) },
+                bound: bound_of(&self.before(load.offset), gpr(load.instruction.memory_index())?),
+            })
+        })
     }
 
     /// Makes every target, and every next instruction that control goes on to, one that is in the result.
@@ -294,103 +511,64 @@ fn gpr(register: Register) -> Option<Reg> {
     u8::try_from(full.number()).ok().map(Reg)
 }
 
-/// The nearest instruction that writes `register`, and what runs into it.
-fn writer_of(before: &Before, register: Reg) -> Option<(&Instruction, &Before)> {
-    let at = before.iter().position(|(_, writes)| writes.has(register))?;
-    let ((instruction, _), rest) = before.get(at..)?.split_first()?;
-    Some((instruction, rest))
+/// The nearest instruction that writes `register`.
+fn writer_of(before: &[Earlier], register: Reg) -> Option<&Earlier> {
+    before.iter().find(|earlier| earlier.writes.has(register))
 }
 
-/// The table that an indirect jump goes through: `jmp [table+i*8]`, or `jmp reg` with the register loaded from a table.
-fn table_of(jump: &Instruction, before: &Before) -> Option<Table> {
-    if jump.op0_kind() == OpKind::Memory {
-        return absolute(jump, before);
-    }
-    if jump.op0_kind() != OpKind::Register {
-        return None;
-    }
-    let (writer, rest) = writer_of(before, gpr(jump.op0_register())?)?;
-    match writer.mnemonic() {
-        Mnemonic::Mov if writer.op0_register().is_gpr64() && writer.op1_kind() == OpKind::Memory => {
-            absolute(writer, rest)
-        }
-        Mnemonic::Add => relative(writer, rest),
-        _ => None,
-    }
-}
-
-/// `load` reads 8 bytes at `table+i*8`.
-fn absolute(load: &Instruction, before: &Before) -> Option<Table> {
-    if load.memory_base() != Register::None || load.memory_index_scale() != 8 || load.segment_prefix() != Register::None
-    {
-        return None;
-    }
-    Some(Table {
-        address: load.memory_displacement64(),
-        entries: Entries::Absolute,
-        bound: bound_of(before, gpr(load.memory_index())?),
-    })
-}
-
-/// `add` sums an entry of the table and the address that the entries are relative to. LLVM makes that address the
-/// table itself, or on Windows the image base, with the table at a displacement from it.
-fn relative(add: &Instruction, before: &Before) -> Option<Table> {
-    if add.op0_kind() != OpKind::Register || add.op1_kind() != OpKind::Register {
-        return None;
-    }
-    let (first, second) = (gpr(add.op0_register())?, gpr(add.op1_register())?);
-    [(first, second), (second, first)].into_iter().find_map(|(entry, base)| {
-        let (load, rest) = writer_of(before, entry)?;
-        let signed = match load.mnemonic() {
-            Mnemonic::Movsxd => true,
-            Mnemonic::Mov if load.op0_register().is_gpr32() => false,
-            _ => return None,
-        };
-        if load.op1_kind() != OpKind::Memory || gpr(load.memory_base()) != Some(base) || load.memory_index_scale() != 4
-        {
-            return None;
-        }
-        let index = gpr(load.memory_index())?;
-        let (lea, _) = writer_of(rest, base)?;
-        if lea.mnemonic() != Mnemonic::Lea || !lea.is_ip_rel_memory_operand() {
-            return None;
-        }
-        let value = lea.ip_rel_memory_address();
-        Some(Table {
-            address: value.wrapping_add(load.memory_displacement64()),
-            entries: if signed { Entries::Signed(value) } else { Entries::Unsigned(value) },
-            bound: bound_of(rest, index),
-        })
-    })
-}
-
-/// The number of entries, from `cmp index, n` and the `ja` or `jae` to the default case after it.
-fn bound_of(before: &Before, index: Reg) -> Option<u64> {
+/// The number of entries, from a compare of the index with a constant and the branch after it that leads here only when
+/// the index is in range, or else from a mask of the index.
+fn bound_of(before: &[Earlier], index: Reg) -> Option<u64> {
     let mut register = index;
     // What to add to the constant of the compare, when the branch after it has been seen.
     let mut guard = None;
-    for (instruction, writes) in before {
+    let mut mask = None;
+    for earlier in before {
+        let instruction = &earlier.instruction;
+        let first = instruction.op0_register();
+        let writes = earlier.writes.has(register);
+        let whole = first.is_gpr32() || first.is_gpr64();
         match instruction.mnemonic() {
-            Mnemonic::Ja => guard = Some(1),
-            Mnemonic::Jae => guard = Some(0),
+            // `ja` and `jae` are passed by, `jbe` and `jb` are taken.
+            Mnemonic::Ja | Mnemonic::Jae | Mnemonic::Jbe | Mnemonic::Jb => {
+                guard = match (instruction.mnemonic(), earlier.jumped) {
+                    (Mnemonic::Ja, false) | (Mnemonic::Jbe, true) => Some(1),
+                    (Mnemonic::Jae, false) | (Mnemonic::Jb, true) => Some(0),
+                    _ => None,
+                };
+            }
             _ if instruction.flow_control() == FlowControl::ConditionalBranch => guard = None,
             Mnemonic::Cmp => {
                 if instruction.op0_kind() == OpKind::Register
-                    && gpr(instruction.op0_register()) == Some(register)
+                    && gpr(first) == Some(register)
                     && let Some(extra) = guard
                     && let Ok(limit) = instruction.try_immediate(1)
+                    && limit < MAX_TABLE_ENTRIES
                 {
-                    return Some(limit.saturating_add(extra));
+                    return Some(limit + extra);
                 }
                 guard = None;
             }
-            Mnemonic::Test => guard = None,
-            Mnemonic::Mov | Mnemonic::Movzx if writes.has(register) => register = gpr(instruction.op1_register())?,
-            _ if writes.has(register) => return None,
+            Mnemonic::And if writes => {
+                match instruction.try_immediate(1) {
+                    Ok(bits) if whole && bits < MAX_TABLE_ENTRIES && bits & (bits + 1) == 0 => {
+                        mask = mask.or(Some(bits + 1));
+                    }
+                    _ => break,
+                }
+                guard = None;
+            }
+            // A write of a part of the register leaves the rest.
+            Mnemonic::Mov | Mnemonic::Movzx if writes && whole => match gpr(instruction.op1_register()) {
+                Some(from) => register = from,
+                None => break,
+            },
+            _ if writes => break,
+            _ if instruction.rflags_modified() != 0 => guard = None,
             _ => {}
         }
     }
-    None
+    mask
 }
 
 #[cfg(test)]
@@ -501,6 +679,71 @@ mod tests {
         let found = flows(vec![segment(0x1000, &code), segment(0x2000, &table)], code.len() as u64);
         assert_eq!(found.get(2), Some(&(0x1005, Flow::Switch(vec![0x100C, 0x100D]))));
         assert_eq!(found.len(), 6);
+    }
+
+    /// lea r9, [0x2000]; jmp 0x100a; ret; cmp edi, 1; ja 0x1009; movsxd rax, [r9+rdi*4]; add rax, r9; jmp rax
+    const LOOP: [u8; 24] = [
+        0x4C, 0x8D, 0x0D, 0xF9, 0x0F, 0, 0, 0xEB, 0x01, 0xC3, 0x83, 0xFF, 0x01, 0x77, 0xFA, 0x49, 0x63, 0x04, 0xB9,
+        0x4C, 0x01, 0xC8, 0xFF, 0xE0,
+    ];
+
+    fn relative(targets: &[i32]) -> Vec<u8> {
+        targets.iter().flat_map(|target| (target - 0x2000).to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn a_table_address_made_before_the_loop() {
+        // jmp 0x100a; ret
+        let code = [&LOOP[..], &[0xEB, 0xF0, 0xC3]].concat();
+        let table = relative(&[0x1018, 0x101A]);
+        let found = flows(vec![segment(0x1000, &code), segment(0x2000, &table)], code.len() as u64);
+        assert_eq!(found.len(), 10);
+        assert_eq!(found.get(7), Some(&(0x1016, Flow::Switch(vec![0x1018, 0x101A]))));
+        assert_eq!(found.get(8), Some(&(0x1018, Flow::Jump(0x100A))));
+    }
+
+    #[test]
+    fn a_table_whose_case_changes_the_base_is_given_up() {
+        // xor r9, r9; jmp 0x100a; ret
+        let code = [&LOOP[..], &[0x4D, 0x31, 0xC9, 0xEB, 0xED, 0xC3]].concat();
+        let table = relative(&[0x1018, 0x101D]);
+        let found = flows(vec![segment(0x1000, &code), segment(0x2000, &table)], code.len() as u64);
+        assert_eq!(found.len(), 8);
+        assert_eq!(found.last(), Some(&(0x1016, Flow::TailCall(None))));
+    }
+
+    #[test]
+    fn a_table_without_a_bound_ends_where_the_next_starts() {
+        // jmp [rdi*8+0x2008], whose table leads nowhere; ret; ret
+        let mut code = [&LOOP[..], &[0xFF, 0x24, 0xFD, 0x08, 0x20, 0, 0, 0xC3, 0xC3]].concat();
+        // Two nops for the ja.
+        code[13] = 0x90;
+        code[14] = 0x90;
+        let table = relative(&[0x1018, 0x1020, 0x101F, 0]);
+        let found = flows(vec![segment(0x1000, &code), segment(0x2000, &table)], code.len() as u64);
+        assert_eq!(found.get(7), Some(&(0x1016, Flow::Switch(vec![0x1018, 0x1020]))));
+        assert_eq!(found.get(8..), Some(&[(0x1018, Flow::TailCall(None)), (0x1020, Flow::Return)][..]));
+    }
+
+    #[test]
+    fn a_table_with_an_entry_outside_the_function_is_wrong() {
+        let code = [&LOOP[..], &[0xEB, 0xF0, 0xC3]].concat();
+        let table = relative(&[0x1018, 0x3000]);
+        let found = flows(vec![segment(0x1000, &code), segment(0x2000, &table)], code.len() as u64);
+        assert_eq!(found.last(), Some(&(0x1016, Flow::TailCall(None))));
+    }
+
+    #[test]
+    fn bounds_from_a_taken_branch_and_from_a_mask() {
+        let table: Vec<u8> = [0x100Du64, 0x100E, 0x100D].into_iter().flat_map(u64::to_le_bytes).collect();
+        // cmp edi, 1; jbe 0x1006; ret; jmp [rdi*8+0x2000]; ret; ret
+        let code = [0x83, 0xFF, 0x01, 0x76, 0x01, 0xC3, 0xFF, 0x24, 0xFD, 0x00, 0x20, 0, 0, 0xC3, 0xC3];
+        let found = flows(vec![segment(0x1000, &code), segment(0x2000, &table)], code.len() as u64);
+        assert_eq!(found.get(3), Some(&(0x1006, Flow::Switch(vec![0x100D, 0x100E]))));
+        // and edi, 1; nop; nop; nop; and the same jump
+        let code = [0x83, 0xE7, 0x01, 0x90, 0x90, 0x90, 0xFF, 0x24, 0xFD, 0x00, 0x20, 0, 0, 0xC3, 0xC3];
+        let found = flows(vec![segment(0x1000, &code), segment(0x2000, &table)], code.len() as u64);
+        assert_eq!(found.get(4), Some(&(0x1006, Flow::Switch(vec![0x100D, 0x100E]))));
     }
 
     #[test]
