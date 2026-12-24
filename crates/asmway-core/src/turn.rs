@@ -5,6 +5,9 @@
 //!
 //! Where registers ran out, a turn reloads a base or an index from the stack. So the slots of the own frame that the
 //! loop loads whole registers from are followed like registers, under numbers that no register has.
+//!
+//! A counter that an inner loop writes is not known after it, but for the way out: where that loop is left because
+//! the value it tests is 0, what differs from the value by a constant is that constant.
 
 use std::collections::BTreeMap;
 
@@ -14,6 +17,8 @@ use crate::model::{Cfg, Class, Facts, Flow, Insn, Loop, Mem, Reg, RegSet};
 const MAX_PARTS: usize = 4;
 /// The number that stands for the first slot. General registers are below it.
 const FIRST_SLOT: u8 = 64;
+/// The lowest number of a register for a place of an operand stack, which only WebAssembly has.
+const FIRST_PLACE: u8 = 48;
 /// Bytes of a general register of a 64-bit machine.
 const WHOLE: u16 = 8;
 /// A function with more instructions is not searched for addresses of its frame, so that many loops in it stay cheap.
@@ -74,19 +79,23 @@ struct Slots(Vec<i64>);
 
 impl Slots {
     fn of(cfg: &Cfg, around: &Loop) -> Self {
-        let insns = around.blocks.iter().flat_map(|&block| cfg.insns_of(block));
-        // An offset from a stack pointer that moves names no one slot.
-        let moves = insns.clone().any(|insn| {
-            insn.facts.sp_change != 0 || (insn.facts.writes.has(Reg::SP) && !matches!(insn.flow, Flow::Call(_)))
-        });
-        let mut offsets: Vec<i64> = insns.filter_map(|insn| Some(whole_load(&insn.facts)?.1)).collect();
-        if moves || offsets.is_empty() || cfg.insns.len() > FRAME_SEARCH {
+        if cfg.insns.len() > FRAME_SEARCH {
             return Self::default();
         }
-        let open = lowest_given_away(cfg);
-        offsets.retain(|offset| offset.checked_add(WHOLE.into()).is_some_and(|end| end <= open));
+        let mut insns = around.blocks.iter().flat_map(|&block| cfg.insns_of(block));
+        let mut offsets: Vec<i64> = insns.clone().filter_map(|insn| Some(whole_load(&insn.facts)?.1)).collect();
         offsets.sort_unstable();
         offsets.dedup();
+        let Some(&first) = offsets.first() else { return Self::default() };
+        // An offset from a stack pointer that moves names no one slot.
+        let moves = insns.any(|insn| {
+            insn.facts.sp_change != 0 || (insn.facts.writes.has(Reg::SP) && !matches!(insn.flow, Flow::Call(_)))
+        });
+        if moves {
+            return Self::default();
+        }
+        let open = lowest_given_away(cfg, first.saturating_add(WHOLE.into()));
+        offsets.retain(|offset| offset.checked_add(WHOLE.into()).is_some_and(|end| end <= open));
         // The last number marks a part that is not used.
         offsets.truncate(usize::from(u8::MAX - FIRST_SLOT));
         Self(offsets)
@@ -100,10 +109,8 @@ impl Slots {
     /// Those that share a byte with the access.
     fn touched(&self, mem: Mem) -> impl Iterator<Item = (Reg, i64)> {
         let end = mem.disp.saturating_add(mem.size.into());
-        (FIRST_SLOT..)
-            .map(Reg)
-            .zip(self.0.iter().copied())
-            .filter(move |&(_, offset)| offset < end && mem.disp < offset.saturating_add(WHOLE.into()))
+        let from = self.0.partition_point(|&offset| offset.saturating_add(WHOLE.into()) <= mem.disp);
+        (FIRST_SLOT..).map(Reg).zip(self.0.iter().copied()).skip(from).take_while(move |&(_, offset)| offset < end)
     }
 }
 
@@ -141,44 +148,96 @@ fn only(reg: Reg) -> RegSet {
     set
 }
 
-/// The lowest offset from the stack pointer from which on other code or an index may reach the frame.
-fn lowest_given_away(cfg: &Cfg) -> i64 {
-    let framed = cfg.insns.iter().any(|insn| {
-        insn.facts.writes == only(Reg::BP) && insn.facts.frame_address.is_some_and(|made| made.base == Reg::SP)
-    });
+/// The lowest offset from the stack pointer from which on other code or an index may reach the frame. Once it is
+/// below `enough`, the search ends: no slot is left to follow.
+fn lowest_given_away(cfg: &Cfg, enough: i64) -> i64 {
     let mut lowest = i64::MAX;
+    // Whether there is a frame pointer, and whether something is reached through BP, which matters only then.
+    let (mut framed, mut through_bp) = (false, false);
     for facts in cfg.insns.iter().map(|insn| &insn.facts) {
         // Where an array ends is not known.
         if let Some(mem) = facts.mem.filter(|mem| mem.index.is_some()) {
             if mem.base == Some(Reg::SP) {
                 lowest = lowest.min(mem.disp);
-            } else if framed && mem.base == Some(Reg::BP) {
-                return i64::MIN;
+            } else if mem.base == Some(Reg::BP) {
+                through_bp = true;
             }
         }
+        framed |= facts.writes == only(Reg::BP) && facts.frame_address.is_some_and(|made| made.base == Reg::SP);
         // Setting the stack pointer or the frame pointer gives nothing away.
-        if facts.writes == only(Reg::BP) || facts.writes.has(Reg::SP) {
-            continue;
-        }
-        if let Some(made) = facts.frame_address {
-            if made.base == Reg::SP {
-                lowest = lowest.min(made.offset.unwrap_or(i64::MIN));
-            } else if framed {
-                return i64::MIN;
+        if facts.writes != only(Reg::BP) && !facts.writes.has(Reg::SP) {
+            if let Some(made) = facts.frame_address {
+                if made.base == Reg::SP {
+                    lowest = lowest.min(made.offset.unwrap_or(i64::MIN));
+                } else {
+                    through_bp = true;
+                }
+            } else {
+                // Arithmetic on the stack pointer or the frame pointer: `add rcx, rbp`.
+                let copies = matches!(facts.class, Class::Move | Class::IntAdd)
+                    && (facts.writes.0 != 0 || facts.mem.is_some_and(|mem| mem.write));
+                let taken = |reg| {
+                    let addresses = facts.mem.is_some_and(|mem| mem.base == Some(reg) || mem.index == Some(reg));
+                    facts.reads.has(reg) && !addresses
+                };
+                if copies && taken(Reg::SP) {
+                    return i64::MIN;
+                }
+                through_bp |= copies && taken(Reg::BP);
             }
-            continue;
         }
-        // Arithmetic on the stack pointer or the frame pointer: `add rcx, rbp`.
-        let copies = matches!(facts.class, Class::Move | Class::IntAdd)
-            && (facts.writes.0 != 0 || facts.mem.is_some_and(|mem| mem.write));
-        let taken = [Some(Reg::SP), framed.then_some(Reg::BP)].into_iter().flatten().any(|reg| {
-            facts.reads.has(reg) && !facts.mem.is_some_and(|mem| mem.base == Some(reg) || mem.index == Some(reg))
-        });
-        if copies && taken {
-            return i64::MIN;
+        if lowest < enough {
+            return lowest;
         }
     }
-    lowest
+    if framed && through_bp { i64::MIN } else { lowest }
+}
+
+/// Where the block ends in a branch back that is not taken because a value is 0: the target of the branch, and the
+/// registers and slots that are a constant on the other way.
+fn zero_on_the_way_out(cfg: &Cfg, block: usize, slots: &Slots) -> Option<(u64, Vec<(Reg, i64)>)> {
+    let (jump, before) = cfg.insns_of(block).split_last()?;
+    let Flow::Branch(target) = jump.flow else { return None };
+    let reads = jump.facts.reads.0;
+    // WHY: a branch back on a stack place is a `br_if`, taken when the value is not 0. An `if` jumps ahead, and
+    // the branches of other instruction sets ask registers or flags in ways that the facts do not tell apart.
+    if target > jump.address || reads.count_ones() != 1 {
+        return None;
+    }
+    let condition = Reg(u8::try_from(reads.trailing_zeros()).ok()?);
+    if !(FIRST_PLACE..FIRST_SLOT).contains(&condition.0) {
+        return None;
+    }
+    let unequal = [crate::isa::kind("visit_i32_ne"), crate::isa::kind("visit_i64_ne")];
+    let mut state = State::default();
+    // The place that holds the answer of a `ne`, and what its sides differ by.
+    let mut compared: Option<(RegSet, Option<Linear>)> = None;
+    for insn in before {
+        let facts = &insn.facts;
+        if facts.class == Class::Compare && unequal.contains(&facts.kind) {
+            let mut sides = (FIRST_PLACE..FIRST_SLOT).map(Reg).filter(|&reg| facts.reads.has(reg));
+            let sides = sides.next().zip(sides.next());
+            let by = sides.and_then(|(one, other)| state.read(one)?.plus(&state.read(other)?, -1));
+            compared = Some((facts.writes, by));
+        } else if compared.is_some_and(|(place, _)| place.0 & facts.writes.0 != 0) {
+            compared = None;
+        }
+        state.after(insn, slots);
+    }
+    let zero = match compared {
+        Some((place, by)) if place.has(condition) => by?,
+        _ => state.read(condition)?,
+    };
+    zero.parts().next()?;
+    let changed = state.0.iter().map(|&(reg, _)| reg);
+    let known = changed.chain(zero.parts().map(|(reg, _)| reg)).filter_map(|reg| {
+        // What differs from 0, or its negation, by a constant is that constant.
+        [-1, 1].into_iter().find_map(|sign| {
+            let more = state.read(reg)?.plus(&zero, sign)?;
+            more.parts().next().is_none().then_some((reg, more.constant))
+        })
+    });
+    Some((target, known.collect()))
 }
 
 /// The registers and slots that no longer hold what they held at the start, sorted. `None`: what they hold is not known.
@@ -288,11 +347,24 @@ impl Turn {
             for insn in cfg.insns_of(at) {
                 state.after(insn, &slots);
             }
+            let left = zero_on_the_way_out(cfg, at, &slots).map(|(target, known)| {
+                let mut left = state.clone();
+                known.iter().for_each(|&(reg, value)| left.write(reg, Some(Linear::number(value))));
+                (target, left)
+            });
             for &next in &here.next {
+                let state = match &left {
+                    Some((target, left))
+                        if cfg.insns_of(next).first().is_some_and(|first| first.address != *target) =>
+                    {
+                        left
+                    }
+                    _ => &state,
+                };
                 if next == around.header {
                     match &mut end {
                         Some(end) => {
-                            end.meet(&state);
+                            end.meet(state);
                         }
                         None => end = Some(state.clone()),
                     }
@@ -303,7 +375,7 @@ impl Turn {
                             work.push(next);
                         }
                         Some(known) => {
-                            if known.meet(&state) {
+                            if known.meet(state) {
                                 work.push(next);
                             }
                         }
@@ -536,6 +608,65 @@ mod tests {
         push.sp_change = -8;
         let body = vec![reload(A, 8), load(A, None, 0), push];
         assert_eq!(grows(&turn(vec![(body, vec![0])]), 1), None);
+    }
+
+    /// The address after an inner loop that counts in C and ends in `tail` and a branch on the first stack place.
+    fn after_the_inner_loop(tail: Vec<Facts>, back: bool) -> Option<Linear> {
+        let place = Reg(63);
+        let mut inner = vec![sets(place, Some(C), None, 4), sets(C, Some(C), None, 4)];
+        inner.extend(tail);
+        let mut jump = Facts::nothing(Class::Control);
+        jump.reads.add(place);
+        inner.push(jump);
+        let blocks = [(vec![sets(C, None, None, -8)], vec![1]), (inner, vec![1, 2]), (vec![load(C, None, 4)], vec![0])];
+        let mut cfg = Cfg::default();
+        for (facts, next) in blocks {
+            let first = cfg.insns.len();
+            for facts in facts {
+                let address = 10 * cfg.insns.len() as u64;
+                cfg.insns.push(Insn { address, len: 1, flow: Flow::Next, facts });
+            }
+            cfg.blocks.push(Block { first, end: cfg.insns.len(), next, before: Vec::new(), never_returns: false });
+        }
+        let last = cfg.insns.len() - 1;
+        cfg.insns[last - 1].flow = Flow::Branch(if back { 10 } else { 1000 });
+        let around = Loop { header: 0, blocks: vec![0, 1, 2], parent: None, other_entries: Vec::new() };
+        Turn::of(&cfg, &around, &[0, 2]).address(last).copied()
+    }
+
+    #[test]
+    fn a_counter_is_known_where_the_inner_loop_is_left() {
+        assert_eq!(after_the_inner_loop(Vec::new(), true), Some(Linear::number(4)));
+        // An `if` jumps ahead, and is taken when the value is 0.
+        assert_eq!(after_the_inner_loop(Vec::new(), false), None);
+    }
+
+    #[test]
+    fn a_counter_that_is_compared_with_a_constant() {
+        let compare = |name: &str| {
+            let (one, other) = (Reg(63), Reg(62));
+            let mut facts = Facts::nothing(Class::Compare);
+            facts.kind = crate::isa::kind(name);
+            facts.reads.add(one);
+            facts.reads.add(other);
+            facts.writes.add(one);
+            vec![sets(other, None, None, 512), facts]
+        };
+        assert_eq!(after_the_inner_loop(compare("visit_i32_ne"), true), Some(Linear::number(516)));
+        assert_eq!(after_the_inner_loop(compare("visit_i32_lt_u"), true), None);
+    }
+
+    #[test]
+    fn arithmetic_on_a_frame_pointer_gives_the_frame_away_wherever_it_is_made() {
+        let mut add = Facts::nothing(Class::IntAdd);
+        add.reads.add(Reg::BP);
+        add.writes.add(C);
+        let mut frame = Facts::nothing(Class::Move);
+        frame.writes.add(Reg::BP);
+        frame.frame_address = Some(FrameAddress { base: Reg::SP, offset: Some(0) });
+        let of = |facts: Vec<Facts>| turn(vec![(facts, vec![0])]);
+        assert_eq!(grows(&of(vec![add.clone(), reload(A, 8), load(A, None, 0)]), 2), Some(0));
+        assert_eq!(grows(&of(vec![add, frame, reload(A, 8), load(A, None, 0)]), 3), None);
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! Which stack accesses are spills.
+//! Which stack accesses are spills: a value parked in a slot of the own frame, and an argument that the caller put on
+//! the stack and that is read from there again.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -82,7 +83,7 @@ struct Slot {
     size: i64,
     /// Accessed in more than one width.
     uneven: bool,
-    /// Accessed by something else than a move between it and a general register.
+    /// Written by something else than a move from a general register.
     worked_on: bool,
     stores: Vec<usize>,
     /// With the registers that the load writes, if its block leaves the function.
@@ -102,6 +103,8 @@ struct Accesses {
     indexed: i64,
     /// The offsets whose address is put in a register or in memory.
     given: BTreeSet<i64>,
+    /// An index or a given address reaches the arguments, from the return address up: a struct passed by value.
+    args_reached: bool,
     /// Some call returns: without one, no other code ever has an address of this frame.
     calls: bool,
     /// Each access without an index, with its offset.
@@ -113,6 +116,7 @@ impl Accesses {
         if let Some(from) = given_away(facts, state) {
             self.open = self.open.min(from);
             self.given.insert(from);
+            self.args_reached |= from >= 0;
         }
         let Some(mem) = facts.mem else { return };
         let Some(base) = mem.base.filter(|&base| base == Reg::SP || base == Reg::BP) else { return };
@@ -121,6 +125,7 @@ impl Accesses {
             let from = offset.unwrap_or(i64::MIN);
             self.open = self.open.min(from);
             self.indexed = self.indexed.min(from);
+            self.args_reached |= from >= 0;
             return;
         }
         let Some(offset) = offset else { return };
@@ -153,7 +158,7 @@ impl Accesses {
         let slot = self.slots.entry(offset).or_default();
         slot.uneven |= slot.size != 0 && slot.size != size;
         slot.size = slot.size.max(size);
-        slot.worked_on |= facts.class != Class::Move || mem.read == mem.write || value.0 == 0;
+        slot.worked_on |= mem.write && (facts.class != Class::Move || mem.read || value.0 == 0);
         if mem.write {
             slot.stores.push(index);
             if facts.class == Class::Move && !mem.read {
@@ -191,8 +196,8 @@ impl Accesses {
     }
 
     /// Whether a slot above the lowest address that is given or indexed is still the compiler's own. How far an array
-    /// reaches is not in the code. In a function without calls, a whole register that is only moved there and back, at
-    /// an address that nobody takes and below every index, is taken for one.
+    /// reaches is not in the code. In a function without calls, a whole register that is only moved there and read back,
+    /// at an address that nobody takes and below every index, is taken for one.
     fn beyond(&self, offset: i64, slot: &Slot) -> bool {
         !self.calls
             && self.open > i64::MIN
@@ -210,12 +215,21 @@ impl Accesses {
         if self.calls && self.open > i64::MIN {
             spills.shared.extend(self.all.iter().filter(|(_, offset)| *offset >= self.open).map(|(index, _)| index));
         }
+        // An address that is not known can be one of an argument.
+        let args_own = self.open > i64::MIN && !self.args_reached;
         let mut parked = Vec::new();
         for (&offset, slot) in &self.slots {
             let end = offset.saturating_add(slot.size);
             let restore_only =
                 slot.saved.is_some_and(|saved| slot.loads.iter().all(|&(_, restored)| within(saved, restored)));
-            if end <= 0
+            // WHY: offset 0 is the first argument on AArch64; on x86-64 it is the return address, which is not read.
+            // The caller stored the argument, so a load is enough.
+            if offset >= 0 {
+                if args_own && !slot.loads.is_empty() && !restore_only && !mixed.contains(&offset) {
+                    spills.stores.extend(&slot.stores);
+                    spills.loads.extend(slot.loads.iter().map(|&(index, _)| index));
+                }
+            } else if end <= 0
                 && slot.moved_in
                 && !slot.loads.is_empty()
                 && !restore_only
@@ -237,6 +251,8 @@ impl Accesses {
             spills.stores.extend(&slot.stores);
             spills.loads.extend(slot.loads.iter().map(|&(index, _)| index));
         }
+        // Arguments lie above every address that the own frame gives away, and are no variable of it.
+        spills.shared.retain(|index| !spills.loads.contains(index) && !spills.stores.contains(index));
         spills
     }
 }
@@ -307,6 +323,7 @@ pub fn spills(cfg: &Cfg) -> Spills {
         open: i64::MAX,
         indexed: i64::MAX,
         given: BTreeSet::new(),
+        args_reached: false,
         calls: false,
         all: Vec::new(),
     };
@@ -420,15 +437,67 @@ mod tests {
     }
 
     #[test]
-    fn a_store_or_a_load_alone_and_the_callers_stack_are_nothing() {
+    fn a_store_or_a_load_alone_is_nothing() {
         let got = line(vec![
             sp(-24),
             store(Reg::SP, 0, 8, AX),
             load(Reg::SP, 8, 8, AX),
-            store(Reg::SP, 32, 8, CX),
-            load(Reg::SP, 32, 8, AX),
+            // The return address.
+            store(Reg::SP, 24, 8, CX),
         ]);
         assert_eq!(got, (vec![], vec![]));
+    }
+
+    #[test]
+    fn arguments_of_the_caller_are_reloaded() {
+        let compare =
+            Facts { mem: Some(mem(Reg::SP, 40, 8, true, false)), ..facts(Class::Compare, &[Reg::SP, AX], &[]) };
+        let got = found(vec![
+            (vec![sp(-24)], vec![1]),
+            (vec![load(Reg::SP, 32, 8, AX), compare, store(Reg::SP, 32, 8, CX)], vec![1, 2]),
+            (vec![sp(24)], vec![]),
+        ]);
+        assert_eq!(got, (vec![3], vec![1, 2]));
+        // The first argument of AArch64 is where the stack pointer of the entry points.
+        assert_eq!(line(vec![load(Reg::SP, 0, 8, AX)]), (vec![], vec![0]));
+    }
+
+    #[test]
+    fn an_indexed_or_given_struct_on_the_callers_stack_is_nothing() {
+        let field = || load(Reg::SP, 32, 8, AX);
+        assert_eq!(line(vec![sp(-24), field(), indexed(40)]), (vec![], vec![]));
+        assert_eq!(line(vec![sp(-24), field(), address(48, AX)]), (vec![], vec![]));
+        let unknown = FrameAddress { base: Reg::SP, offset: None };
+        let unknown = Facts { frame_address: Some(unknown), ..facts(Class::IntAdd, &[Reg::SP], &[AX]) };
+        assert_eq!(line(vec![sp(-24), field(), unknown]), (vec![], vec![]));
+        // Loads that share bytes and begin apart.
+        assert_eq!(line(vec![sp(-24), field(), load(Reg::SP, 36, 4, CX)]), (vec![], vec![]));
+    }
+
+    #[test]
+    fn an_argument_is_no_variable_of_a_frame_that_gives_an_address() {
+        let mut body = cfg(vec![(
+            vec![sp(-72), address(8, AX), facts(Class::Control, &[], &[]), load(Reg::SP, 80, 8, CX)],
+            vec![],
+        )]);
+        body.insns[2].flow = Flow::Call(None);
+        assert_eq!(spills(&body), Spills { loads: [3].into(), ..Spills::default() });
+    }
+
+    #[test]
+    fn a_shadow_slot_that_saves_a_register_is_no_spill() {
+        let got = found(vec![
+            (vec![store(Reg::SP, 8, 8, BX), sp(-24)], vec![1]),
+            (vec![load(Reg::SP, 32, 8, BX), sp(24)], vec![]),
+        ]);
+        assert_eq!(got, (vec![], vec![]));
+    }
+
+    #[test]
+    fn arithmetic_on_a_parked_register_above_a_given_address() {
+        let add = Facts { mem: Some(mem(Reg::SP, 56, 8, true, false)), ..facts(Class::IntAdd, &[Reg::SP, AX], &[AX]) };
+        let got = line(vec![sp(-72), address(40, CX), store(Reg::SP, 56, 8, AX), add]);
+        assert_eq!(got, (vec![2], vec![3]));
     }
 
     #[test]
@@ -565,7 +634,8 @@ mod tests {
             store(Reg::BP, 8, 8, AX),
             load(Reg::BP, 8, 8, AX),
         ]);
-        assert_eq!(got, (vec![2], vec![3]));
+        // The second pair is above the return address: an argument.
+        assert_eq!(got, (vec![2, 4], vec![3, 5]));
     }
 
     #[test]

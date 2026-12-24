@@ -9,6 +9,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::model::{Body, CheckKind, Class, Loop, LoopFamily, LoopGroup, Shape};
 use crate::names;
 
+/// Added to the score of two loops whose inner loops look like one loop. It is more than any two loops can score by
+/// their own blocks: a loop that holds the other's inner loop is that loop, rather than a copy of it without one.
+const NESTED: u32 = 64;
+
 /// Every loop of both sides once.
 #[must_use]
 pub fn loops(old: &Body, new: &Body) -> Vec<LoopGroup> {
@@ -38,7 +42,7 @@ pub fn loops(old: &Body, new: &Body) -> Vec<LoopGroup> {
             groups.extend(old_shells.into_iter().map(|id| Group { old: vec![id], new: Vec::new() }));
             groups.extend(new_shells.into_iter().map(|id| Group { old: Vec::new(), new: vec![id] }));
         }
-        for group in level(&old_families, &new_families, &olds, &news) {
+        for group in level(&old_side, &new_side, &olds, &news) {
             let inner_old = below(&old_families, &old_children, &group.old);
             let inner_new = below(&new_families, &new_children, &group.new);
             if !inner_old.is_empty() || !inner_new.is_empty() {
@@ -88,7 +92,7 @@ fn shells(old: &Side, new: &Side, olds: &[usize], news: &[usize]) -> (BTreeSet<u
     let b: Vec<&Family> = news.iter().filter_map(|&id| new.families.get(id)).collect();
     let mut old_shells = BTreeSet::new();
     let mut new_shells = BTreeSet::new();
-    for (i, j) in align(&a, &b) {
+    for (i, j) in align(&a, &b, &held(old, olds), &held(new, news)) {
         let (Some(&x), Some(&y)) = (olds.get(i), news.get(j)) else { continue };
         let (Some(&before), Some(&after)) = (a.get(i), b.get(j)) else { continue };
         if shell(old, x, after) {
@@ -108,8 +112,20 @@ fn shell(side: &Side, outer: usize, flat: &Family) -> bool {
     let as_it_is = score(around, flat).unwrap_or(0);
     below(side.families, side.children, &[outer]).iter().filter_map(|&id| side.families.get(id)).any(|inner| {
         // A loop that took in all turns of the loop inside it gets further in a turn than that one did.
-        flat.advance <= inner.advance && score(inner, flat).is_some_and(|s| s >= as_it_is.saturating_add(3))
+        flat.advance <= inner.advance
+            && (score(inner, flat).is_some_and(|s| s >= as_it_is.saturating_add(3)) || moved_in(around, inner, flat))
     })
+}
+
+/// Whether the checks and the vectors of `flat` are all in the inner loop, and none in the one around it. That says
+/// more than the counted work, which can be no more than what finds the next element.
+fn moved_in(around: &Family, inner: &Family, flat: &Family) -> bool {
+    !flat.checks.is_empty()
+        && flat.checks.is_subset(&inner.checks)
+        && flat.checks.is_disjoint(&around.checks)
+        && flat.like.packed != 0
+        && flat.like.packed == inner.like.packed
+        && around.like.packed == 0
 }
 
 /// Puts the loops inside each of `shells` in its place.
@@ -246,6 +262,13 @@ fn on_its_own(small: &[&Shape], big: &[&Shape]) -> bool {
         || (big.iter().any(|s| s.loads > 0) && small.iter().all(|s| s.loads == 0 && s.stores == 0))
 }
 
+/// Whether the two loops do as much in memory, and ask as much, for each time the body is there.
+fn same_per_copy(a: &Shape, b: &Shape) -> bool {
+    let of = |s: &Shape| [u64::from(s.loads), u64::from(s.stores), u64::try_from(s.branches.len()).unwrap_or(u64::MAX)];
+    let (ours, theirs) = (u64::from(a.copies.max(1)), u64::from(b.copies.max(1)));
+    of(a).into_iter().zip(of(b)).all(|(x, y)| x.saturating_mul(theirs) == y.saturating_mul(ours))
+}
+
 /// For each loop of `siblings`, the positions in `siblings` of the loops that control gets to next.
 fn neighbours(body: &Body, parent: Option<usize>, siblings: &[usize]) -> Vec<BTreeSet<usize>> {
     let mut owner = BTreeMap::new();
@@ -313,17 +336,23 @@ fn families(body: &Body) -> Vec<Family> {
         let more = |all: u32, fixed: &[u64]| usize::try_from(all).is_ok_and(|all| all > fixed.len());
         more(s.loads, &s.fixed_loads) || more(s.stores, &s.fixed_stores)
     };
-    // What is left over does not reach memory in a way that its main loop does not, also not in a loop inside it.
+    let walks_and_stores =
+        |nest: &[&Shape]| nest.iter().any(|s| usize::try_from(s.stores).is_ok_and(|all| all > s.fixed_stores.len()));
+    // What is left over reaches memory and works as its main loop does, also in a loop inside it: it has elements to
+    // store when the main loop has, none when that has none, and no work of a kind that is new.
     let left_over = |small: usize, big: usize| {
         let whole = shape(big);
         let apart =
             whole.packed == 0 && ((idle(&nest(small)) && moves(whole)) || (idle(&nest(big)) && moves(shape(small))));
         serves(shape(small), whole)
             && !apart
+            && walks_and_stores(&nest(small)) == walks_and_stores(&nest(big))
             && !on_its_own(&nest(small), &nest(big))
             && inside(small).iter().all(|&id| {
                 let inner = shape(id);
-                (inner.loads == 0 || whole.loads > 0) && (inner.stores == 0 || whole.stores > 0)
+                (inner.loads == 0 || whole.loads > 0)
+                    && (inner.stores == 0 || whole.stores > 0)
+                    && work_classes(inner).is_subset(&nest(big).iter().flat_map(|s| work_classes(s)).collect())
             })
     };
 
@@ -336,13 +365,19 @@ fn families(body: &Body) -> Vec<Family> {
         for (at, (&id, reached)) in siblings.iter().zip(&reach).enumerate() {
             let serving = |other: usize| siblings.get(other).is_some_and(|&big| left_over(id, big));
             // What is left over mostly follows its main loop, so a loop before this one is asked first; the nearest
-            // one, so that the rest of one source loop does not go to the one before it.
+            // one, so that the rest of one source loop does not go to the one before it. A loop that runs up to where
+            // its main loop starts is ahead of it, so of one before and one after, the one that does for each copy
+            // what this loop does is taken.
             let before = (0..siblings.len())
                 .rev()
                 .find(|&other| other != at && reach.get(other).is_some_and(|r| r.contains(&at)) && serving(other));
-            let Some(big) = before.or_else(|| reached.iter().copied().find(|&other| serving(other))) else {
-                continue;
+            let after = reached.iter().copied().find(|&other| serving(other));
+            let same = |other: usize| siblings.get(other).is_some_and(|&big| same_per_copy(shape(id), shape(big)));
+            let big = match (before, after) {
+                (Some(before), Some(after)) if !same(before) && same(after) => Some(after),
+                _ => before.or(after),
             };
+            let Some(big) = big else { continue };
             let (from, to) = (root(&up, at), root(&up, big));
             if let Some(slot) = up.get_mut(from) {
                 *slot = to;
@@ -512,24 +547,49 @@ fn score(old: &Family, new: &Family) -> Option<u32> {
     let shared = (old.kinds & new.kinds).count_ones();
     let either = (old.kinds | new.kinds).count_ones();
     let calls = u32::try_from(old.calls.intersection(&new.calls).take(4).count()).unwrap_or(4);
-    if shared == 0 && either != 0 && calls == 0 {
-        return None;
-    }
     let checks = u32::try_from(old.checks.intersection(&new.checks).take(4).count()).unwrap_or(4);
+    if shared == 0 && either != 0 && calls == 0 {
+        let vectors = old.like.packed != 0 && old.like.packed == new.like.packed;
+        return (vectors && checks != 0).then_some(1 + checks);
+    }
     // A loop that reads or writes memory and one that does not are seldom one loop, however alike their arithmetic.
     if (old.loads || old.stores) != (new.loads || new.stores) {
         return Some(1 + 2 * calls + checks);
     }
-    // Per copy, cross-multiplied.
-    let ours = old.work.saturating_mul(new.copies);
-    let theirs = new.work.saturating_mul(old.copies);
-    let near = ours <= theirs.saturating_mul(2) && theirs <= ours.saturating_mul(2);
+    let near = near(old, new);
     let kinds = (shared * 8).checked_div(either).unwrap_or(4);
     let memory = u32::from(old.loads == new.loads) + u32::from(old.stores == new.stores);
     let exits = u32::from(old.like.exits == new.like.exits);
     // Enough that a loop that did not change finds itself among loops that only look like it.
     let same = if old.like == new.like && old.calls == new.calls && old.checks == new.checks { 8 } else { 0 };
     Some(1 + kinds + 2 * calls + checks + memory + u32::from(near) + exits + same)
+}
+
+/// About as much work for each copy.
+fn near(old: &Family, new: &Family) -> bool {
+    // Per copy, cross-multiplied.
+    let ours = old.work.saturating_mul(new.copies);
+    let theirs = new.work.saturating_mul(old.copies);
+    ours <= theirs.saturating_mul(2) && theirs <= ours.saturating_mul(2)
+}
+
+/// Whether two loops look like one loop, not only like two that could be: the same use of memory, at least half of the
+/// kinds of work, and about as much of it.
+fn alike(old: &Family, new: &Family) -> bool {
+    let shared = (old.kinds & new.kinds).count_ones();
+    let either = (old.kinds | new.kinds).count_ones();
+    (old.loads, old.stores) == (new.loads, new.stores) && shared * 2 >= either && near(old, new)
+}
+
+/// The loops directly inside each loop of `ids`. A few of them, as the score of every pair asks about them.
+fn held<'a>(side: &Side<'a>, ids: &[usize]) -> Vec<Vec<&'a Family>> {
+    ids.iter()
+        .filter(|&&id| id < side.families.len())
+        .map(|&id| {
+            let inner = below(side.families, side.children, &[id]);
+            inner.into_iter().take(4).filter_map(|inner| side.families.get(inner)).collect()
+        })
+        .collect()
 }
 
 /// Whether `part` can be one of the loops that `whole` was split into: the same work, less of it for each byte.
@@ -539,22 +599,36 @@ fn part_of(part: &Family, whole: &Family) -> bool {
     shared * 2 >= either && part.work.saturating_mul(whole.advance) < whole.work.saturating_mul(part.advance)
 }
 
-/// The order-keeping pairs of positions with the highest sum of scores.
-fn align(old: &[&Family], new: &[&Family]) -> Vec<(usize, usize)> {
+/// The order-keeping pairs of positions with the highest sum of scores. `old_held` and `new_held` have the loops inside
+/// each position.
+fn align(
+    old: &[&Family],
+    new: &[&Family],
+    old_held: &[Vec<&Family>],
+    new_held: &[Vec<&Family>],
+) -> Vec<(usize, usize)> {
     if old.len() == 1 && new.len() == 1 {
         return vec![(0, 0)];
     }
+    let fit = |i: usize, j: usize| -> Option<u32> {
+        let own = score(old.get(i)?, new.get(j)?);
+        let inside = old_held.get(i).zip(new_held.get(j));
+        if inside.is_some_and(|(x, y)| x.iter().any(|a| y.iter().any(|b| alike(a, b)))) {
+            Some(own.unwrap_or(0).saturating_add(NESTED))
+        } else {
+            own
+        }
+    };
     // The table grows with the product. Past this many cells, loops are paired by their places.
     if old.len().saturating_mul(new.len()) > 1 << 18 {
-        let places = old.iter().zip(new).enumerate();
-        return places.filter(|(_, (a, b))| score(a, b).is_some()).map(|(at, _)| (at, at)).collect();
+        return (0..old.len().min(new.len())).filter(|&at| fit(at, at).is_some()).map(|at| (at, at)).collect();
     }
     // best[i][j]: the highest sum for `old` from i and `new` from j.
     let mut best = vec![vec![0u64; new.len() + 1]; old.len() + 1];
     let at = |best: &[Vec<u64>], i: usize, j: usize| best.get(i).and_then(|row| row.get(j)).copied().unwrap_or(0);
-    for (i, a) in old.iter().enumerate().rev() {
-        for (j, b) in new.iter().enumerate().rev() {
-            let paired = score(a, b).map_or(0, |s| at(&best, i + 1, j + 1) + u64::from(s));
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            let paired = fit(i, j).map_or(0, |s| at(&best, i + 1, j + 1) + u64::from(s));
             let value = paired.max(at(&best, i + 1, j)).max(at(&best, i, j + 1));
             if let Some(slot) = best.get_mut(i).and_then(|row| row.get_mut(j)) {
                 *slot = value;
@@ -563,8 +637,8 @@ fn align(old: &[&Family], new: &[&Family]) -> Vec<(usize, usize)> {
     }
     let mut pairs = Vec::new();
     let (mut i, mut j) = (0, 0);
-    while let (Some(a), Some(b)) = (old.get(i), new.get(j)) {
-        if score(a, b).is_some_and(|s| at(&best, i + 1, j + 1) + u64::from(s) == at(&best, i, j)) {
+    while i < old.len() && j < new.len() {
+        if fit(i, j).is_some_and(|s| at(&best, i + 1, j + 1) + u64::from(s) == at(&best, i, j)) {
             pairs.push((i, j));
             i += 1;
             j += 1;
@@ -578,14 +652,14 @@ fn align(old: &[&Family], new: &[&Family]) -> Vec<(usize, usize)> {
 }
 
 /// The groups of the families that are inside the same pair of loops.
-fn level(old: &[Family], new: &[Family], olds: &[usize], news: &[usize]) -> Vec<Group> {
-    let a: Vec<&Family> = olds.iter().filter_map(|&id| old.get(id)).collect();
-    let b: Vec<&Family> = news.iter().filter_map(|&id| new.get(id)).collect();
+fn level(old: &Side, new: &Side, olds: &[usize], news: &[usize]) -> Vec<Group> {
+    let a: Vec<&Family> = olds.iter().filter_map(|&id| old.families.get(id)).collect();
+    let b: Vec<&Family> = news.iter().filter_map(|&id| new.families.get(id)).collect();
     let mut groups = Vec::new();
     // The group of each position.
     let mut in_old = vec![None; olds.len()];
     let mut in_new = vec![None; news.len()];
-    for (i, j) in align(&a, &b) {
+    for (i, j) in align(&a, &b, &held(old, olds), &held(new, news)) {
         let (Some(&x), Some(&y)) = (olds.get(i), news.get(j)) else { continue };
         if let (Some(p), Some(q)) = (in_old.get_mut(i), in_new.get_mut(j)) {
             *p = Some(groups.len());
@@ -638,7 +712,9 @@ fn lone_nests(
 /// A group's list of the side that gets a family, and its list of the other side.
 type Sides = fn(&mut Group) -> (&mut Vec<usize>, &Vec<usize>);
 
-/// Puts a family without a partner into the group of a neighbour, when both are parts of the one loop over there.
+/// Puts a family without a partner into the group of a neighbour, when both are parts of the one loop over there. Where
+/// the neighbours on both sides qualify and their loops over there look the same, as two copies of an inlined function
+/// do, it goes to the group that has fewer parts: such copies are split alike.
 fn join_split(
     groups: &mut [Group],
     in_group: &mut [Option<usize>],
@@ -652,6 +728,8 @@ fn join_split(
         if in_group.get(at).copied().flatten().is_some() {
             continue;
         }
+        // The group, how many parts it has, and its loop over there.
+        let mut chosen: Option<(usize, usize, &Family)> = None;
         for near in [at.checked_sub(1), at.checked_add(1)].into_iter().flatten() {
             let Some(group) = in_group.get(near).copied().flatten() else { continue };
             let Some((mine, theirs)) = groups.get_mut(group).map(sides) else { continue };
@@ -662,13 +740,20 @@ fn join_split(
                 && score(family, whole).is_some()
                 && part_of(family, whole)
                 && part_of(neighbour, whole)
+                && chosen.is_none_or(|(_, parts, first)| {
+                    let twins = first.like == whole.like && first.calls == whole.calls && first.checks == whole.checks;
+                    mine.len() < parts && twins
+                })
             {
-                mine.push(id);
-                if let Some(slot) = in_group.get_mut(at) {
-                    *slot = Some(group);
-                }
-                break;
+                chosen = Some((group, mine.len(), whole));
             }
+        }
+        if let Some((group, ..)) = chosen
+            && let Some((mine, _)) = groups.get_mut(group).map(sides)
+            && let Some(slot) = in_group.get_mut(at)
+        {
+            mine.push(id);
+            *slot = Some(group);
         }
     }
 }
@@ -786,8 +871,9 @@ mod tests {
     #[test]
     fn the_one_nest_left_on_each_side_is_paired() {
         let accesses = [(0, 4), (1, 1), (4, 4)];
-        let old = memory(body(&[(None, 128, 32, 0), (None, 4, 0, 1), (Some(1), 4, 0, 0)]), &accesses);
-        let new = memory(body(&[(None, 128, 32, 0), (None, 4, 0, 0), (Some(1), 128, 32, 0)]), &accesses);
+        // Neither the outer loops nor the inner ones have their work in common.
+        let old = memory(body(&[(None, 128, 32, 0), (None, 4, 0, 1), (Some(1), 4, 0, 1)]), &accesses);
+        let new = memory(body(&[(None, 128, 32, 0), (None, 4, 0, 0), (Some(1), 128, 32, 8)]), &accesses);
         assert_eq!(
             loops(&old, &new),
             [
@@ -943,6 +1029,18 @@ mod tests {
     }
 
     #[test]
+    fn checks_and_vectors_that_moved_into_a_new_inner_loop_are_followed() {
+        let mut flat = memory(body(&[(None, 1, 16, 1)]), &[(2, 0)]);
+        let mut nest = memory(body(&[(None, 1, 0, 1), (Some(0), 1, 16, 0)]), &[(1, 0), (1, 0)]);
+        // What finds the next element is all the counted work.
+        nest.shapes[1].classes = BTreeMap::from([(Class::Logic, 2)]);
+        flat.shapes[0].checks = vec![bounds_check()];
+        assert_eq!(loops(&flat, &nest), [group(&[family(0, &[])], &[family(0, &[])]), group(&[], &[family(1, &[])])]);
+        nest.shapes[1].checks = vec![bounds_check()];
+        assert_eq!(loops(&flat, &nest), [group(&[], &[family(0, &[])]), group(&[family(0, &[])], &[family(1, &[])])]);
+    }
+
+    #[test]
     fn a_loop_that_took_in_its_inner_loop_stays_with_the_outer_one() {
         let nest = memory(body(&[(None, 64, 0, 1), (Some(0), 16, 0, 1)]), &[(0, 0), (8, 0)]);
         let flat = memory(body(&[(None, 64, 0, 1)]), &[(8, 0)]);
@@ -977,6 +1075,57 @@ mod tests {
         }
         let new = body(&[(None, 4, 0, 1)]);
         assert_eq!(loops(&old, &new), [group(&[family(1, &[])], &[family(0, &[])]), group(&[family(0, &[])], &[])]);
+    }
+
+    #[test]
+    fn a_loop_with_the_inner_loop_fits_better_than_a_copy_without_it() {
+        let old = body(&[(None, 8, 0, 1), (Some(0), 4, 0, 2)]);
+        let new = body(&[(None, 8, 0, 1), (None, 8, 0, 3), (Some(1), 4, 0, 2)]);
+        assert_eq!(
+            loops(&old, &new),
+            [
+                group(&[], &[family(0, &[])]),
+                group(&[family(0, &[])], &[family(1, &[])]),
+                group(&[family(1, &[])], &[family(2, &[])]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_loop_that_does_not_store_is_no_rest_of_one_that_does() {
+        let side = memory(body(&[(None, 128, 32, 0), (None, 4, 0, 0)]), &[(1, 1), (1, 0)]);
+        assert_eq!(loops(&body(&[]), &side), [group(&[], &[family(0, &[])]), group(&[], &[family(1, &[])])]);
+    }
+
+    #[test]
+    fn a_loop_whose_inner_loop_does_other_work_is_no_rest() {
+        let side = body(&[(None, 128, 32, 0), (None, 8, 0, 0), (Some(1), 4, 0, 2)]);
+        assert_eq!(
+            loops(&body(&[]), &side),
+            [group(&[], &[family(0, &[])]), group(&[], &[family(1, &[])]), group(&[], &[family(2, &[])])]
+        );
+    }
+
+    #[test]
+    fn a_rest_ahead_of_its_main_loop_goes_to_the_one_that_it_is_like() {
+        let mut side = body(&[(None, 16, 0, 1), (None, 4, 0, 1), (None, 16, 0, 1)]);
+        for shape in side.shapes.iter_mut().skip(1) {
+            shape.branches = vec![0];
+        }
+        assert_eq!(loops(&body(&[]), &side), [group(&[], &[family(0, &[])]), group(&[], &[family(2, &[1])])]);
+    }
+
+    #[test]
+    fn two_loops_that_look_the_same_are_split_alike() {
+        let old = body(&[(None, 8, 0, 16), (None, 8, 0, 16)]);
+        let new = body(&[(None, 8, 0, 8), (None, 8, 0, 4), (None, 8, 0, 4), (None, 8, 0, 8)]);
+        assert_eq!(
+            loops(&old, &new),
+            [
+                group(&[family(0, &[])], &[family(0, &[]), family(1, &[])]),
+                group(&[family(1, &[])], &[family(2, &[]), family(3, &[])]),
+            ]
+        );
     }
 
     #[test]

@@ -343,6 +343,9 @@ pub struct Shape {
     pub packed: u8,
     /// How far, in bytes, the data advances in one turn of the loop. `None`: not known, or not a loop.
     pub stride: Option<u64>,
+    /// The greatest number that divides every constant step of a register in one turn; 0 without such steps. The turns
+    /// of the source loop in one turn of the machine loop divide it too: what each adds comes to a multiple of them.
+    pub common_step: u64,
     /// A load gets on by the same in every turn, by a number that only the running program knows.
     pub any_step: bool,
     /// How many times the body of the loop is there one after the other. 1 when it is not unrolled.

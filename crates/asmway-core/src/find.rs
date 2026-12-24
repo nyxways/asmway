@@ -136,7 +136,10 @@ fn turns_of(body: &Body, family: &LoopFamily) -> Option<u64> {
         .filter(|shape| shape.packed == 0 && shape.copies <= 1)
         .filter_map(|shape| shape.stride)
         .min()?;
-    (stride.checked_rem(one)? == 0).then(|| stride.checked_div(one)).flatten()
+    let turns = stride.checked_div(one).filter(|_| stride.checked_rem(one) == Some(0))?;
+    // Else the loop for the rest does another amount of work a turn, and says nothing.
+    let common = body.shapes.get(family.main)?.common_step;
+    (common.checked_rem(turns)? == 0).then_some(turns)
 }
 
 /// The turns of the source loop in one turn of a scalar main loop, where the loop for the rest tells. That is more
@@ -574,6 +577,18 @@ mod tests {
                 finding(Change::Unrolled, Place::Main, (1, &[0x100]), (2, &[0x100]), Basis::Inferred),
             ]
         );
+    }
+
+    #[test]
+    fn a_step_that_the_turns_do_not_divide_shows_that_the_other_loop_is_no_measure() {
+        // Reads 4 and writes 3 a turn, beside a loop that reads 1.
+        let main = |exits: &[u64]| Shape { stride: Some(4), common_step: 1, exits: exits.to_vec(), ..shape() };
+        let rest = Shape { stride: Some(1), ..shape() };
+        let groups = group(vec![family(0, &[1])], vec![family(0, &[1])]);
+        let old = body(vec![main(&[1, 2, 3, 4, 5]), rest.clone()], shape());
+        let new = body(vec![main(&[1, 5]), rest], shape());
+        let fewer = finding(Change::EarlyExit, Place::Main, (4, &[1, 2, 3, 4, 5]), (1, &[1, 5]), Basis::Read);
+        assert_eq!(findings(&old, &new, &groups), [fewer]);
     }
 
     #[test]
