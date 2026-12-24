@@ -1,10 +1,397 @@
 //! Source lines and inlined functions from the DWARF sections of an ELF file or an object file.
 
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+
+use addr2line::gimli;
+use object::{
+    BinaryFormat, CompressionFormat, Object, ObjectKind, ObjectSection, ObjectSymbol, RelocationKind, RelocationTarget,
+    SectionFlags, SymbolSection, elf,
+};
+
 use super::LoadError;
-use crate::model::{Image, Lines};
+use crate::model::{Frame, Function, Image, LineRange, Lines};
+
+/// addr2line reads inlined functions by recursion, so their nesting is limited before it sees them.
+const MAX_INLINE_DEPTH: usize = 256;
+
+type Reader<'a> = gimli::EndianSlice<'a, gimli::LittleEndian>;
+
+/// Each name once, in the order of first use.
+#[derive(Default)]
+struct Table {
+    names: Vec<String>,
+    at: BTreeMap<String, usize>,
+}
+
+impl Table {
+    fn add(&mut self, name: &str) -> usize {
+        if let Some(&at) = self.at.get(name) {
+            return at;
+        }
+        let at = self.names.len();
+        self.names.push(name.to_owned());
+        self.at.insert(name.to_owned(), at);
+        at
+    }
+}
 
 /// `image` is what `load` gives for the same file.
 pub(super) fn lines(file: &[u8], image: &Image) -> Result<Lines, LoadError> {
-    let _ = (file, image);
-    Ok(Lines::default())
+    let object = object::File::parse(file).map_err(damaged)?;
+    // A COFF object has CodeView.
+    if object.format() != BinaryFormat::Elf {
+        return Ok(Lines::default());
+    }
+    // There is nothing here that could decompress.
+    let compressed = object.sections().any(|section| {
+        section.name_bytes().is_ok_and(|name| name.starts_with(b".debug_"))
+            && section.compressed_data().is_ok_and(|data| data.format != CompressionFormat::None)
+    });
+    if compressed {
+        return Ok(Lines::default());
+    }
+
+    let bases = if object.kind() == ObjectKind::Relocatable { bases(&object, image) } else { BTreeMap::new() };
+    let sections = gimli::DwarfSections::load(|id| section(&object, id.name(), &bases))?;
+    let dwarf = sections.borrow(|data| gimli::EndianSlice::new(data, gimli::LittleEndian));
+    let cuts = cuts(&dwarf)?;
+    let context = addr2line::Context::from_dwarf(dwarf).map_err(damaged)?;
+
+    let mut files = Table::default();
+    let mut functions = Table::default();
+    let ranges = ranges(&image.functions, &cuts, |address| frames(&context, address, &mut files, &mut functions))?;
+    Ok(Lines { ranges, files: files.names, functions: functions.names })
+}
+
+fn damaged<E>(_: E) -> LoadError {
+    LoadError::Damaged("debug information")
+}
+
+/// The address that the image gave to each section of an object file, by the index of the section.
+fn bases(object: &object::File<'_>, image: &Image) -> BTreeMap<usize, u64> {
+    // The segments of an object file are its sections that are in memory, in the order of the file.
+    let in_memory = object.sections().filter(|section| match section.flags() {
+        SectionFlags::Elf { sh_flags, .. } => sh_flags.contains(elf::SHF_ALLOC),
+        _ => false,
+    });
+    in_memory.zip(&image.segments).map(|(section, segment)| (section.index().0, segment.address)).collect()
+}
+
+/// The bytes of a debug section, relocated in an object file. Empty when the file has none.
+fn section<'data>(
+    object: &object::File<'data>,
+    name: &str,
+    bases: &BTreeMap<usize, u64>,
+) -> Result<Cow<'data, [u8]>, LoadError> {
+    let Some(section) = object.section_by_name(name) else {
+        return Ok(Cow::Borrowed(&[]));
+    };
+    let mut data = Cow::Borrowed(section.data().map_err(damaged)?);
+    if object.kind() != ObjectKind::Relocatable {
+        return Ok(data);
+    }
+    for (offset, relocation) in section.relocations() {
+        if relocation.kind() != RelocationKind::Absolute {
+            continue;
+        }
+        let target = match relocation.target() {
+            RelocationTarget::Symbol(index) => object.symbol_by_index(index).ok().and_then(|symbol| {
+                match symbol.section() {
+                    // A section that is not in memory is at 0, so the value is the offset in it.
+                    SymbolSection::Section(index) => {
+                        Some(bases.get(&index.0).copied().unwrap_or(0).wrapping_add(symbol.address()))
+                    }
+                    SymbolSection::Absolute => Some(symbol.address()),
+                    _ => None,
+                }
+            }),
+            RelocationTarget::Section(index) => Some(bases.get(&index.0).copied().unwrap_or(0)),
+            _ => None,
+        };
+        if let Some(target) = target {
+            let value = target.wrapping_add_signed(relocation.addend());
+            patch(data.to_mut(), offset, relocation.size(), relocation.has_implicit_addend(), value);
+        }
+    }
+    Ok(data)
+}
+
+/// Writes `value` into a field of `bits` bits. A field that does not fit in `bytes` is left alone.
+fn patch(bytes: &mut [u8], offset: u64, bits: u8, implicit_addend: bool, value: u64) {
+    let width: usize = match bits {
+        32 => 4,
+        64 => 8,
+        _ => return,
+    };
+    let Ok(start) = usize::try_from(offset) else {
+        return;
+    };
+    let Some(field) = bytes.get_mut(start..).and_then(|rest| rest.get_mut(..width)) else {
+        return;
+    };
+    let mut stored = [0; 8];
+    if implicit_addend {
+        for (to, from) in stored.iter_mut().zip(field.iter()) {
+            *to = *from;
+        }
+    }
+    let value = value.wrapping_add(u64::from_le_bytes(stored));
+    for (to, from) in field.iter_mut().zip(value.to_le_bytes()) {
+        *to = from;
+    }
+}
+
+/// Every address at which the line or the chain of inlined functions can change.
+fn cuts(dwarf: &gimli::Dwarf<Reader<'_>>) -> Result<BTreeSet<u64>, LoadError> {
+    let mut cuts = BTreeSet::new();
+    let mut units = dwarf.units();
+    while let Some(header) = units.next().map_err(damaged)? {
+        // addr2line leaves out a unit that cannot be read, too.
+        let Ok(unit) = dwarf.unit(header) else {
+            continue;
+        };
+        if let Some(program) = unit.line_program.clone() {
+            let mut rows = program.rows();
+            while let Some((_, row)) = rows.next_row().map_err(damaged)? {
+                cuts.insert(row.address());
+            }
+        }
+        // The depths of the inlined functions around the entry.
+        let mut inlined: Vec<isize> = Vec::new();
+        let mut entries = unit.header.entries(&unit.abbreviations);
+        while let Some(entry) = entries.next_dfs().map_err(damaged)? {
+            while inlined.last().is_some_and(|&depth| depth >= entry.depth()) {
+                inlined.pop();
+            }
+            match entry.tag() {
+                gimli::DW_TAG_inlined_subroutine => {
+                    if inlined.len() >= MAX_INLINE_DEPTH {
+                        return Err(LoadError::Damaged("debug information"));
+                    }
+                    inlined.push(entry.depth());
+                }
+                gimli::DW_TAG_subprogram => {}
+                _ => continue,
+            }
+            let mut parts = dwarf.die_ranges(&unit, entry).map_err(damaged)?;
+            while let Some(part) = parts.next().map_err(damaged)? {
+                cuts.insert(part.begin);
+                cuts.insert(part.end);
+            }
+        }
+    }
+    Ok(cuts)
+}
+
+/// Innermost first. Empty when no line table covers the address.
+fn frames(
+    context: &addr2line::Context<Reader<'_>>,
+    address: u64,
+    files: &mut Table,
+    functions: &mut Table,
+) -> Result<Vec<Frame>, LoadError> {
+    let mut found = context.find_frames(address).skip_all_loads().map_err(damaged)?;
+    let mut frames = Vec::new();
+    while let Some(frame) = found.next().map_err(damaged)? {
+        if frames.is_empty() && frame.location.is_none() {
+            break;
+        }
+        let function = match &frame.function {
+            Some(name) => Some(functions.add(&name.raw_name().map_err(damaged)?)),
+            None => None,
+        };
+        let location = frame.location.as_ref();
+        let file = location.and_then(|location| location.file).map(|file| files.add(file));
+        let line = location.and_then(|location| location.line).unwrap_or(0);
+        frames.push(Frame { file, line, function });
+    }
+    Ok(frames)
+}
+
+/// The code of `functions`, split at `cuts`, with what `frames_at` says of the start of each piece.
+fn ranges(
+    functions: &[Function],
+    cuts: &BTreeSet<u64>,
+    mut frames_at: impl FnMut(u64) -> Result<Vec<Frame>, LoadError>,
+) -> Result<Vec<LineRange>, LoadError> {
+    let mut ranges: Vec<LineRange> = Vec::new();
+    // Functions can overlap, and no address is looked at twice.
+    let mut done = 0;
+    for function in functions {
+        let low = function.address.max(done);
+        let high = function.address.saturating_add(function.size);
+        if low >= high {
+            continue;
+        }
+        done = high;
+        let inner = cuts.range((Bound::Excluded(low), Bound::Excluded(high))).copied();
+        let mut start = low;
+        for end in inner.chain([high]) {
+            let frames = frames_at(start)?;
+            if !frames.is_empty() {
+                match ranges.last_mut() {
+                    Some(last) if last.end == start && last.frames == frames => last.end = end,
+                    _ => ranges.push(LineRange { address: start, end, frames }),
+                }
+            }
+            start = end;
+        }
+    }
+    Ok(ranges)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::elf::tests::{PROGBITS, RELA, STRTAB, SYMTAB, Section, file, rela, symbols};
+    use super::*;
+
+    fn frame(line: u32) -> Frame {
+        Frame { file: None, line, function: None }
+    }
+
+    fn function(address: u64, size: u64) -> Function {
+        Function { address, size, name: None }
+    }
+
+    fn range(address: u64, end: u64, line: u32) -> LineRange {
+        LineRange { address, end, frames: vec![frame(line)] }
+    }
+
+    #[test]
+    fn pieces_are_cut_merged_and_never_overlap() {
+        let cuts = BTreeSet::from([0, 0x10, 0x14, 0x18, 0x1c, 0x30, 0x50]);
+        let functions = [function(0x10, 0x10), function(0x18, 0x10), function(0x40, 0), function(u64::MAX - 1, 8)];
+        let found = ranges(&functions, &cuts, |address| {
+            Ok(match address {
+                0x10 | 0x14 => vec![frame(1)],
+                0x18 => vec![frame(2)],
+                0x1c => Vec::new(),
+                0x20 => vec![frame(3)],
+                _ => vec![frame(4)],
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            found,
+            [range(0x10, 0x18, 1), range(0x18, 0x1c, 2), range(0x20, 0x28, 3), range(u64::MAX - 1, u64::MAX, 4)]
+        );
+    }
+
+    #[test]
+    fn fields_are_patched_only_when_they_fit() {
+        let mut bytes = [1, 0, 0, 0, 0xee, 0xee];
+        patch(&mut bytes, 0, 32, true, 0x0102_0304);
+        assert_eq!(bytes, [5, 3, 2, 1, 0xee, 0xee]);
+        patch(&mut bytes, 0, 32, false, 7);
+        assert_eq!(bytes, [7, 0, 0, 0, 0xee, 0xee]);
+        patch(&mut bytes, 3, 32, false, 0);
+        patch(&mut bytes, u64::MAX, 32, false, 0);
+        patch(&mut bytes, 0, 64, false, 0);
+        patch(&mut bytes, 0, 16, false, 0);
+        assert_eq!(bytes, [7, 0, 0, 0, 0xee, 0xee]);
+    }
+
+    /// An object file with `outer`, 16 bytes of line 10 and 11 of `a.rs`, which has `inner` inlined at line 7 from
+    /// its byte 4 to its byte 12. `depth` more copies of `inner` are nested in it.
+    fn object(depth: usize) -> Vec<u8> {
+        let abbreviations = vec![
+            // Compile unit: stmt_list, low_pc, high_pc.
+            1, 0x11, 1, 0x10, 0x17, 0x11, 0x01, 0x12, 0x06, 0, 0, //
+            // Subprogram: name, low_pc, high_pc.
+            2, 0x2e, 1, 0x03, 0x08, 0x11, 0x01, 0x12, 0x06, 0, 0, //
+            // Inlined subroutine: name, low_pc, high_pc, call_file, call_line.
+            3, 0x1d, 1, 0x03, 0x08, 0x11, 0x01, 0x12, 0x06, 0x58, 0x0b, 0x59, 0x0b, 0, 0, //
+            0,
+        ];
+
+        let mut addresses = Vec::new();
+        // Version 4, abbreviations at 0, addresses of 8 bytes. The length is filled in below.
+        let mut info = vec![0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 8];
+        info.extend([1, 0, 0, 0, 0]);
+        let mut address = |info: &mut Vec<u8>, at: i64, size: u32| {
+            addresses.push((info.len() as u64, 1, 1, at));
+            info.extend([0; 8]);
+            info.extend(size.to_le_bytes());
+        };
+        address(&mut info, 0, 16);
+        info.extend(b"\x02outer\0");
+        address(&mut info, 0, 16);
+        for _ in 0..=depth {
+            info.extend(b"\x03inner\0");
+            address(&mut info, 4, 8);
+            info.extend([1, 7]);
+        }
+        info.extend(std::iter::repeat_n(0, depth + 3));
+        let length = info.len() as u32 - 4;
+        info[..4].copy_from_slice(&length.to_le_bytes());
+
+        let header = [
+            1, 1, 1, 0xfb, 14, 13, // Lengths of the standard opcodes.
+            0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, // No directories, one file.
+            0, b'a', b'.', b'r', b's', 0, 0, 0, 0, 0,
+        ];
+        // The address; then lines 10, 20 and 11 at 0, 4 and 12; the end at 16.
+        let program = [0, 9, 2, 0, 0, 0, 0, 0, 0, 0, 0, 3, 9, 1, 2, 4, 3, 10, 1, 2, 8, 3, 0x77, 1, 2, 4, 0, 1, 1];
+        let mut line = Vec::new();
+        line.extend((2 + 4 + header.len() as u32 + program.len() as u32).to_le_bytes());
+        line.extend(4u16.to_le_bytes());
+        line.extend((header.len() as u32).to_le_bytes());
+        line.extend(header);
+        let start = line.len() as u64 + 3;
+        line.extend(program);
+
+        let (symtab, strtab) = symbols(&[("", 0x03, 1, 0, 0), ("outer", 0x12, 1, 0, 16)]);
+        let section = |name, kind, flags, data, link, info| Section { name, kind, flags, address: 0, data, link, info };
+        file(
+            1,
+            62,
+            0,
+            &[
+                section(".text", PROGBITS, 6, vec![0x90; 16], 0, 0),
+                section(".debug_abbrev", PROGBITS, 0, abbreviations, 0, 0),
+                section(".debug_info", PROGBITS, 0, info, 0, 0),
+                section(".debug_line", PROGBITS, 0, line, 0, 0),
+                section(".rela.debug_info", RELA, 0, rela(&addresses), 7, 3),
+                section(".rela.debug_line", RELA, 0, rela(&[(start, 1, 1, 0)]), 7, 4),
+                section(".symtab", SYMTAB, 0, symtab, 8, 2),
+                section(".strtab", STRTAB, 0, strtab, 0, 0),
+            ],
+        )
+    }
+
+    #[test]
+    fn an_object_file_gives_lines_and_inlined_frames() {
+        let bytes = object(0);
+        let image = super::super::load(&bytes, None).unwrap();
+        let found = lines(&bytes, &image).unwrap();
+        assert_eq!(found.files, ["a.rs"]);
+        assert_eq!(found.functions, ["outer", "inner"]);
+        let at = |line, function| Frame { file: Some(0), line, function: Some(function) };
+        let piece = |address, end, frames| LineRange { address, end, frames };
+        assert_eq!(
+            found.ranges,
+            [
+                piece(0x1_0000, 0x1_0004, vec![at(10, 0)]),
+                piece(0x1_0004, 0x1_000c, vec![at(20, 1), at(7, 0)]),
+                piece(0x1_000c, 0x1_0010, vec![at(11, 0)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn damaged_and_unreadable_debug_information() {
+        let bytes = object(MAX_INLINE_DEPTH);
+        let image = super::super::load(&bytes, None).unwrap();
+        assert_eq!(lines(&bytes, &image), Err(LoadError::Damaged("debug information")));
+        assert_eq!(lines(b"\x7fELF", &image), Err(LoadError::Damaged("debug information")));
+
+        // SHF_COMPRESSED, zlib.
+        let mut header = vec![0; 24];
+        header[0] = 1;
+        let section =
+            Section { name: ".debug_info", kind: PROGBITS, flags: 0x800, address: 0, data: header, link: 0, info: 0 };
+        assert_eq!(lines(&file(1, 62, 0, &[section]), &Image::default()), Ok(Lines::default()));
+    }
 }
