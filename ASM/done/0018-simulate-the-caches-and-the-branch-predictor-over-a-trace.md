@@ -4,7 +4,6 @@ priority: 3
 kind: feature
 area: run
 parent: #ASM-14
-waits-on: #ASM-17
 owner: Ore U
 branch: feat/views
 ---
