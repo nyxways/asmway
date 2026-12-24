@@ -6,6 +6,10 @@ for dir in cases/*/; do
     name=$(basename "$dir")
     for side in before after; do
         out=target/cases/$name/$side
+        if [ "$out/kernel.dll" -nt "$dir$side.rs" ] && [ "$out/kernel.dll" -nt rust-toolchain.toml ] &&
+            [ "$out/kernel.dll" -nt tools/build-cases.sh ]; then
+            continue
+        fi
         mkdir -p "$out"
         rustc --edition 2024 --crate-name kernel --crate-type cdylib \
             -C opt-level=3 -C codegen-units=1 -C target-cpu=x86-64-v3 -C debuginfo=2 -C remark=all \

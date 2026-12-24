@@ -19,4 +19,6 @@ The table is what the machine code shows with rustc 1.98.1 (LLVM 22.1.8), `-C op
 | `vec-growth` | the capacity check and the call that grows the vector in the loop | one allocation before the loops, an 8-lane loop |
 | `same-loop-new-shape` | nothing | nothing: other registers and other loop control, the same loops |
 
+`expected.txt` has the findings that `asmway diff` must give for `kernel`, written from the assembly before the tool gave its first answer. Its first line is the number of instructions on each side that can be reached, the padding inside the function included, but not the `ud2` after a panic call: when that is not right, the compiler makes other code, and the file has to be written again. `sh tools/check.sh` compares them.
+
 `bounds-check-already-hoisted` and `same-loop-new-shape` are there for false findings: the code differs and there is nothing to report about the loops.

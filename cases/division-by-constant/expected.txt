@@ -1,0 +1,5 @@
+instructions 75 90
+- 1 division in the main loop
+- 1 division in the loop for the rest
+- 1 other check outside the loops
++ 32-byte vectors in the main loop
