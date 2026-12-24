@@ -5,6 +5,8 @@ kind: feature
 area: cases
 parent: #ASM-2
 refs: cases/README.md
+owner: Ore U
+branch: feat/diff
 ---
 
 ## Why
