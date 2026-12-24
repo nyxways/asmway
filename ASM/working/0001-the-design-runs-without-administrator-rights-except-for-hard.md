@@ -4,6 +4,8 @@ priority: 1
 kind: docs
 area: design
 refs: docs/design.md
+owner: Ore U
+branch: feat/diff
 ---
 
 ## Why
