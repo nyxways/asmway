@@ -55,6 +55,7 @@ impl Image {
 pub struct Reg(pub u8);
 
 impl Reg {
+    pub const BP: Self = Self(5);
     pub const SP: Self = Self(4);
 }
 
@@ -112,13 +113,13 @@ pub enum Flow {
 /// vectorized form can be recognized as one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Class {
-    /// Moves, loads, stores, extensions, broadcasts, conditional moves.
+    /// Moves, loads, stores, extensions, broadcasts, conditional moves, and clearing a register.
     Move,
     /// `lea`, and add, sub, inc, dec, neg on integers.
     IntAdd,
     IntMul,
     IntDiv,
-    /// and, or, xor, not, andn, and clearing a register.
+    /// and, or, xor, not, andn.
     Logic,
     /// Shifts and rotates.
     Shift,
@@ -156,8 +157,8 @@ pub struct Facts {
     pub writes: RegSet,
     /// The instruction adds a constant to a general register and does nothing else to registers.
     pub step: Option<Step>,
-    /// Copies the stack pointer, or an address made from it, to another register or to memory: `lea` or `mov`.
-    pub takes_stack_address: bool,
+    /// The address that a `lea` or a `mov` makes from rsp or rbp. Whether rbp holds a stack address is not known here.
+    pub frame_address: Option<FrameAddress>,
     /// Adds this to the stack pointer: -8 for a push, 8 for a pop. 0 for a call, whose return undoes it.
     pub sp_change: i64,
 }
@@ -174,6 +175,14 @@ pub struct Mem {
     pub size: u16,
     pub read: bool,
     pub write: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameAddress {
+    /// rsp or rbp.
+    pub base: Reg,
+    /// `None`: another register is added too.
+    pub offset: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
