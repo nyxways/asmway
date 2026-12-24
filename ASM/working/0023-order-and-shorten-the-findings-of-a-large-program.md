@@ -3,6 +3,8 @@ title: Order and shorten the findings of a large program
 priority: 1
 kind: feature
 area: cli
+owner: Ore U
+branch: feat/views
 ---
 
 ## Why
