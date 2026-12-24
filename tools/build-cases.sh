@@ -1,13 +1,14 @@
 #!/bin/sh
 # Builds both sides of every case into target/cases/<case>/<side>/: kernel.dll, kernel.pdb, kernel.s, remarks.txt.
+# With two arguments, the cases of another folder into another one.
 set -eu
 cd "$(dirname "$0")/.."
-for dir in cases/*/; do
+for dir in "${1:-cases}"/*/; do
     name=$(basename "$dir")
     for source in "$dir"before.* "$dir"after.*; do
         [ -e "$source" ] || continue
         side=$(basename "${source%.*}")
-        out=target/cases/$name/$side
+        out=${2:-target/cases}/$name/$side
         if [ "$out/kernel.dll" -nt "$source" ] && [ "$out/kernel.dll" -nt rust-toolchain.toml ] &&
             [ "$out/kernel.dll" -nt tools/build-cases.sh ]; then
             continue

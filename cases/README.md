@@ -26,9 +26,22 @@ The table is what the machine code shows with rustc 1.98.1 (LLVM 22.1.8), `-C op
 | `c-loop-split` | the stack loads and stores in the loop | two loops in place of one |
 | `c-end-pointer` | the unrolling by 8 with its loop for the rest | nothing |
 | `cpp-virtual-to-direct` | the virtual call in the loop | the loop is unrolled by 8 |
-| `cpp-struct-of-arrays` | the shuffles that gathered the fields, which are no finding | nothing: the same 8-lane loop, 4 vectors a turn |
+| `cpp-struct-of-arrays` | the shuffles that gathered the fields | nothing: the same 8-lane loop, 4 vectors a turn |
 | `cpp-quiet-span` | nothing | nothing: the same loops |
+| `arc-clone-in-loop` | the two atomic steps of the count, its overflow check and the drop call in the loop | an 8-lane loop, 4 vectors a turn |
+| `checked-sum-widened` | the exit from the loop at an overflow | an 8-lane load widened to 64 bits, 4 vectors a turn; one range test after the loops |
+| `flat-matrix` | the check of the row index and the load of the row pointer in the loop for the rest | 32-byte vectors in place of 16-byte ones, one division before the loops |
+| `float-to-byte-unchecked` | the clamps, and most of the shuffles that took each lane out and put it back | whole vectors are converted |
+| `option-nonzero` | the branch on the tag for each element | an 8-lane loop, 4 vectors a turn |
+| `split-halves` | the bounds check in the loop for the rest | a 16-byte loop for the rest |
+| `string-with-capacity` | nothing in the loop: its two capacity checks for each word stay | a loop that adds up the lengths, one allocation before the loops |
+| `copy-loop-to-copy-from-slice` | nothing | nothing: `memcpy` on both sides |
+| `max-by-hand` | nothing | nothing: the same `vpmaxud` loops |
+| `widen-before-divide` | nothing | nothing: the division had 32 bits already |
+| `c-float-reassociate` |  | an 8-lane loop with 4 sums in place of a chain of scalar steps |
+| `c-loop-interchange` | the scalar inner loop that steps over a row each time | an 8-lane inner loop |
+| `c-prefetch-blocks-vectors` | the 8-lane loop | nothing: a scalar loop with a prefetch |
 
-`expected.txt` has the findings that `asmway diff` must give for `kernel`, written from the assembly before the tool gave its first answer. Its first line is the number of instructions on each side that can be reached, the padding inside the function included, but not the `ud2` after a panic call: when that is not right, the compiler makes other code, and the file has to be written again. `sh tools/check.sh` compares them.
+`expected.txt` has the findings that `asmway diff` must give for `kernel`, written from the assembly before the tool gave its first answer. For the 13 cases from `arc-clone-in-loop` on, the file was made from the answer of the tool, and then compared with a reading of the assembly by one who did not know that answer. Its first line is the number of instructions on each side that can be reached, the padding inside the function included, but not the `ud2` after a panic call: when that is not right, the compiler makes other code, and the file has to be written again. `sh tools/check.sh` compares them.
 
-`bounds-check-already-hoisted`, `same-loop-new-shape` and `cpp-quiet-span` are there for false findings: the code differs and there is nothing to report about the loops.
+`bounds-check-already-hoisted`, `same-loop-new-shape`, `cpp-quiet-span`, `copy-loop-to-copy-from-slice`, `max-by-hand` and `widen-before-divide` are there for false findings: the code differs and there is nothing to report about the loops.

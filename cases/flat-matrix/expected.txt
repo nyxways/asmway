@@ -1,0 +1,5 @@
+instructions 66 92
++ 1 other check outside the loops
+- 1 bounds check in the loop for the rest
+- 1 load from a fixed address in the loop for the rest
+~ 16 -> 32-byte vectors in the main loop

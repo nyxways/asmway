@@ -239,6 +239,25 @@ impl<'a> Plan<'a> {
         }
         false
     }
+
+    /// Where the way to `to` says `goto`, when it gets there without parting.
+    fn goto_of(&self, mut from: usize, mut to: Option<usize>, follow: Option<usize>, around: Around) -> Option<usize> {
+        for _ in 0..8 {
+            let block = to?;
+            if !self.stands_at(from, block) {
+                let said = [follow, around.header, around.exit];
+                return Some(block).filter(|&block| !said.contains(&Some(block)));
+            }
+            match self.ends.get(block) {
+                Some(&End::Go(next)) if self.after.get(block).is_some_and(Vec::is_empty) => {
+                    from = block;
+                    to = Some(next);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
 }
 
 /// The loop that a list is inside of.
@@ -349,6 +368,16 @@ impl Tree {
 
     /// An `If` with a side that does not come back has the other side after it.
     fn join(&mut self, plan: &Plan<'_>, block: usize, mut taken: Vec<Node>, mut other: Vec<Node>) {
+        // Both sides end in the same `goto`: it is said once, after the `If`.
+        if let (Some(&Node::Goto(first)), Some(&Node::Goto(second))) = (taken.last(), other.last())
+            && first == second
+        {
+            taken.pop();
+            other.pop();
+            self.push(Node::If { block, taken, other });
+            self.push(Node::Goto(first));
+            return;
+        }
         let jumps = |side: &[Node]| match side.last() {
             Some(Node::Leave | Node::Again | Node::Goto(_) | Node::Return) => true,
             Some(&Node::Block(last)) => matches!(plan.ends.get(last), Some(End::Stop(false))),
@@ -405,9 +434,12 @@ impl Tree {
                 tasks.push(way(Some(to)));
             }
             Some(&End::Branch(taken, other)) => {
-                if plan.leaves(block, taken, next) {
+                // Two ways to the same `goto` both stay inside the `If`, so that `join` can say it once.
+                let goto = plan.goto_of(block, taken, next, around);
+                let shared = goto.is_some() && goto == plan.goto_of(block, other, next, around);
+                if !shared && plan.leaves(block, taken, next) {
                     tasks.extend([Task::Open, way(taken), Task::Side { block, taken: true }, way(other)]);
-                } else if plan.leaves(block, other, next) {
+                } else if !shared && plan.leaves(block, other, next) {
                     tasks.extend([Task::Open, way(other), Task::Side { block, taken: false }, way(taken)]);
                 } else {
                     tasks.extend([Task::Open, way(taken), Task::Open, way(other), Task::If(block)]);
@@ -719,6 +751,26 @@ mod tests {
         let body = vec![Block(1), Block(2), when(2, vec![], vec![Leave])];
         let expected = [Block(0), when(0, vec![Goto(2)], vec![]), turns(0, body), Block(3), Return];
         assert_eq!(checked(&cfg), expected);
+    }
+
+    #[test]
+    fn two_ways_to_the_same_goto_say_it_once() {
+        // 2 parts into 3 and 4, which both go on to 8; 7, reached from both sides of 0, stands before 8.
+        let cfg = graph(vec![
+            Flow::Branch(5),
+            Flow::Branch(7),
+            Flow::Branch(4),
+            Flow::Jump(8),
+            Flow::Jump(8),
+            Flow::Branch(7),
+            Flow::Jump(8),
+            Flow::Jump(8),
+            Flow::Return,
+        ]);
+        let parted = vec![Block(2), when(2, vec![Block(4)], vec![Block(3)]), Goto(8)];
+        let first = vec![Block(5), when(5, vec![], vec![Block(6), Goto(8)])];
+        let second = vec![Block(1), when(1, vec![], parted)];
+        assert_eq!(checked(&cfg), [Block(0), when(0, first, second), Block(7), Block(8), Return]);
     }
 
     #[test]

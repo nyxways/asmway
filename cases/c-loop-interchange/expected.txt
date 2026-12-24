@@ -1,0 +1,3 @@
+instructions 191 115
++ 32-byte vectors in the main loop
+- 1 spill load or store in the main loop (inferred)

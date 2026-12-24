@@ -1,0 +1,5 @@
+instructions 81 208
++ 1 call to __rustc::__rust_alloc outside the loops
++ 1 call to __rustc::__rust_no_alloc_shim_is_unstable_v2 outside the loops
++ 1 loop (inferred)
++ 2 allocation checks outside the loops

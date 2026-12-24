@@ -6,7 +6,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::model::{Body, CheckKind, Class, LoopFamily, LoopGroup, Shape};
+use crate::model::{Body, CheckKind, Class, Loop, LoopFamily, LoopGroup, Shape};
 use crate::names;
 
 /// Every loop of both sides once.
@@ -82,6 +82,8 @@ struct Family {
     calls: BTreeSet<String>,
     loads: bool,
     stores: bool,
+    /// Loops that are not of this family are inside: whether any loop of the whole nest loads, and whether any stores.
+    nest: Option<(bool, bool)>,
     /// Instructions of the main loop that have a kind.
     work: u64,
     advance: u64,
@@ -191,13 +193,25 @@ fn families(body: &Body) -> Vec<Family> {
     let shape = |id: usize| body.shapes.get(id).unwrap_or(&empty);
     let header = |id: usize| body.loops.get(id).map_or(0, |l| l.header);
 
+    let inside = |id: usize| levels.get(&Some(id)).map(Vec::as_slice).unwrap_or_default();
+    // What is left over does not reach memory in a way that its main loop does not, also not in a loop inside it.
+    let left_over = |small: usize, big: usize| {
+        let whole = shape(big);
+        serves(shape(small), whole)
+            && inside(small).iter().all(|&id| {
+                let inner = shape(id);
+                (inner.loads == 0 || whole.loads > 0) && (inner.stores == 0 || whole.stores > 0)
+            })
+    };
+
     let mut families = Vec::new();
-    for (parent, mut siblings) in levels {
+    for (&parent, level) in &levels {
+        let mut siblings = level.clone();
         siblings.sort_by_key(|&id| (header(id), id));
         let reach = neighbours(body, parent, &siblings);
         let mut up: Vec<usize> = (0..siblings.len()).collect();
         for (at, (&id, reached)) in siblings.iter().zip(&reach).enumerate() {
-            let serving = |other: usize| siblings.get(other).is_some_and(|&big| serves(shape(id), shape(big)));
+            let serving = |other: usize| siblings.get(other).is_some_and(|&big| left_over(id, big));
             // What is left over mostly follows its main loop, so a loop before this one is asked first; the nearest
             // one, so that the rest of one source loop does not go to the one before it.
             let before = (0..siblings.len())
@@ -221,6 +235,7 @@ fn families(body: &Body) -> Vec<Family> {
                 (advance(s), s.packed, s.insns, Reverse((header(id), id)))
             });
             let Some(main) = main else { continue };
+            let main = general(&ids, main, &shape);
             let head = shape(main);
             let all: Vec<&Shape> = ids.iter().map(|&id| shape(id)).collect();
             families.push(Family {
@@ -237,6 +252,7 @@ fn families(body: &Body) -> Vec<Family> {
                     .collect(),
                 loads: all.iter().any(|s| s.loads > 0),
                 stores: all.iter().any(|s| s.stores > 0),
+                nest: None,
                 work: head.classes.iter().filter(|&(&c, _)| kind(c) != 0).map(|(_, &n)| u64::from(n)).sum(),
                 advance: advance(head),
                 copies: u64::from(head.copies.max(1)),
@@ -245,7 +261,52 @@ fn families(body: &Body) -> Vec<Family> {
     }
     join_inner_rests(&mut families, &shape);
     families.sort_by_key(|f| f.first);
+    mark_nests(&mut families, &body.loops, &shape);
     families
+}
+
+/// The main loop of a family in place of `main`, the one that gets furthest in a turn.
+///
+/// A vector loop for data that lies close can be there for one value of a step that is only known when the program runs.
+/// The loop for every other value steps by a register, so its stride is not known, and it loads more often in a turn
+/// than the vector loop, which what is left over never does.
+fn general<'a>(ids: &[usize], main: usize, shape: &impl Fn(usize) -> &'a Shape) -> usize {
+    let head = shape(main);
+    if head.packed == 0 || head.stride.is_none() {
+        return main;
+    }
+    ids.iter()
+        .copied()
+        .filter(|&id| shape(id).stride.is_none() && shape(id).loads > head.loads)
+        .max_by_key(|&id| (shape(id).loads, Reverse(id)))
+        .unwrap_or(main)
+}
+
+fn mark_nests<'a>(families: &mut [Family], loops: &[Loop], shape: &impl Fn(usize) -> &'a Shape) {
+    let mut owner = vec![None; loops.len()];
+    for (at, family) in families.iter().enumerate() {
+        for &id in std::iter::once(&family.main).chain(&family.rest) {
+            if let Some(slot) = owner.get_mut(id) {
+                *slot = Some(at);
+            }
+        }
+    }
+    for (id, inner) in loops.iter().enumerate() {
+        let own = owner.get(id).copied().flatten();
+        let mut up = inner.parent;
+        // No further than there are loops: a chain of parents can go in a circle.
+        for _ in 0..loops.len() {
+            let Some(parent) = up else { break };
+            let around = owner.get(parent).copied().flatten();
+            if around != own
+                && let Some(family) = around.and_then(|at| families.get_mut(at))
+            {
+                let (loads, stores) = family.nest.unwrap_or((family.loads, family.stores));
+                family.nest = Some((loads || shape(id).loads > 0, stores || shape(id).stores > 0));
+            }
+            up = loops.get(parent).and_then(|l| l.parent);
+        }
+    }
 }
 
 /// A loop inside a rest loop is one too, when it does the work of the main loop: the jumps of a rest that takes its
@@ -377,6 +438,14 @@ fn level(old: &[Family], new: &[Family], olds: &[usize], news: &[usize]) -> Vec<
     }
     join_split(&mut groups, &mut in_new, &b, news, |g| (&mut g.new, &g.old), &a, olds);
     join_split(&mut groups, &mut in_old, &a, olds, |g| (&mut g.old, &g.new), &b, news);
+    if let Some((i, j)) = lone_nests(&a, &b, &in_old, &in_new)
+        && let (Some(&x), Some(&y)) = (olds.get(i), news.get(j))
+        && let (Some(p), Some(q)) = (in_old.get_mut(i), in_new.get_mut(j))
+    {
+        *p = Some(groups.len());
+        *q = Some(groups.len());
+        groups.push(Group { old: vec![x], new: vec![y] });
+    }
     groups.extend(
         olds.iter().zip(&in_old).filter(|(_, g)| g.is_none()).map(|(&id, _)| Group { old: vec![id], new: Vec::new() }),
     );
@@ -384,6 +453,29 @@ fn level(old: &[Family], new: &[Family], olds: &[usize], news: &[usize]) -> Vec<
         news.iter().zip(&in_new).filter(|(_, g)| g.is_none()).map(|(&id, _)| Group { old: Vec::new(), new: vec![id] }),
     );
     groups
+}
+
+/// The one loop nest of each side that has no partner, when both stand between the same groups.
+///
+/// What a nest does is in its inner loops, and the little that its outer loop does itself can have nothing in common
+/// with the other build, for one when the two loops of the nest changed places.
+fn lone_nests(
+    old: &[&Family],
+    new: &[&Family],
+    in_old: &[Option<usize>],
+    in_new: &[Option<usize>],
+) -> Option<(usize, usize)> {
+    let lone = |in_group: &[Option<usize>]| {
+        let mut free = in_group.iter().enumerate().filter(|(_, group)| group.is_none()).map(|(at, _)| at);
+        match (free.next(), free.next()) {
+            (Some(at), None) => Some(at),
+            _ => None,
+        }
+    };
+    let (i, j) = (lone(in_old)?, lone(in_new)?);
+    let before = |in_group: &[Option<usize>], at: usize| in_group.iter().take(at).copied().collect::<BTreeSet<_>>();
+    let (a, b) = (old.get(i)?.nest?, new.get(j)?.nest?);
+    (a == b && before(in_old, i) == before(in_new, j)).then_some((i, j))
 }
 
 /// A group's list of the side that gets a family, and its list of the other side.
@@ -427,7 +519,7 @@ fn join_split(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Block, Cfg, Loop};
+    use crate::model::{Block, Cfg};
 
     /// Parent, stride, packed, and the number of multiplies.
     type Spec = (Option<usize>, u64, u8, u32);
@@ -513,6 +605,53 @@ mod tests {
         assert_eq!(loops(&body(&[]), &new), [group(&[], &[family(0, &[1, 2])])]);
         let other = body(&[(None, 256, 32, 8), (None, 8, 0, 1), (Some(1), 512, 0, 1)]);
         assert_eq!(loops(&body(&[]), &other), [group(&[], &[family(0, &[1])]), group(&[], &[family(2, &[])])]);
+    }
+
+    /// Loop `i` of `body` loads and stores this often in a turn.
+    fn memory(mut body: Body, accesses: &[(u32, u32)]) -> Body {
+        for (shape, &(loads, stores)) in body.shapes.iter_mut().zip(accesses) {
+            shape.loads = loads;
+            shape.stores = stores;
+        }
+        body
+    }
+
+    #[test]
+    fn a_nest_that_loads_is_no_rest_of_a_loop_that_only_stores() {
+        let new = body(&[(None, 128, 32, 0), (None, 4, 0, 0), (Some(1), 128, 32, 0)]);
+        let new = memory(new, &[(0, 4), (0, 0), (4, 4)]);
+        assert_eq!(
+            loops(&body(&[]), &new),
+            [group(&[], &[family(0, &[])]), group(&[], &[family(1, &[])]), group(&[], &[family(2, &[])])]
+        );
+    }
+
+    #[test]
+    fn the_one_nest_left_on_each_side_is_paired() {
+        let accesses = [(0, 4), (1, 1), (4, 4)];
+        let old = memory(body(&[(None, 128, 32, 0), (None, 4, 0, 1), (Some(1), 4, 0, 0)]), &accesses);
+        let new = memory(body(&[(None, 128, 32, 0), (None, 4, 0, 0), (Some(1), 128, 32, 0)]), &accesses);
+        assert_eq!(
+            loops(&old, &new),
+            [
+                group(&[family(0, &[])], &[family(0, &[])]),
+                group(&[family(1, &[])], &[family(1, &[])]),
+                group(&[family(2, &[])], &[family(2, &[])]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_loop_for_any_step_is_the_main_one_beside_a_vector_loop_for_one_step() {
+        let side = |loads| {
+            let mut side = body(&[(None, 128, 32, 0), (None, 16, 16, 0), (None, 4, 0, 0)]);
+            if let Some(shape) = side.shapes.last_mut() {
+                shape.stride = None;
+            }
+            memory(side, &[(4, 0), (1, 0), (loads, 0)])
+        };
+        assert_eq!(loops(&body(&[]), &side(8)), [group(&[], &[family(2, &[0, 1])])]);
+        assert_eq!(loops(&body(&[]), &side(4)), [group(&[], &[family(0, &[1, 2])])]);
     }
 
     #[test]

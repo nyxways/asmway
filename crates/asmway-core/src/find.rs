@@ -53,18 +53,32 @@ fn compare_group(old: &Body, new: &Body, group: &LoopGroup, found: &mut Vec<Find
         return;
     }
 
-    compare(Place::Main, loop_items(old, &old_mains, true), loop_items(new, &new_mains, true), found);
+    let mut was = loop_items(old, &group.old, &old_mains, true);
+    let mut now = loop_items(new, &group.new, &new_mains, true);
+    let nests = holds_loops(old, &old_mains) && holds_loops(new, &new_mains);
+    if nests {
+        // WHY: around inner loops, most branches choose which of them runs, and come and go with how those are vectorized.
+        was.remove(&Item::Branch);
+        now.remove(&Item::Branch);
+    }
+    compare(Place::Main, was, now, found);
 
     let old_rests = rests(&group.old);
     let new_rests = rests(&group.new);
-    let mut was = loop_items(old, &old_rests, false);
-    let mut now = loop_items(new, &new_rests, false);
+    let mut was = loop_items(old, &group.old, &old_rests, false);
+    let mut now = loop_items(new, &group.new, &new_rests, false);
     // A rest loop that appeared or went away brings or takes its content with it; only its checks still matter.
     if old_rests.is_empty() || new_rests.is_empty() {
         was.retain(|item, _| matches!(item, Item::Check(_)));
         now.retain(|item, _| matches!(item, Item::Check(_)));
     }
     compare(Place::Rest, was, now, found);
+
+    if nests {
+        // The work is in the inner loops, and is compared there.
+        push(Place::Main, Change::Loops, old_loops, new_loops, found);
+        return;
+    }
 
     let old_width = widest(old, &old_mains, |shape| u32::from(shape.packed));
     let new_width = widest(new, &new_mains, |shape| u32::from(shape.packed));
@@ -74,8 +88,8 @@ fn compare_group(old: &Body, new: &Body, group: &LoopGroup, found: &mut Vec<Find
         push(Place::Main, Change::Vector, was, now, found);
     } else if turns(old, &group.old).is_none_or(|was| turns(new, &group.new) != Some(was)) {
         // A loop that became vectorized is always unrolled too, so this is only news at the same width.
-        let was = at_headers(widest(old, &old_mains, Shape::unrolled), old, &old_mains);
-        let now = at_headers(widest(new, &new_mains, Shape::unrolled), new, &new_mains);
+        let was = at_headers(unrolled(old, &group.old), old, &old_mains);
+        let now = at_headers(unrolled(new, &group.new), new, &new_mains);
         push(Place::Main, Change::Unrolled, was, now, found);
     }
     // Not when the loop became or stopped being vectorized: the finding about the width says that.
@@ -93,9 +107,43 @@ fn compare_group(old: &Body, new: &Body, group: &LoopGroup, found: &mut Vec<Find
 /// How many turns of the source loop one turn of the main loop does. Known when a scalar loop for the rest does one.
 fn turns(body: &Body, families: &[LoopFamily]) -> Option<u64> {
     let [family] = families else { return None };
+    turns_of(body, family)
+}
+
+fn turns_of(body: &Body, family: &LoopFamily) -> Option<u64> {
     let stride = body.shapes.get(family.main)?.stride?;
-    let one = family.rest.iter().filter_map(|&at| body.shapes.get(at)).find(|s| s.packed == 0 && s.copies <= 1)?;
-    (stride.checked_rem(one.stride?)? == 0).then(|| stride.checked_div(one.stride?)).flatten()
+    // WHY: a loop for the rest can itself be unrolled where that is not seen; the shortest step is one element.
+    let one = family
+        .rest
+        .iter()
+        .filter_map(|&at| body.shapes.get(at))
+        .filter(|shape| shape.packed == 0 && shape.copies <= 1)
+        .filter_map(|shape| shape.stride)
+        .min()?;
+    (stride.checked_rem(one)? == 0).then(|| stride.checked_div(one)).flatten()
+}
+
+/// The turns of the source loop in one turn of a scalar main loop, where the loop for the rest tells. That is more
+/// certain than counting the copies, which misses an element with several fields. A vector loop has no such number:
+/// what it does for a whole vector is there once.
+fn scalar_turns(body: &Body, family: &LoopFamily) -> Option<u32> {
+    let scalar = body.shapes.get(family.main).is_some_and(|shape| shape.packed == 0);
+    scalar.then(|| turns_of(body, family)).flatten().and_then(|turns| u32::try_from(turns).ok())
+}
+
+fn unrolled(body: &Body, families: &[LoopFamily]) -> u32 {
+    families
+        .iter()
+        .filter_map(|family| {
+            let shape = body.shapes.get(family.main)?;
+            Some(scalar_turns(body, family).unwrap_or_else(|| shape.unrolled()))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn holds_loops(body: &Body, loops: &[usize]) -> bool {
+    body.loops.iter().any(|one| one.parent.is_some_and(|parent| loops.contains(&parent)))
 }
 
 fn mains(families: &[LoopFamily]) -> Vec<usize> {
@@ -132,11 +180,14 @@ fn shuffles(body: &Body, loops: &[usize]) -> Tally {
     total
 }
 
-fn loop_items(body: &Body, loops: &[usize], main: bool) -> Items {
+fn loop_items(body: &Body, families: &[LoopFamily], loops: &[usize], main: bool) -> Items {
     let mut items = Items::new();
     for &at in loops {
         let Some(shape) = body.shapes.get(at) else { continue };
-        add_repeated(shape, &mut items);
+        let family = families.iter().find(|family| family.main == at);
+        let copies = family.and_then(|family| scalar_turns(body, family)).unwrap_or(shape.copies);
+        let copies = usize::try_from(copies).unwrap_or(usize::MAX).max(1);
+        add_repeated(shape, copies, &mut items);
 
         let spills = items.entry(Item::Spill).or_default();
         spills.count = spills.count.saturating_add(saturate(shape.spill_loads.len()));
@@ -146,7 +197,9 @@ fn loop_items(body: &Body, loops: &[usize], main: bool) -> Items {
         // With several entries, which exit is the ordinary one is not known.
         if main && body.loops.get(at).is_some_and(|found| found.other_entries.is_empty()) {
             let exits = items.entry(Item::EarlyExit).or_default();
-            exits.count = exits.count.saturating_add(saturate(shape.exits.len().saturating_sub(1)));
+            // Each copy of an unrolled loop has its own way out.
+            let early = shape.exits.len().saturating_sub(1).div_ceil(copies);
+            exits.count = exits.count.saturating_add(saturate(early));
             // Which of them ends the loop is not known either, so all are named.
             exits.at.extend(&shape.exits);
         }
@@ -156,13 +209,13 @@ fn loop_items(body: &Body, loops: &[usize], main: bool) -> Items {
 
 fn outside_items(shape: &Shape) -> Items {
     let mut items = Items::new();
-    add_repeated(shape, &mut items);
+    add_repeated(shape, 1, &mut items);
     items.retain(|item, _| matches!(item, Item::Check(_) | Item::Call(_)));
     items
 }
 
 /// Adds what an unrolled loop has once in each copy, counted as in one turn of the source loop.
-fn add_repeated(shape: &Shape, items: &mut Items) {
+fn add_repeated(shape: &Shape, copies: usize, items: &mut Items) {
     let mut here = Items::new();
     for check in &shape.checks {
         here.entry(Item::Check(check.kind)).or_default().at.push(check.address);
@@ -187,7 +240,6 @@ fn add_repeated(shape: &Shape, items: &mut Items) {
         here.entry(Item::Branch).or_default().at.push(address);
     }
 
-    let copies = usize::try_from(shape.copies).unwrap_or(usize::MAX).max(1);
     let passed = usize::try_from(shape.branches_passed).unwrap_or(usize::MAX);
     for (item, tally) in here {
         let branch = item == Item::Branch;
@@ -433,10 +485,48 @@ mod tests {
     }
 
     #[test]
+    fn a_scalar_loop_for_the_rest_tells_the_copies_that_were_not_seen() {
+        // 2 elements of 2 fields a turn: 16 bytes against 8 in the loop for the rest.
+        let main = Shape { stride: Some(16), branches: vec![1, 2], branches_passed: 2, ..shape() };
+        let rest = Shape { stride: Some(8), ..shape() };
+        let old = Shape { stride: Some(8), ..shape() };
+        let groups = group(vec![family(0, &[])], vec![family(0, &[1])]);
+        let found = findings(&body(vec![old], shape()), &body(vec![main, rest], shape()), &groups);
+        assert_eq!(
+            found,
+            [
+                finding(Change::Branch, Place::Main, (0, &[]), (1, &[1, 2]), Basis::Read),
+                finding(Change::Unrolled, Place::Main, (1, &[0x100]), (2, &[0x100]), Basis::Inferred),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_exit_in_each_copy_is_one_early_exit() {
+        let old = Shape { exits: vec![1, 2], ..shape() };
+        let new = Shape { exits: vec![1, 2, 3, 4, 5], copies: 4, ..shape() };
+        let found = findings(&body(vec![old], shape()), &body(vec![new], shape()), &single());
+        assert_eq!(found, [finding(Change::Unrolled, Place::Main, (1, &[0x100]), (4, &[0x100]), Basis::Inferred)]);
+    }
+
+    #[test]
     fn a_vectorized_loop_is_not_also_unrolled() {
         let new = Shape { packed: 32, copies: 4, ..shape() };
         let found = findings(&body(vec![shape()], shape()), &body(vec![new], shape()), &single());
         assert_eq!(found, [finding(Change::Vector, Place::Main, (0, &[0x100]), (32, &[0x100]), Basis::Read)]);
+    }
+
+    #[test]
+    fn the_width_of_an_outer_loop_is_no_news() {
+        let nest = |packed| {
+            let branches = vec![1; usize::from(packed / 16)];
+            let branches_passed = u32::from(packed / 16);
+            let mut body = body(vec![Shape { packed, branches, branches_passed, ..shape() }, shape()], shape());
+            body.loops[1].parent = Some(0);
+            body
+        };
+        assert_eq!(findings(&nest(32), &nest(0), &single()), []);
+        assert_eq!(findings(&nest(32), &body(vec![shape()], shape()), &single()).len(), 2);
     }
 
     #[test]
