@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use asmway_core::diff;
+use asmway_core::model::Arch;
 use asmway_core::run::cache::{Caches, Level};
 use asmway_core::run::profile::Samples;
 use asmway_core::run::trace::Moment;
@@ -111,6 +112,9 @@ pub(crate) fn cache(args: &[String]) -> Result<String, String> {
         return Err("asmway cache needs a program and a function".to_owned());
     };
     let Build { image, .. } = open(path)?;
+    if image.arch != Arch::X86_64 {
+        return Err(format!("{path}: asmway cache runs x86-64 programs only"));
+    }
     let function = function(&image, name)?;
     let module = file_name(Path::new(path));
     let offset = function.address.wrapping_sub(image.base);
