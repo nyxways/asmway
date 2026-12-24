@@ -6,7 +6,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::model::{Body, CheckKind, Class, Lines, Loop, LoopFamily, LoopGroup, Shape};
+use crate::model::{Body, CheckKind, Class, Lines, Loop, LoopFamily, LoopGroup, RegSet, Shape};
 use crate::{names, reasons};
 
 /// Added to the score of two loops whose inner loops look like one loop. It is more than any two loops can score by
@@ -294,6 +294,34 @@ fn same_per_copy(a: &Shape, b: &Shape) -> bool {
     of(a).into_iter().zip(of(b)).all(|(x, y)| x.saturating_mul(theirs) == y.saturating_mul(ours))
 }
 
+/// Whether the loop stores at a place that a byte or two it has loaded choose, as a count for each value does. Vector
+/// code has no such store, so a loop with vectors leaves no work of this sort over.
+fn scatters(body: &Body, id: usize) -> bool {
+    let blocks = body.loops.get(id).map(|l| l.blocks.as_slice()).unwrap_or_default();
+    blocks.iter().any(|&block| {
+        let mut loaded = RegSet::default();
+        body.cfg.insns_of(block).iter().any(|insn| {
+            let facts = &insn.facts;
+            if facts.mem.is_some_and(|m| m.write && m.index.is_some_and(|index| loaded.has(index))) {
+                return true;
+            }
+            loaded = if facts.mem.is_some_and(|m| m.read && !m.write && m.size <= 2) {
+                loaded.union(facts.writes)
+            } else {
+                RegSet(loaded.0 & !facts.writes.0)
+            };
+            false
+        })
+    })
+}
+
+/// Whether the two loops get as far in a turn and do the same there.
+fn same_turn(a: &Shape, b: &Shape) -> bool {
+    a.stride.is_some()
+        && (a.stride, a.packed, a.loads, a.stores) == (b.stride, b.packed, b.loads, b.stores)
+        && work_classes(a) == work_classes(b)
+}
+
 /// For each loop of `siblings`, the positions in `siblings` of the loops that control gets to next.
 fn neighbours(body: &Body, parent: Option<usize>, siblings: &[usize]) -> Vec<BTreeSet<usize>> {
     let mut owner = BTreeMap::new();
@@ -469,6 +497,21 @@ fn families(body: &Body, lines: &Lines) -> Vec<Family> {
     };
     let walks_and_stores =
         |nest: &[&Shape]| nest.iter().any(|s| usize::try_from(s.stores).is_ok_and(|all| all > s.fixed_stores.len()));
+    // A loop without inner loops that is like one inside the nest beside it is a turn of that one, done outside the
+    // nest: neither of the two is left over from the other.
+    let turn_of = |flat: usize, around: usize| {
+        inside(flat).is_empty() && inside(around).iter().any(|&id| same_turn(shape(flat), shape(id)))
+    };
+    // A loop on its own level does not end a nest that has no such exit by one of its own.
+    let leaves = |small: usize, big: usize| {
+        !inside(big).is_empty()
+            && inside(small).is_empty()
+            && shape(small).early_exits() > 0
+            && shape(big).early_exits() == 0
+    };
+    let scattered = |small: usize, big: usize| {
+        scatters(body, small) && !scatters(body, big) && nest(big).iter().all(|s| s.shuffles.is_empty())
+    };
     // What is left over reaches memory and works as its main loop does, also in a loop inside it: it has elements to
     // store when the main loop has, none when that has none, and no work of a kind that is new.
     let left_over = |small: usize, big: usize| {
@@ -477,6 +520,10 @@ fn families(body: &Body, lines: &Lines) -> Vec<Family> {
             whole.packed == 0 && ((idle(&nest(small)) && moves(whole)) || (idle(&nest(big)) && moves(shape(small))));
         serves(shape(small), whole)
             && !apart
+            && !turn_of(small, big)
+            && !turn_of(big, small)
+            && !leaves(small, big)
+            && !scattered(small, big)
             && walks_and_stores(&nest(small)) == walks_and_stores(&nest(big))
             && !on_its_own(&nest(small), &nest(big))
             && inside(small).iter().all(|&id| {
@@ -840,7 +887,7 @@ fn level(old: &Side, new: &Side, olds: &[usize], news: &[usize]) -> Vec<Group> {
     }
     join_split(&mut groups, &mut in_new, &b, news, |g| (&mut g.new, &g.old), &a, olds);
     join_split(&mut groups, &mut in_old, &a, olds, |g| (&mut g.old, &g.new), &b, news);
-    if let Some((i, j)) = lone_nests(&a, &b, &in_old, &in_new)
+    if let Some((i, j)) = lone(&a, &b, &in_old, &in_new)
         && let (Some(&x), Some(&y)) = (olds.get(i), news.get(j))
         && let (Some(p), Some(q)) = (in_old.get_mut(i), in_new.get_mut(j))
     {
@@ -857,27 +904,33 @@ fn level(old: &Side, new: &Side, olds: &[usize], news: &[usize]) -> Vec<Group> {
     groups
 }
 
-/// The one loop nest of each side that has no partner, when both stand between the same groups.
+/// The one loop of each side that has no partner, when both stand between the same groups.
 ///
 /// What a nest does is in its inner loops, and the little that its outer loop does itself can have nothing in common
-/// with the other build, for one when the two loops of the nest changed places.
-fn lone_nests(
+/// with the other build, for one when the two loops of the nest changed places. A loop without inner loops can lose all
+/// of its kinds of work to a function that it calls, or get one that it did not have.
+fn lone(
     old: &[&Family],
     new: &[&Family],
     in_old: &[Option<usize>],
     in_new: &[Option<usize>],
 ) -> Option<(usize, usize)> {
-    let lone = |in_group: &[Option<usize>]| {
+    let only = |in_group: &[Option<usize>]| {
         let mut free = in_group.iter().enumerate().filter(|(_, group)| group.is_none()).map(|(at, _)| at);
         match (free.next(), free.next()) {
             (Some(at), None) => Some(at),
             _ => None,
         }
     };
-    let (i, j) = (lone(in_old)?, lone(in_new)?);
+    let (i, j) = (only(in_old)?, only(in_new)?);
     let before = |in_group: &[Option<usize>], at: usize| in_group.iter().take(at).copied().collect::<BTreeSet<_>>();
-    let (a, b) = (old.get(i)?.nest?, new.get(j)?.nest?);
-    (a == b && before(in_old, i) == before(in_new, j)).then_some((i, j))
+    let (a, b) = (old.get(i)?, new.get(j)?);
+    let same_memory = match (a.nest, b.nest) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => (a.loads, a.stores) == (b.loads, b.stores),
+        _ => false,
+    };
+    (same_memory && before(in_old, i) == before(in_new, j)).then_some((i, j))
 }
 
 /// A group's list of the side that gets a family, and its list of the other side.
@@ -932,7 +985,7 @@ fn join_split(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Block, Cfg, Facts, Flow, Frame, Insn, LineRange};
+    use crate::model::{Block, Cfg, Facts, Flow, Frame, Insn, LineRange, Mem, Reg};
 
     /// Parent, stride, packed, and the number of multiplies.
     type Spec = (Option<usize>, u64, u8, u32);
@@ -1402,5 +1455,56 @@ mod tests {
             .collect();
         seen.sort_unstable();
         assert_eq!(seen, [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_loop_like_one_inside_the_nest_beside_it_is_no_rest_of_the_nest() {
+        let side = body(&[(None, 24, 0, 0), (Some(0), 12, 0, 0), (None, 12, 0, 0)]);
+        let side = memory(side, &[(1, 1), (3, 2), (3, 2)]);
+        assert_eq!(
+            loops(&body(&[]), &side),
+            [group(&[], &[family(0, &[])]), group(&[], &[family(1, &[])]), group(&[], &[family(2, &[])])]
+        );
+    }
+
+    #[test]
+    fn a_loop_that_leaves_early_is_no_rest_of_a_nest_that_does_not() {
+        let side = body(&[(None, 16, 0, 0), (Some(0), 4, 0, 0), (None, 8, 0, 0)]);
+        let mut side = memory(side, &[(1, 1), (1, 1), (1, 1)]);
+        side.shapes[2].early_passed = 1;
+        assert_eq!(
+            loops(&body(&[]), &side),
+            [group(&[], &[family(0, &[])]), group(&[], &[family(1, &[])]), group(&[], &[family(2, &[])])]
+        );
+    }
+
+    #[test]
+    fn a_count_for_each_byte_is_no_rest_of_a_vector_loop() {
+        let mut side = memory(body(&[(None, 8, 0, 0), (None, 128, 32, 0)]), &[(2, 1), (4, 1)]);
+        assert_eq!(loops(&body(&[]), &side), [group(&[], &[family(1, &[0])])]);
+        let mem =
+            |index, size, write| Some(Mem { base: Some(Reg(0)), index, scale: 4, disp: 0, size, read: true, write });
+        let mut load = Facts { mem: mem(None, 1, false), ..Facts::nothing(Class::Move) };
+        load.writes.add(Reg(1));
+        let count = Facts { mem: mem(Some(Reg(1)), 4, true), ..Facts::nothing(Class::IntAdd) };
+        side.cfg.insns = [load, count].map(|facts| Insn { address: 0, len: 1, flow: Flow::Next, facts }).to_vec();
+        side.cfg.blocks[1].end = 2;
+        assert_eq!(loops(&body(&[]), &side), two());
+    }
+
+    #[test]
+    fn the_one_loop_left_on_each_side_is_paired_if_it_uses_memory_as_the_other_does() {
+        let mut old = memory(body(&[(None, 4, 0, 8), (None, 4, 0, 2)]), &[(1, 1), (1, 1)]);
+        let mut new = memory(body(&[(None, 4, 0, 8), (None, 4, 0, 0)]), &[(1, 1), (1, 1)]);
+        new.shapes[1].classes = BTreeMap::from([(Class::Logic, 1)]);
+        assert_eq!(
+            loops(&old, &new),
+            [group(&[family(0, &[])], &[family(0, &[])]), group(&[family(1, &[])], &[family(1, &[])])]
+        );
+        old.shapes[1].stores = 0;
+        assert_eq!(
+            loops(&old, &new),
+            [group(&[family(0, &[])], &[family(0, &[])]), group(&[], &[family(1, &[])]), group(&[family(1, &[])], &[]),]
+        );
     }
 }
