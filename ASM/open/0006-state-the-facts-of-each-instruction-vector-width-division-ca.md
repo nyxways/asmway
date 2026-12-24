@@ -4,7 +4,6 @@ priority: 1
 kind: feature
 area: analysis
 parent: #ASM-2
-waits-on: #ASM-3
 ---
 
 ## Why
