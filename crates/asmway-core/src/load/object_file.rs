@@ -20,11 +20,14 @@ const ZERO_LIMIT: usize = 64 << 20;
 /// AArch64 code reaches 128 MiB with a branch, so what is from outside follows the sections closely.
 const A64_GAP: u64 = 0x10_0000;
 
-/// The global offset table that is made for AArch64: one slot for each address that code reads through one.
+/// The global offset table that is made for AArch64: one slot for each address that code reads through one, and a
+/// descriptor for each thread local that code reaches through TLSDESC.
 struct Got {
     address: u64,
     /// Where the slot of an address is.
     slots: BTreeMap<u64, u64>,
+    /// Where the descriptor of a thread local is.
+    descriptors: BTreeMap<u64, u64>,
     bytes: Vec<u8>,
 }
 
@@ -34,6 +37,17 @@ impl Got {
             let slot = self.address.wrapping_add(self.bytes.len() as u64);
             self.bytes.extend(value.to_le_bytes());
             slot
+        })
+    }
+
+    /// Two words on a multiple of 16: one page holds both. Code loads the resolver from the first and calls it, so the
+    /// name of the variable must not be there, or the call would be taken to go to the variable. It is at the second.
+    fn descriptor(&mut self, value: u64) -> u64 {
+        *self.descriptors.entry(value).or_insert_with(|| {
+            self.bytes.resize(self.bytes.len().next_multiple_of(16), 0);
+            let descriptor = self.address.wrapping_add(self.bytes.len() as u64);
+            self.bytes.resize(self.bytes.len() + 16, 0);
+            descriptor
         })
     }
 }
@@ -53,6 +67,12 @@ enum Fix {
     GotPage,
     /// The load of that slot.
     GotLow,
+    /// `adrp` of the page of a TLS descriptor.
+    DescriptorPage,
+    /// The load of the resolver from it.
+    DescriptorLoad,
+    /// The `add` that makes the argument of the resolver.
+    DescriptorAdd,
     /// The low 12 bits of the offset of the symbol in its section, as `Low`. Windows reaches thread locals this way.
     SectionLow { scale: Option<u32> },
     /// The 12 bits above those, in an `add` that shifts them.
@@ -149,7 +169,7 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
     }
 
     // Past everything else, so that the sections stay the first segments, in the order of the file.
-    let mut got = Got { address: outside, slots: BTreeMap::new(), bytes: Vec::new() };
+    let mut got = Got { address: outside, slots: BTreeMap::new(), descriptors: BTreeMap::new(), bytes: Vec::new() };
     // Any number of headers can name the same relocations.
     let mut relocations_left = file.len();
     for section in object.sections() {
@@ -186,14 +206,30 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
                 continue;
             };
             let mut value = target.wrapping_add_signed(relocation.addend());
-            if matches!(fix, Fix::GotPage | Fix::GotLow) {
-                value = got.slot(value);
-                if let Entry::Vacant(slot) = names.entry(value)
-                    && let Some(name) = symbol.as_ref().and_then(|symbol| symbol.name_bytes().ok())
-                    && !name.is_empty()
-                {
-                    slot.insert(super::name(name, &mut names_left)?);
+            // Where the name of the symbol goes, when the code does not reach the symbol itself.
+            let named = match fix {
+                Fix::GotPage | Fix::GotLow => {
+                    value = got.slot(value);
+                    Some(value)
                 }
+                Fix::DescriptorPage | Fix::DescriptorLoad => {
+                    value = got.descriptor(value);
+                    None
+                }
+                Fix::DescriptorAdd => {
+                    value = got.descriptor(value).wrapping_add(8);
+                    Some(value)
+                }
+                _ => None,
+            };
+            // With an addend it is a place inside of what the symbol names.
+            if let Some(named) = named
+                && relocation.addend() == 0
+                && let Entry::Vacant(slot) = names.entry(named)
+                && let Some(name) = symbol.as_ref().and_then(|symbol| symbol.name_bytes().ok())
+                && !name.is_empty()
+            {
+                slot.insert(super::name(name, &mut names_left)?);
             }
             apply_a64(segment, offset, fix, value, relocation.has_implicit_addend());
         }
@@ -275,8 +311,14 @@ fn a64_fix(flags: RelocationFlags) -> Option<Fix> {
             elf::R_AARCH64_LDST32_ABS_LO12_NC => Fix::Low { scale: Some(2) },
             elf::R_AARCH64_LDST64_ABS_LO12_NC => Fix::Low { scale: Some(3) },
             elf::R_AARCH64_LDST128_ABS_LO12_NC => Fix::Low { scale: Some(4) },
-            elf::R_AARCH64_ADR_GOT_PAGE => Fix::GotPage,
-            elf::R_AARCH64_LD64_GOT_LO12_NC => Fix::GotLow,
+            // The slot of a thread local in the initial-exec model holds its offset from the thread pointer.
+            elf::R_AARCH64_ADR_GOT_PAGE | elf::R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21 => Fix::GotPage,
+            elf::R_AARCH64_LD64_GOT_LO12_NC | elf::R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC => Fix::GotLow,
+            elf::R_AARCH64_TLSDESC_ADR_PAGE21 => Fix::DescriptorPage,
+            elf::R_AARCH64_TLSDESC_LD64_LO12 => Fix::DescriptorLoad,
+            elf::R_AARCH64_TLSDESC_ADD_LO12 => Fix::DescriptorAdd,
+            // The local-exec ones (TLSLE) are left: they hold an offset from the thread pointer, which only the linker
+            // of the whole program knows, and no address that a name could be at.
             _ => return None,
         },
         RelocationFlags::Coff { typ } => match typ {
@@ -324,7 +366,7 @@ fn fixed(word: u32, fix: Fix, value: u64, place: u64, implicit: bool) -> Option<
             let count = distance >> 2;
             (distance % 4 == 0 && fits(count, bits)).then_some(word & !mask | ((count as u32) << at) & mask)
         }
-        Fix::Adr | Fix::Page | Fix::GotPage => {
+        Fix::Adr | Fix::Page | Fix::GotPage | Fix::DescriptorPage => {
             let addend = if implicit { adr_immediate(word) } else { 0 };
             let target = value.wrapping_add_signed(addend);
             let distance = if matches!(fix, Fix::Adr) {
@@ -335,10 +377,11 @@ fn fixed(word: u32, fix: Fix, value: u64, place: u64, implicit: bool) -> Option<
             let bits = distance as u32;
             fits(distance, 21).then_some(word & !0x60ff_ffe0 | (bits & 3) << 29 | ((bits >> 2) & 0x7_ffff) << 5)
         }
-        Fix::Low { .. } | Fix::SectionLow { .. } | Fix::GotLow => {
+        Fix::Low { .. } | Fix::SectionLow { .. } | Fix::GotLow | Fix::DescriptorLoad | Fix::DescriptorAdd => {
             let scale = match fix {
                 Fix::Low { scale: Some(scale) } | Fix::SectionLow { scale: Some(scale) } => scale,
-                Fix::GotLow => 3,
+                Fix::GotLow | Fix::DescriptorLoad => 3,
+                Fix::DescriptorAdd => 0,
                 // A vector register of 16 bytes has the size bits of a byte and one more bit.
                 _ => (word >> 30) + if word & 0x0480_0000 == 0x0480_0000 { 4 } else { 0 },
             };
@@ -546,6 +589,67 @@ mod tests {
         let code = words(&[0x9407_c000, 0x9000_0f88, 0xb940_1500, 0x9100_4109, 0xd65f_03c0]);
         assert_eq!(image.read(0x1_0000, 20), Some(&code[..]));
         assert_eq!(names(&image), [(0x1_0000, "kernel"), (0x20_0000, "helper"), (0x20_0010, "counter")]);
+    }
+
+    #[test]
+    fn thread_locals_of_an_aarch64_elf_object() {
+        // TLSDESC of b: adrp x0; ldr x1, [x0]; add x0, x0, #0; blr x1. TLSIE of ext: adrp x8; ldr x8, [x8].
+        // TLSLE of a: add x8, x9, #0, lsl #12; add x8, x8, #0. ret
+        let code = words(&[
+            0x9000_0000,
+            0xf940_0001,
+            0x9100_0000,
+            0xd63f_0020,
+            0x9000_0008,
+            0xf940_0108,
+            0x9140_0128,
+            0x9100_0108,
+            0xd65f_03c0,
+        ]);
+        // STT_TLS is 6. `a` is in .tdata, `b` in .tbss, `ext` is from outside.
+        let (symtab, strtab) =
+            symbols(&[("kernel", 0x12, 1, 0, 36), ("a", 0x16, 2, 0, 4), ("b", 0x16, 3, 4, 4), ("ext", 0x16, 0, 0, 0)]);
+        let text = rela(&[
+            (0, 562, 3, 0),
+            (4, 563, 3, 0),
+            (8, 564, 3, 0),
+            (12, 569, 3, 0),
+            (16, 541, 4, 0),
+            (20, 542, 4, 0),
+            (24, 549, 2, 0),
+            (28, 551, 2, 0),
+        ]);
+        let section = |name, kind, flags, data, link, info| Section { name, kind, flags, address: 0, data, link, info };
+        let bytes = file(
+            1,
+            183,
+            0,
+            &[
+                section(".text", PROGBITS, 6, code, 0, 0),
+                section(".tdata", PROGBITS, 0x403, vec![0; 4], 0, 0),
+                // SHT_NOBITS
+                section(".tbss", 8, 0x403, vec![0; 8], 0, 0),
+                section(".rela.text", RELA, 0, text, 5, 1),
+                section(".symtab", SYMTAB, 0, symtab, 6, 1),
+                section(".strtab", STRTAB, 0, strtab, 0, 0),
+            ],
+        );
+        let image = load(&bytes).unwrap();
+        let code = words(&[
+            0x9000_0f80,
+            0xf940_0801,
+            0x9100_6000,
+            0xd63f_0020,
+            0x9000_0f88,
+            0xf940_1108,
+            0x9140_0128,
+            0x9100_0108,
+            0xd65f_03c0,
+        ]);
+        assert_eq!(image.read(0x1_0000, 36), Some(&code[..]));
+        // Nothing at .tdata and .tbss, and nothing where the resolver of `b` is loaded from, at 0x200010.
+        let expected = [(0x1_0000, "kernel"), (0x20_0000, "ext"), (0x20_0018, "b"), (0x20_0020, "ext")];
+        assert_eq!(names(&image), expected);
     }
 
     /// Makes `counter`, the last symbol of `coff`, a symbol at `offset` in the code section.
