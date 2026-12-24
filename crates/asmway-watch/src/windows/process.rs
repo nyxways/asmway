@@ -1,1 +1,387 @@
 //! Processes and handles.
+
+use std::ffi::{OsStr, OsString};
+use std::iter::repeat_n;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, RawHandle};
+use std::ptr::{null, null_mut};
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INVALID_PARAMETER, GENERIC_WRITE, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+};
+use windows_sys::Win32::System::SystemInformation::GetSystemCpuSetInformation;
+use windows_sys::Win32::System::Threading::{
+    ABOVE_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED, CreateProcessW, GetCurrentProcess, GetProcessAffinityMask, INFINITE,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, SetProcessAffinityMask, TerminateProcess,
+    WaitForSingleObject,
+};
+use windows_sys::core::BOOL;
+
+use crate::{Program, WatchError};
+
+// WHY: declared here because windows-sys has them only behind its feature `Win32_System_WindowsProgramming`, which this
+// crate does not turn on.
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryProcessCycleTime(process: HANDLE, cycles: *mut u64) -> BOOL;
+    fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> BOOL;
+}
+
+/// The error of the system call that has just failed.
+pub(super) fn failed(what: &'static str) -> WatchError {
+    // SAFETY: reads the last error of this thread and has no preconditions.
+    WatchError::Failed(what, unsafe { GetLastError() })
+}
+
+/// An open handle, closed on drop.
+pub(super) struct Handle(HANDLE);
+
+impl Handle {
+    /// Takes what a call has just opened. `None` for both ways in which a call says that it opened nothing.
+    pub(super) fn new(raw: HANDLE) -> Option<Self> {
+        (!raw.is_null() && raw != INVALID_HANDLE_VALUE).then(|| Self(raw))
+    }
+
+    pub(super) fn raw(&self) -> HANDLE {
+        self.0
+    }
+
+    /// The cycles that a thread has run. Needs the right to query it.
+    pub(super) fn thread_cycles(&self) -> Option<u64> {
+        let mut cycles = 0;
+        // SAFETY: the handle is open while `self` lives, and `cycles` is a valid place for the answer.
+        (unsafe { QueryThreadCycleTime(self.0, &mut cycles) } != 0).then_some(cycles)
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: `self` owns the handle, so nothing uses it after this.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// A started program. It is killed, if it still runs, when this is dropped or when our process ends.
+pub(super) struct Process {
+    handle: Handle,
+    main_thread: Handle,
+    _job: Handle,
+}
+
+impl Process {
+    /// Starts the program suspended. Its standard output goes to NUL, so that it does not mix with ours.
+    pub(super) fn start(program: &Program) -> Result<Self, WatchError> {
+        const START: &str = "start the program";
+        let mut line = command_line(program.path.as_os_str(), &program.args)
+            .ok_or(WatchError::Failed(START, ERROR_INVALID_PARAMETER))?;
+        let job = job()?;
+        let nul = nul()?;
+        let input = inheritable(std::io::stdin().as_raw_handle());
+        let error = inheritable(std::io::stderr().as_raw_handle());
+        let raw = |handle: &Option<Handle>| handle.as_ref().map_or(null_mut(), Handle::raw);
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            dwFlags: STARTF_USESTDHANDLES,
+            hStdInput: raw(&input),
+            hStdOutput: nul.raw(),
+            hStdError: raw(&error),
+            ..STARTUPINFOW::default()
+        };
+        let mut started = PROCESS_INFORMATION::default();
+        // SAFETY: the command line is writable and ends in 0, the startup data and the handles in it live through the
+        // call, and every null argument is documented as optional.
+        let created = unsafe {
+            CreateProcessW(
+                null(),
+                line.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                // A machine with other work would otherwise let the program wait, and every stop of it too.
+                CREATE_SUSPENDED | ABOVE_NORMAL_PRIORITY_CLASS,
+                null(),
+                null(),
+                &startup,
+                &mut started,
+            )
+        };
+        if created == 0 {
+            return Err(failed(START));
+        }
+        let (Some(handle), Some(main_thread)) = (Handle::new(started.hProcess), Handle::new(started.hThread)) else {
+            return Err(failed(START));
+        };
+        // SAFETY: both handles are open.
+        if unsafe { AssignProcessToJobObject(job.raw(), handle.raw()) } == 0 {
+            let error = failed(START);
+            // SAFETY: the handle is open. The process has not run and nothing else would end it.
+            unsafe { TerminateProcess(handle.raw(), 1) };
+            return Err(error);
+        }
+        use_fastest_cores(&handle);
+        Ok(Self { handle, main_thread, _job: job })
+    }
+
+    pub(super) fn raw(&self) -> HANDLE {
+        self.handle.raw()
+    }
+
+    pub(super) fn resume(&self) -> Result<(), WatchError> {
+        // SAFETY: the handle of the main thread is open and may resume it.
+        if unsafe { ResumeThread(self.main_thread.raw()) } == u32::MAX {
+            return Err(failed("start the program"));
+        }
+        Ok(())
+    }
+
+    /// Waits until the program ends.
+    pub(super) fn wait(&self) -> Result<(), WatchError> {
+        // SAFETY: the handle is open.
+        if unsafe { WaitForSingleObject(self.handle.raw(), INFINITE) } != WAIT_OBJECT_0 {
+            return Err(failed("wait for the program"));
+        }
+        Ok(())
+    }
+
+    /// The cycles of all threads of the program, ended ones too.
+    pub(super) fn cycles(&self) -> Result<u64, WatchError> {
+        let mut cycles = 0;
+        // SAFETY: the handle is open, and `cycles` is a valid place for the answer.
+        if unsafe { QueryProcessCycleTime(self.handle.raw(), &mut cycles) } == 0 {
+            return Err(failed("count the cycles of the program"));
+        }
+        Ok(cycles)
+    }
+}
+
+fn job() -> Result<Handle, WatchError> {
+    const WHAT: &str = "create a job for the program";
+    // SAFETY: a job without name and security attributes; its handle is not inherited, so it closes when we end.
+    let job = Handle::new(unsafe { CreateJobObjectW(null(), null()) }).ok_or_else(|| failed(WHAT))?;
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: the structure and the size are those of the named information class.
+    let set = unsafe {
+        SetInformationJobObject(
+            job.raw(),
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if set == 0 {
+        return Err(failed(WHAT));
+    }
+    Ok(job)
+}
+
+/// The null device, inheritable.
+fn nul() -> Result<Handle, WatchError> {
+    let name = [u16::from(b'N'), u16::from(b'U'), u16::from(b'L'), 0];
+    let inherit = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    };
+    // SAFETY: the name ends in 0, and it and the attributes live through the call.
+    let raw = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &inherit,
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    Handle::new(raw).ok_or_else(|| failed("open NUL"))
+}
+
+/// A copy that a child inherits; our own standard handles need not be inheritable. `None` when there is no handle.
+fn inheritable(handle: RawHandle) -> Option<Handle> {
+    // WHY: INVALID_HANDLE_VALUE is also the pseudo handle of the current process, which would be copied.
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut copy = null_mut();
+    // SAFETY: returns a constant pseudo handle.
+    let this = unsafe { GetCurrentProcess() };
+    // SAFETY: a handle that is not open makes the call fail; `copy` is a valid place for the answer.
+    let copied = unsafe { DuplicateHandle(this, handle, this, &mut copy, 0, 1, DUPLICATE_SAME_ACCESS) };
+    if copied == 0 { None } else { Handle::new(copy) }
+}
+
+/// The command line from which `CommandLineToArgvW` and the C runtime read back these arguments, ending in 0.
+/// `None` when no command line can say them.
+fn command_line(program: &OsStr, args: &[OsString]) -> Option<Vec<u16>> {
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    const SPACE: u16 = b' ' as u16;
+    // WHY: the first word is read by other rules: all between the quotes is taken as it is, backslashes too.
+    let mut line = vec![QUOTE];
+    line.extend(program.encode_wide());
+    if line.iter().skip(1).any(|&unit| unit == QUOTE) {
+        return None;
+    }
+    line.push(QUOTE);
+    for arg in args {
+        line.push(SPACE);
+        let units: Vec<u16> = arg.encode_wide().collect();
+        // Tab, line feed, vertical tab, space, quote.
+        let quoted = units.is_empty() || units.iter().any(|unit| matches!(unit, 0x09..=0x0b | 0x20 | 0x22));
+        if !quoted {
+            line.extend(units);
+            continue;
+        }
+        line.push(QUOTE);
+        // Backslashes are literal, except in a run before a quote, where two stand for one.
+        let mut backslashes = 0;
+        for unit in units {
+            if unit == BACKSLASH {
+                backslashes += 1;
+            } else {
+                if unit == QUOTE {
+                    line.extend(repeat_n(BACKSLASH, backslashes + 1));
+                }
+                backslashes = 0;
+            }
+            line.push(unit);
+        }
+        line.extend(repeat_n(BACKSLASH, backslashes));
+        line.push(QUOTE);
+    }
+    if line.contains(&0) {
+        return None;
+    }
+    line.push(0);
+    Some(line)
+}
+
+/// Keeps the program on the fastest kind of core, where there is more than one kind, so that runs compare. Left as it
+/// is when the system does not say or does not allow it.
+fn use_fastest_cores(process: &Handle) {
+    let mut length = 0;
+    // SAFETY: without a buffer the call only gives the length that is needed.
+    unsafe { GetSystemCpuSetInformation(null_mut(), 0, &mut length, process.raw(), 0) };
+    // Words, for the alignment of the records.
+    let mut buffer = vec![0u64; (length as usize).div_ceil(8)];
+    let size = (buffer.len() * 8) as u32;
+    // SAFETY: the buffer is aligned for the records and has `size` bytes.
+    let got = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), size, &mut length, process.raw(), 0) };
+    if got == 0 {
+        return;
+    }
+    let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).take(length as usize).collect();
+    let Some(fastest) = fastest_mask(&bytes) else {
+        return;
+    };
+    let (mut allowed, mut system) = (0, 0);
+    // SAFETY: the handle is open, and both are valid places for the answers.
+    let known = unsafe { GetProcessAffinityMask(process.raw(), &mut allowed, &mut system) };
+    if known != 0 && fastest & allowed != 0 {
+        // SAFETY: the handle is open, and the mask is a part of what the process may use.
+        unsafe { SetProcessAffinityMask(process.raw(), fastest & allowed) };
+    }
+}
+
+/// The processors of the highest efficiency class in what `GetSystemCpuSetInformation` wrote. `None` when all are of
+/// one class, or when there are processor groups, which one mask cannot name.
+fn fastest_mask(mut records: &[u8]) -> Option<usize> {
+    let (mut lowest, mut highest, mut mask) = (u8::MAX, 0, 0usize);
+    while let Some(&size) = records.first_chunk::<4>() {
+        let size = u32::from_le_bytes(size) as usize;
+        let Some((record, rest)) = records.split_at_checked(size).filter(|_| size >= 20) else {
+            break;
+        };
+        records = rest;
+        // Type 0 is a CPU set: group at 12, processor in the group at 14, efficiency class at 18.
+        if record.get(4..8) != Some([0; 4].as_slice()) {
+            continue;
+        }
+        let (Some(group), Some(&processor), Some(&class)) = (record.get(12..14), record.get(14), record.get(18)) else {
+            continue;
+        };
+        if group != [0; 2].as_slice() {
+            return None;
+        }
+        let bit = 1usize.checked_shl(u32::from(processor))?;
+        lowest = lowest.min(class);
+        if mask == 0 || class > highest {
+            highest = class;
+            mask = bit;
+        } else if class == highest {
+            mask |= bit;
+        }
+    }
+    (lowest < highest).then_some(mask)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::windows::ffi::OsStringExt;
+
+    use super::*;
+
+    fn line(args: &[&str]) -> Option<String> {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let mut units = command_line(OsStr::new(r"c:\a b\x.exe"), &args)?;
+        assert_eq!(units.pop(), Some(0));
+        String::from_utf16(&units).ok()
+    }
+
+    #[test]
+    fn arguments_are_quoted_for_argv() {
+        let args = ["plain", "two words", "", r#"say "hi""#, r"c:\dir\", r"c:\my dir\", r#"a\"b"#];
+        let expected = r#""c:\a b\x.exe" plain "two words" "" "say \"hi\"" c:\dir\ "c:\my dir\\" "a\\\"b""#;
+        assert_eq!(line(&args).as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn what_no_command_line_can_say_is_refused() {
+        assert_eq!(line(&["a\0b"]), None);
+        assert_eq!(command_line(OsStr::new("a\"b"), &[]), None);
+        // A lone surrogate is passed through.
+        let odd = OsString::from_wide(&[0xd800]);
+        assert!(command_line(OsStr::new("x"), &[odd]).is_some_and(|units| units.contains(&0xd800)));
+    }
+
+    fn record(group: u16, processor: u8, class: u8) -> Vec<u8> {
+        let mut record = vec![0; 32];
+        let fields = [(0, 32), (14, processor), (18, class)];
+        for (at, value) in fields {
+            if let Some(byte) = record.get_mut(at) {
+                *byte = value;
+            }
+        }
+        if let Some(bytes) = record.get_mut(12..14) {
+            bytes.copy_from_slice(&group.to_le_bytes());
+        }
+        record
+    }
+
+    #[test]
+    fn the_highest_class_is_chosen() {
+        let mixed = [record(0, 0, 1), record(0, 1, 1), record(0, 2, 0), record(0, 3, 0)].concat();
+        assert_eq!(fastest_mask(&mixed), Some(0b0011));
+        let later = [record(0, 0, 0), record(0, 5, 2)].concat();
+        assert_eq!(fastest_mask(&later), Some(0b10_0000));
+    }
+
+    #[test]
+    fn one_class_groups_and_damage_leave_the_mask_alone() {
+        assert_eq!(fastest_mask(&[record(0, 0, 1), record(0, 1, 1)].concat()), None);
+        assert_eq!(fastest_mask(&[record(0, 0, 1), record(1, 0, 0)].concat()), None);
+        assert_eq!(fastest_mask(&[record(0, 0, 1), record(0, 200, 0)].concat()), None);
+        assert_eq!(fastest_mask(&[]), None);
+        assert_eq!(fastest_mask(&[0; 32]), None);
+        assert_eq!(fastest_mask(&[255; 9]), None);
+    }
+}
