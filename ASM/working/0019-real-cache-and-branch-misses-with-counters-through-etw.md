@@ -4,6 +4,8 @@ priority: 4
 kind: feature
 area: run
 parent: #ASM-14
+owner: Ore U
+branch: fix/first-core
 ---
 
 ## Why
