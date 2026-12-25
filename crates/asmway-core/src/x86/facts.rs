@@ -12,7 +12,8 @@ const CALL_WRITES: RegSet = RegSet(0x0f07);
 /// The same for vector registers: xmm0 to xmm5.
 const CALL_VECTOR_WRITES: VecSet = VecSet(0x3f);
 
-pub(super) fn facts(insn: &Instruction) -> Facts {
+/// `factory` is kept from one instruction to the next, as each new one costs an allocation.
+pub(super) fn facts(insn: &Instruction, factory: &mut InstructionInfoFactory) -> Facts {
     let clears = clears_itself(insn);
     let class = if clears { Class::Move } else { class(insn) };
     let mut facts = Facts {
@@ -37,9 +38,7 @@ pub(super) fn facts(insn: &Instruction) -> Facts {
     }
 
     // WHY: implicit operands (div, push, rep, cl, partial writes) are many, and a list of them kept here would go
-    // wrong without a sign. iced's tables cost an allocation for each instruction, as this signature has no place to
-    // keep a factory.
-    let mut factory = InstructionInfoFactory::new();
+    // wrong without a sign.
     let info = factory.info_options(insn, InstructionInfoOptions::NO_MEMORY_USAGE);
     for used in info.used_registers() {
         let register = used.register();
@@ -1260,7 +1259,7 @@ mod tests {
     use crate::model::Step;
 
     fn decoded(bytes: &[u8]) -> Facts {
-        facts(&Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE).decode())
+        facts(&Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE).decode(), &mut InstructionInfoFactory::new())
     }
 
     fn one(build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Facts {

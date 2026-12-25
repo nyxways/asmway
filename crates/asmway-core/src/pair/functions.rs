@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::mem::discriminant;
 
-use crate::model::{Flow, Function, FunctionPair, Image, Mem, PairedBy};
-use crate::{isa, names};
+use crate::model::{Function, FunctionPair, Image, Mem, PairedBy};
+use crate::{isa, names, parallel};
 
 /// Shorter functions are alike by chance.
 const MIN_INSNS: usize = 6;
@@ -13,18 +14,18 @@ pub fn functions(old: &Image, new: &Image) -> Vec<FunctionPair> {
     // For each function of `new`, its partner in `old`.
     let mut partners: Vec<Option<(usize, PairedBy)>> = vec![None; new.functions.len()];
     let mut taken = vec![false; old.functions.len()];
-    let old_names = group(old.functions.iter().enumerate(), name_key);
-    for (key, news) in group(new.functions.iter().enumerate(), name_key) {
+    let old_names = group((0..old.functions.len()).collect(), |o| name_key(old.functions.get(o)?));
+    for (key, news) in group((0..new.functions.len()).collect(), |n| name_key(new.functions.get(n)?)) {
         for (&o, &n) in old_names.get(&key).into_iter().flatten().zip(&news) {
             set(&mut partners, &mut taken, (o, n), PairedBy::Name);
         }
     }
 
-    let old_left = old.functions.iter().enumerate().filter(|&(o, _)| taken.get(o) == Some(&false));
-    let new_left = new.functions.iter().enumerate().filter(|&(n, _)| partners.get(n) == Some(&None));
+    let old_left = (0..old.functions.len()).filter(|&o| taken.get(o) == Some(&false)).collect();
+    let new_left = (0..new.functions.len()).filter(|&n| partners.get(n) == Some(&None)).collect();
     // Both maps are built before any pair is added, so what was unique stays so.
-    let new_code = group(new_left, |f| code_key(new, f));
-    let old_code = group(old_left, |f| code_key(old, f));
+    let new_code = group(new_left, |n| code_key(new, new.functions.get(n)?));
+    let old_code = group(old_left, |o| code_key(old, old.functions.get(o)?));
     for (code, news) in new_code {
         if let ([n], Some([o])) = (news.as_slice(), old_code.get(&code).map(Vec::as_slice)) {
             set(&mut partners, &mut taken, (*o, *n), PairedBy::Code);
@@ -56,14 +57,15 @@ fn set(partners: &mut [Option<(usize, PairedBy)>], taken: &mut [bool], (o, n): (
 }
 
 /// The functions that have a key, by key, each list in address order.
-fn group<'a>(
-    functions: impl Iterator<Item = (usize, &'a Function)>,
-    key: impl Fn(&Function) -> Option<String>,
-) -> BTreeMap<String, Vec<usize>> {
-    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (at, function) in functions {
-        if let Some(key) = key(function) {
-            groups.entry(key).or_default().push(at);
+fn group<K: Eq + Hash + Send>(
+    functions: Vec<usize>,
+    key: impl Fn(usize) -> Option<K> + Sync,
+) -> HashMap<K, Vec<usize>> {
+    let keys = parallel::map(functions.len(), |at| functions.get(at).and_then(|&function| key(function)));
+    let mut groups: HashMap<K, Vec<usize>> = HashMap::new();
+    for (function, key) in functions.into_iter().zip(keys) {
+        if let Some(key) = key {
+            groups.entry(key).or_default().push(function);
         }
     }
     groups
@@ -73,32 +75,20 @@ fn name_key(function: &Function) -> Option<String> {
     function.name.as_deref().map(names::key)
 }
 
-/// The instructions without what moves when code or data moves: addresses and branch targets.
-fn code_key(image: &Image, function: &Function) -> Option<String> {
+/// Of the instructions without what moves when code or data moves: addresses and branch targets. Two functions with
+/// different code have the same key by a chance of one in 2^64.
+fn code_key(image: &Image, function: &Function) -> Option<u64> {
     let insns = isa::decode(image, function);
     if insns.len() < MIN_INSNS {
         return None;
     }
-    let mut key = String::new();
+    let mut hasher = DefaultHasher::new();
     for insn in insns {
         let mut facts = insn.facts;
         facts.mem = facts.mem.map(|m| if m.base.is_none() { Mem { disp: 0, ..m } } else { m });
-        let flow = match insn.flow {
-            Flow::Next => "next",
-            Flow::Jump(_) => "jump",
-            Flow::Branch(_) => "branch",
-            Flow::Switch(_) => "switch",
-            Flow::TailCall(_) => "tail call",
-            Flow::TailBranch(_) => "tail branch",
-            Flow::Call(_) => "call",
-            Flow::LastCall(_) => "last call",
-            Flow::Return => "return",
-            Flow::Stop => "stop",
-        };
-        // Writing to a String cannot fail.
-        let _ = write!(key, "{} {flow} {facts:?};", insn.len);
+        (insn.len, discriminant(&insn.flow), facts).hash(&mut hasher);
     }
-    Some(key)
+    Some(hasher.finish())
 }
 
 #[cfg(test)]

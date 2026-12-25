@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpKind, Register};
 
 use super::facts::facts;
 use crate::model::{Class, Flow, Function, Image, Insn, Reg, RegSet};
@@ -35,6 +35,7 @@ pub fn decode(image: &Image, function: &Function) -> Vec<Insn> {
             jumps: BTreeMap::new(),
             tables: BTreeSet::new(),
             limits: &limits,
+            factory: InstructionInfoFactory::new(),
         };
         walk.follow(round < MAX_ROUNDS);
         // A table is found when not all code is known yet. What it leads to can add a way to its jump.
@@ -71,6 +72,7 @@ enum Mark {
 }
 
 struct Walk<'a> {
+    factory: InstructionInfoFactory,
     image: &'a Image,
     code: &'a [u8],
     start: u64,
@@ -165,7 +167,7 @@ impl Walk<'_> {
             rest.fill(Mark::Inside);
 
             let flow = self.flow(&instruction, next);
-            let mut facts = facts(&instruction);
+            let mut facts = facts(&instruction, &mut self.factory);
             if instruction.is_invalid() {
                 facts.class = Class::Other;
             }

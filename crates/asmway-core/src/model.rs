@@ -94,7 +94,7 @@ impl Reg {
     pub const SP: Self = Self(4);
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct RegSet(pub u64);
 
 impl RegSet {
@@ -114,7 +114,7 @@ impl RegSet {
 }
 
 /// Vector registers by number: xmm0, ymm0 and zmm0 are all 0.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct VecSet(pub u32);
 
 impl VecSet {
@@ -195,7 +195,7 @@ pub enum Class {
     Other,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Facts {
     pub class: Class,
     /// Bytes that a packed vector instruction works on at a time: 16, 32 or 64. 0 for a scalar one, also in a
@@ -245,7 +245,7 @@ impl Facts {
 }
 
 /// The one memory operand of an instruction. A push, a pop, `lea` and a prefetch have none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Mem {
     pub base: Option<Reg>,
     pub index: Option<Reg>,
@@ -258,7 +258,7 @@ pub struct Mem {
     pub write: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FrameAddress {
     /// rsp or rbp.
     pub base: Reg,
@@ -268,7 +268,7 @@ pub struct FrameAddress {
 
 /// `to = base + index * scale + disp`, of the values before the instruction. A part that is `None` is 0, so a copy has only
 /// a base, a constant only `disp`, and a shift by a constant only an index. That 32-bit arithmetic wraps is not said.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Sum {
     /// Never the stack pointer.
     pub to: Reg,

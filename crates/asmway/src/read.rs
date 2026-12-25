@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::thread;
 
 use asmway_core::model::{Evidence, Image};
 use asmway_core::show::Detail;
@@ -17,7 +18,12 @@ const SHOWN: usize = 20;
 pub(crate) fn diff(args: &[String]) -> Result<Answer, String> {
     let args = parse(args, &["--all", "--json"], &["--function", "--old-remarks", "--new-remarks"])?;
     let [old, new] = args.plain.as_slice() else { return Err("asmway diff needs two files".to_owned()) };
-    let (old, new) = (open(old)?, open(new)?);
+    let (old, new) = thread::scope(|scope| {
+        let old = scope.spawn(|| open(old));
+        let new = open(new);
+        (old.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)), new)
+    });
+    let (old, new) = (old?, new?);
     let mut diffs = stages::diff((&old.image, &old.lines), (&new.image, &new.lines));
     if let Some(text) = args.value("--function") {
         let named = |name: &Option<String>| name.as_ref().is_some_and(|n| names::display(n).contains(text));

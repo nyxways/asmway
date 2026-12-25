@@ -13,6 +13,7 @@ pub mod loops;
 pub mod model;
 pub mod names;
 pub mod pair;
+mod parallel;
 pub mod passes;
 pub mod rank;
 pub mod reasons;

@@ -1,7 +1,7 @@
 //! The stages in a row.
 
 use crate::model::{Body, Function, FunctionDiff, Image, Lines};
-use crate::{cfg, find, isa, loops, pair, shape, stack};
+use crate::{cfg, find, isa, loops, pair, parallel, shape, stack};
 
 #[must_use]
 pub fn body(image: &Image, function: &Function) -> Body {
@@ -15,23 +15,24 @@ pub fn body(image: &Image, function: &Function) -> Body {
 /// One entry for each function of either side. Without lines, the versions of one source loop are loops of their own.
 #[must_use]
 pub fn diff((old, old_lines): (&Image, &Lines), (new, new_lines): (&Image, &Lines)) -> Vec<FunctionDiff> {
-    pair::functions(old, new)
+    let pairs = pair::functions(old, new);
+    let findings = parallel::map(pairs.len(), |at| {
+        let pair = pairs.get(at)?;
+        let (o, n) = (old.functions.get(pair.old?)?, new.functions.get(pair.new?)?);
+        let (o, n) = (body(old, o), body(new, n));
+        Some(find::findings(&o, &n, &pair::loops(&o, old_lines, &n, new_lines)))
+    });
+    pairs
         .into_iter()
-        .map(|pair| {
+        .zip(findings)
+        .map(|(pair, findings)| {
             let old_function = pair.old.and_then(|i| old.functions.get(i));
             let new_function = pair.new.and_then(|i| new.functions.get(i));
-            let findings = match (old_function, new_function) {
-                (Some(o), Some(n)) => {
-                    let (o, n) = (body(old, o), body(new, n));
-                    find::findings(&o, &n, &pair::loops(&o, old_lines, &n, new_lines))
-                }
-                _ => Vec::new(),
-            };
             FunctionDiff {
                 pair,
                 old_name: old_function.and_then(|f| f.name.clone()),
                 new_name: new_function.and_then(|f| f.name.clone()),
-                findings,
+                findings: findings.unwrap_or_default(),
                 reasons: Vec::new(),
             }
         })
