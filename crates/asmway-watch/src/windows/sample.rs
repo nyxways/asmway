@@ -7,33 +7,42 @@ use std::os::windows::ffi::OsStringExt;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HANDLE, HMODULE, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext};
+use windows_sys::Win32::Foundation::{HANDLE, HMODULE, STILL_ACTIVE, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64, GetThreadContext, ReadProcessMemory,
+};
 use windows_sys::Win32::System::ProcessStatus::{
     EnumProcessModulesEx, GetModuleFileNameExW, GetModuleInformation, LIST_MODULES_ALL, MODULEINFO,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentThread, GetThreadId, INFINITE,
-    ResumeThread, SetThreadPriority, SetWaitableTimer, SuspendThread, THREAD_GET_CONTEXT, THREAD_PRIORITY_HIGHEST,
-    THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, TIMER_ALL_ACCESS, WaitForMultipleObjects,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentThread, GetExitCodeThread, GetThreadId,
+    INFINITE, ResumeThread, SetThreadPriority, SetWaitableTimer, SuspendThread, THREAD_GET_CONTEXT,
+    THREAD_PRIORITY_HIGHEST, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, TIMER_ALL_ACCESS,
+    WaitForMultipleObjects,
 };
 
 use super::etw::Counting;
 use super::process::{Handle, Process, failed};
-use crate::{Counter, Module, Program, Sampled, WatchError};
+use crate::{Counter, Module, Program, Sampled, Seen, Stopped, WatchError};
 
 /// A thread that ran for less than one part in this many of the time since the last tick counts as waiting. Being
 /// stopped costs a thread some cycles itself, so every waiting thread would otherwise look as if it ran.
 const RAN: u64 = 20;
 
-/// How often the threads are listed at least.
+/// How often the threads that have ended are dropped at least.
 const THREADS_EVERY: Duration = Duration::from_millis(50);
 const MODULES_EVERY: Duration = Duration::from_millis(250);
 /// How soon the modules may be listed again for an address that is in none of them.
 const MODULES_URGENT: Duration = Duration::from_millis(20);
 
+/// How much of a stack is copied at most. Compilers and other deep recursions go past 256 KB.
+const STACK: usize = 1 << 20;
+const PAGE: u64 = 4096;
+
 struct Thread {
     handle: Handle,
+    /// Where its stack ends, above everything on it. 0: not known.
+    stack_end: u64,
     /// What it had run when it was last looked at.
     cycles: u64,
 }
@@ -41,6 +50,28 @@ struct Thread {
 // WHY: GetThreadContext needs the structure on a multiple of 16, which its declaration does not say.
 #[repr(C, align(16))]
 struct Context(CONTEXT);
+
+/// What is read of a stopped thread. Made once, so that nothing is allocated while a thread is stopped.
+struct Reading {
+    context: Context,
+    stack: Vec<u8>,
+    /// How much of `stack` was read.
+    copied: usize,
+}
+
+impl Reading {
+    fn stopped(&self) -> Stopped<'_> {
+        let c = &self.context.0;
+        Stopped {
+            address: c.Rip,
+            registers: [
+                c.Rax, c.Rcx, c.Rdx, c.Rbx, c.Rsp, c.Rbp, c.Rsi, c.Rdi, c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14,
+                c.R15,
+            ],
+            stack: self.stack.get(..self.copied).unwrap_or_default(),
+        }
+    }
+}
 
 /// When a list is to be taken again: often at the start, when the program loads and starts things, then less often.
 struct Due {
@@ -67,26 +98,32 @@ impl Due {
     }
 }
 
-pub(crate) fn sample(program: &Program, interval: Duration) -> Result<Sampled, WatchError> {
-    watch(&Process::start(program)?, interval)
+pub(crate) fn sample(
+    program: &Program,
+    interval: Duration,
+    seen: &mut dyn FnMut(Seen<'_>),
+) -> Result<Sampled, WatchError> {
+    watch(&Process::start(program)?, interval, seen)
 }
 
 pub(crate) fn sample_counted(
     program: &Program,
     interval: Duration,
+    seen: &mut dyn FnMut(Seen<'_>),
 ) -> Result<(Sampled, Result<Vec<Counter>, WatchError>), WatchError> {
     let process = Process::start(program)?;
     let counting = Counting::start(process.id(), process.main_thread_id());
-    let sampled = watch(&process, interval)?;
+    let sampled = watch(&process, interval, seen)?;
     Ok((sampled, counting.and_then(Counting::finish)))
 }
 
 /// Lets the started program run, and samples it until it ends.
-fn watch(process: &Process, interval: Duration) -> Result<Sampled, WatchError> {
+fn watch(process: &Process, interval: Duration, seen: &mut dyn FnMut(Seen<'_>)) -> Result<Sampled, WatchError> {
     let timer = timer()?;
     // SAFETY: all of CONTEXT is integers, and unions and arrays of integers, so zero is a value of it.
-    let mut context = Context(unsafe { std::mem::zeroed() });
-    let mut threads = BTreeMap::new();
+    let context = Context(unsafe { std::mem::zeroed() });
+    let mut reading = Reading { context, stack: vec![0; STACK], copied: 0 };
+    let mut threads = Threads::default();
     let mut modules = BTreeMap::new();
     let mut hits = Vec::new();
     let mut threads_due = Due::new(THREADS_EVERY);
@@ -95,29 +132,37 @@ fn watch(process: &Process, interval: Duration) -> Result<Sampled, WatchError> {
     let mut random = 0x9e37_79b9_7f4a_7c15;
     // SAFETY: the handle of the calling thread is always there. A failure only means more waiting.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    // SAFETY: every x86-64 processor has the instruction.
+    let started = (Instant::now(), unsafe { _rdtsc() });
     process.resume()?;
     while !ended_before_tick(process, &timer, due_time(interval, &mut random))? {
         let now = Instant::now();
         if threads_due.take(now, false) {
-            list_threads(process.raw(), &mut threads);
+            threads.clear_ended(process.raw());
         }
+        threads.add_new(process.raw());
         // The system counts the cycles of threads with the same clock.
         // SAFETY: every x86-64 processor has the instruction.
         let clock = unsafe { _rdtsc() };
         let since = clock.saturating_sub(std::mem::replace(&mut last, clock));
         let mut unknown = false;
-        for thread in threads.values_mut() {
-            if let Some(address) = stop(thread, since, &mut context) {
-                unknown |= !covered(&modules, address);
-                hits.push(address);
+        for thread in threads.open.values_mut() {
+            if stop(process.raw(), thread, since, &mut reading) {
+                let stopped = reading.stopped();
+                unknown |= !covered(&modules, stopped.address);
+                hits.push(stopped.address);
+                seen(Seen::Stopped(stopped));
             }
         }
         // While the program still runs: once it has ended its modules cannot be listed.
         if modules_due.take(now, unknown) {
-            add_modules(process.raw(), &mut modules);
+            add_modules(process.raw(), &mut modules, seen);
         }
     }
-    Ok(Sampled { modules: modules.into_values().collect(), hits })
+    // SAFETY: as above.
+    let clock = unsafe { _rdtsc() }.saturating_sub(started.1).max(1);
+    let time = started.0.elapsed().mul_f64(process.cycles()? as f64 / clock as f64);
+    Ok(Sampled { modules: modules.into_values().collect(), hits, time })
 }
 
 fn timer() -> Result<Handle, WatchError> {
@@ -169,54 +214,131 @@ unsafe extern "system" {
         flags: u32,
         next: *mut HANDLE,
     ) -> i32;
+    fn NtQueryInformationThread(
+        thread: HANDLE,
+        class: i32,
+        into: *mut BasicInformation,
+        size: u32,
+        written: *mut u32,
+    ) -> i32;
 }
 
-/// Opens the new threads of the process and drops those that are gone.
-fn list_threads(process: HANDLE, threads: &mut BTreeMap<u32, Thread>) {
-    let rights = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION;
-    let mut before = std::mem::take(threads);
-    let mut last = null_mut();
-    loop {
-        let mut next = null_mut();
-        // SAFETY: the process is open, `last` is null or a thread that `threads` keeps open, and `next` is a valid place
-        // for a handle.
-        if unsafe { NtGetNextThread(process, last, rights, 0, 0, &mut next) } < 0 {
-            return;
+/// `THREAD_BASIC_INFORMATION`, which windows-sys does not have either.
+#[repr(C)]
+#[derive(Default)]
+struct BasicInformation {
+    status: i32,
+    environment: u64,
+    client: [u64; 2],
+    affinity: u64,
+    priorities: [i32; 2],
+}
+
+/// Where the stack of the thread ends. 0 when the system does not say.
+fn stack_end(process: HANDLE, thread: HANDLE) -> u64 {
+    let mut basic = BasicInformation::default();
+    let size = size_of::<BasicInformation>() as u32;
+    // SAFETY: the handle may query the thread, and class 0 writes this structure.
+    if unsafe { NtQueryInformationThread(thread, 0, &mut basic, size, null_mut()) } < 0 || basic.environment == 0 {
+        return 0;
+    }
+    let mut end = [0; 8];
+    // `NT_TIB::StackBase`, the second pointer of the block.
+    if read(process, basic.environment + 8, &mut end) == end.len() { u64::from_le_bytes(end) } else { 0 }
+}
+
+/// Copies memory of the process, and gives how much could be read.
+fn read(process: HANDLE, address: u64, into: &mut [u8]) -> usize {
+    let mut copied = 0;
+    // SAFETY: `into` has the length that is given. What cannot be read makes the call fail.
+    unsafe { ReadProcessMemory(process, address as *const _, into.as_mut_ptr().cast(), into.len(), &mut copied) };
+    copied.min(into.len())
+}
+
+/// The threads of the process, by their id.
+#[derive(Default)]
+struct Threads {
+    open: BTreeMap<u32, Thread>,
+    /// The one that the system lists last. New ones come after it.
+    last: Option<u32>,
+}
+
+impl Threads {
+    /// Opens the threads that were started since the last call. It asks the system once when there are none, so it can be
+    /// done at every tick, and a thread that lives shortly is seen.
+    fn add_new(&mut self, process: HANDLE) {
+        let rights = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION;
+        loop {
+            let last = self.last.and_then(|id| self.open.get(&id)).map_or(null_mut(), |thread| thread.handle.raw());
+            let mut next = null_mut();
+            // SAFETY: the process is open, `last` is null or a thread that `self` keeps open, and `next` is a valid
+            // place for a handle.
+            if unsafe { NtGetNextThread(process, last, rights, 0, 0, &mut next) } < 0 {
+                return;
+            }
+            let Some(handle) = Handle::new(next) else { return };
+            // SAFETY: the handle is open.
+            let id = unsafe { GetThreadId(next) };
+            self.last = Some(id);
+            // One that is known already keeps its cycles; the new handle is where the search goes on.
+            if let Some(known) = self.open.get_mut(&id) {
+                known.handle = handle;
+            } else {
+                self.open.insert(id, Thread { handle, cycles: 0, stack_end: stack_end(process, next) });
+            }
         }
-        let Some(handle) = Handle::new(next) else { return };
-        last = next;
-        // SAFETY: the handle is open.
-        let id = unsafe { GetThreadId(next) };
-        // The new handle is kept, not the old one, as it is where the search goes on.
-        let cycles = before.remove(&id).map_or(0, |known| known.cycles);
-        if threads.insert(id, Thread { handle, cycles }).is_some() {
-            return;
+    }
+
+    /// Closes the threads that have ended.
+    fn clear_ended(&mut self, process: HANDLE) {
+        // The system lists an ended thread as long as a handle to it is open.
+        self.open.retain(|_, thread| {
+            let mut code = 0;
+            // SAFETY: the handle is open and may query the thread, and `code` is a valid place for the answer.
+            unsafe { GetExitCodeThread(thread.handle.raw(), &mut code) != 0 && code == STILL_ACTIVE as u32 }
+        });
+        let mut before = std::mem::take(self);
+        self.add_new(process);
+        for (id, thread) in &mut self.open {
+            thread.cycles = before.open.remove(id).map_or(0, |known| known.cycles);
         }
     }
 }
 
-/// Where the thread is, if it ran since the last tick.
-fn stop(thread: &mut Thread, since: u64, context: &mut Context) -> Option<u64> {
-    let (address, cycles) = position(&thread.handle, context)?;
-    let ran = cycles.saturating_sub(std::mem::replace(&mut thread.cycles, cycles));
-    (ran.saturating_mul(RAN) >= since).then_some(address)
-}
-
-/// Stops the thread, reads its instruction pointer and the cycles it has run, and lets it go on. While a thread runs,
-/// the system does not count its cycles, so they are only right while it is stopped. Nothing here may allocate or lock: the thread is
-/// to be stopped as shortly as can be.
-fn position(thread: &Handle, context: &mut Context) -> Option<(u64, u64)> {
+/// Reads the thread, if it ran since the last tick. A thread is stopped, read and let go. While it runs, the system does
+/// not count its cycles, so they are only right while it is stopped. Nothing here may allocate or lock: the thread is to
+/// be stopped as shortly as can be.
+fn stop(process: HANDLE, thread: &mut Thread, since: u64, reading: &mut Reading) -> bool {
+    let handle = &thread.handle;
     // SAFETY: the handle is open with the right to suspend and resume.
-    if unsafe { SuspendThread(thread.raw()) } == u32::MAX {
-        return None;
+    if unsafe { SuspendThread(handle.raw()) } == u32::MAX {
+        return false;
     }
-    context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
+    let context = &mut reading.context.0;
+    context.ContextFlags = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
     // SAFETY: the context is aligned and ours alone, and the handle may read it.
-    let read = unsafe { GetThreadContext(thread.raw(), &mut context.0) };
-    let cycles = thread.thread_cycles();
-    // SAFETY: undoes the suspension above, whether or not the read worked.
-    unsafe { ResumeThread(thread.raw()) };
-    if read == 0 { None } else { Some((context.0.Rip, cycles?)) }
+    let cycles = if unsafe { GetThreadContext(handle.raw(), context) } == 0 { None } else { handle.thread_cycles() };
+    let ran = cycles.is_some_and(|cycles| {
+        let ran = cycles.saturating_sub(std::mem::replace(&mut thread.cycles, cycles));
+        ran.saturating_mul(RAN) >= since
+    });
+    reading.copied = 0;
+    if ran {
+        let size = stack_size(context.Rsp, thread.stack_end);
+        if let Some(into) = reading.stack.get_mut(..size) {
+            reading.copied = read(process, context.Rsp, into);
+        }
+    }
+    // SAFETY: undoes the suspension above, whether or not the reads worked.
+    unsafe { ResumeThread(handle.raw()) };
+    ran
+}
+
+/// How much to copy from the stack pointer on. A pointer that is not in the stack of the thread, as in a fiber, is good
+/// for the rest of its page only.
+fn stack_size(pointer: u64, end: u64) -> usize {
+    let left = end.checked_sub(pointer).filter(|&left| left < 1 << 32).unwrap_or(PAGE - pointer % PAGE);
+    usize::try_from(left).unwrap_or(STACK).min(STACK)
 }
 
 fn covered(modules: &BTreeMap<u64, Module>, address: u64) -> bool {
@@ -224,7 +346,7 @@ fn covered(modules: &BTreeMap<u64, Module>, address: u64) -> bool {
 }
 
 /// Adds the modules that are loaded now. Those from before stay, also when they are unloaded by now.
-fn add_modules(process: HANDLE, modules: &mut BTreeMap<u64, Module>) {
+fn add_modules(process: HANDLE, modules: &mut BTreeMap<u64, Module>, seen: &mut dyn FnMut(Seen<'_>)) {
     let mut handles: Vec<HMODULE> = vec![null_mut(); 1024];
     // Again with more room when there are more, a few times only, as the program can load on.
     for _ in 0..3 {
@@ -258,7 +380,9 @@ fn add_modules(process: HANDLE, modules: &mut BTreeMap<u64, Module>) {
         // SAFETY: the buffer has the length that is given.
         let length = unsafe { GetModuleFileNameExW(process, module, name.as_mut_ptr(), name.len() as u32) };
         if let Some(path) = name.get(..length as usize).filter(|path| !path.is_empty()) {
-            modules.insert(base, Module { path: OsString::from_wide(path).into(), base, size });
+            let module = Module { path: OsString::from_wide(path).into(), base, size };
+            seen(Seen::Module(&module));
+            modules.insert(base, module);
         }
     }
 }
@@ -309,16 +433,24 @@ mod tests {
     }
 
     #[test]
+    fn the_stack_is_copied_up_to_its_end() {
+        assert_eq!(stack_size(0x1_0000, 0x1_0100), 0x100);
+        assert_eq!(stack_size(0x1_0000, 0x100_0000), STACK);
+        assert_eq!(stack_size(0x1_0ff0, 0), 0x10);
+        assert_eq!(stack_size(0x1_0ff0, u64::MAX), 0x10);
+    }
+
+    #[test]
     fn a_missing_program_is_not_started() {
         let program = Program { path: "no-such-program-asmway.exe".into(), args: Vec::new() };
-        let sampled = sample(&program, Duration::from_millis(1));
+        let sampled = sample(&program, Duration::from_millis(1), &mut |_| {});
         assert_eq!(sampled, Err(WatchError::Failed("start the program", 2)));
     }
 
     #[test]
     fn counting_with_or_without_the_right_still_samples_the_program() {
         let program = Program { path: "cmd.exe".into(), args: vec!["/c".into(), "exit".into()] };
-        let counted = sample_counted(&program, Duration::from_millis(1)).map(|(_, counters)| counters);
+        let counted = sample_counted(&program, Duration::from_millis(1), &mut |_| {}).map(|(_, counters)| counters);
         assert!(matches!(
             counted,
             Ok(Ok(_) | Err(WatchError::NotAllowed | WatchError::NoCounters | WatchError::Failed(..)))

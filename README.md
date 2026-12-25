@@ -76,11 +76,44 @@ asmway passes kernel -- llc -O3 -mcpu=x86-64-v3 -filetype=obj -o target/kernel.o
 
 The next three run a program, on Windows; `cache` needs x86-64. `app.exe` stands for yours; arguments go after `--`.
 
-Where the time of a run goes:
+Where the time of a run goes, and who called the functions that took it:
 
 ```sh
 asmway profile app.exe -- input.bin
 ```
+
+```text
+measured: 2,673 samples, 3,790 ms of processor time
+   self    total
+ 95.9 %   95.9 %  p::hash
+    46 % of it called from p::Segment::open
+    19 % of it called from p::Segment::inlined
+    16 % of it called from p::store
+   95.9 %  loop at 0x140001e90: x8, 8 bytes a turn
+With what they call:
+ 44.4 %  p::Segment::open
+ 12.9 %  p::by_map
+```
+
+`total` is the time of a function with all that it calls. Inlined functions are found with debug information.
+
+Which functions got slower, between two builds or two inputs. Use 5 runs or more:
+
+```sh
+asmway profile old/app.exe --runs 10 --save old.json -- input.bin
+asmway profile new/app.exe --runs 10 --save new.json -- input.bin
+asmway profile old.json new.json
+```
+
+```text
+measured: 266 -> 288 ms of processor time, +8.2 % (+7.2 to +8.7 %)
+In the functions themselves:
++21.3 ms  91.8 -> 92.2 %  p::hash
+With what they call:
++21.4 ms  42.3 -> 46.6 %  p::Segment::open
+```
+
+The files are JSON, with the times of each run in microseconds.
 
 `--counters` adds estimated cache misses and branch mispredictions for each function and loop, where the account may profile the system and the machine counts them. A hit lands some instructions after the one that missed (skid).
 
@@ -104,7 +137,7 @@ asmway cache app.exe kernel -- input.bin
 
 | Code | Meaning |
 |---:|---|
-| 0 | done; `diff` found nothing |
-| 1 | `diff` has findings |
+| 0 | done; `diff` found nothing; `profile` of two files found nothing slower |
+| 1 | `diff` has findings; `profile` of two files found something slower |
 | 2 | the command failed |
-| 3 | `diff` found nothing, but most functions of a build have no name to compare by |
+| 3 | `diff` found nothing, but most functions of a build have no name to compare by; `profile` of two files has too few runs |

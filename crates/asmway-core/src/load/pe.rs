@@ -49,6 +49,23 @@ pub(super) fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError
     Ok(image)
 }
 
+/// The memory of a PE file for x86-64 loaded at 0, and its exception directory: start, end and unwind data of each part
+/// of a function.
+pub(crate) fn unwind_data(file: &[u8]) -> Option<(Vec<Segment>, Vec<[u32; 3]>)> {
+    let parsed = PeFile64::parse(file).ok().filter(|parsed| parsed.architecture() == Architecture::X86_64)?;
+    let image = Image { segments: segments(&parsed, file, 0).ok()?, ..Image::default() };
+    let (rva, size) = parsed.data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION)?.address_range();
+    let table = image.read(rva.into(), size as usize)?;
+    let mut entries: Vec<[u32; 3]> = table
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .filter_map(|entry| Some([u32_at(entry, 0)?, u32_at(entry, 4)?, u32_at(entry, 8)?]))
+        .collect();
+    entries.sort_unstable();
+    Some((image.segments, entries))
+}
+
 fn segments(parsed: &PeFile64, file: &[u8], base: u64) -> Result<Vec<Segment>, LoadError> {
     let mut segments = Vec::new();
     let mut total = 0_u64;

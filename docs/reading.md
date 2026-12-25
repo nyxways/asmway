@@ -4,7 +4,8 @@
 
 | Question | Command |
 |---|---|
-| Which function takes the time? | `profile` |
+| Which function takes the time, and who calls it? | `profile` |
+| Which function got slower? | `profile --save` of both, then `profile old.json new.json` |
 | Where does a run miss the cache or mispredict? | `profile --counters` |
 | What did my change do to the code? | `diff` |
 | What does the loop look like now? | `show`, then `show --full` |

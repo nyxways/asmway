@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use crate::model::Image;
 use crate::run::cycles::grouped;
-use crate::run::profile::{FEW, Samples, listing, percent, total};
+use crate::run::profile::{Columns, FEW, Samples, listing, percent, total};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
@@ -37,10 +37,33 @@ pub fn text(image: &Image, counted: &[Counted], limit: usize) -> String {
     out
 }
 
+struct Estimates {
+    total: u128,
+    interval: u128,
+}
+
+impl Estimates {
+    fn of(&self, count: u128) -> String {
+        format!("about {}", grouped(count.saturating_mul(self.interval)))
+    }
+}
+
+impl Columns for Estimates {
+    fn function(&self, count: u128, _name: &str) -> String {
+        self.part(count)
+    }
+
+    fn part(&self, count: u128) -> String {
+        // No estimate is longer than that of all hits.
+        let width = self.of(self.total).len();
+        format!("{}  {:>width$}", percent(count, self.total), self.of(count))
+    }
+}
+
 fn one(out: &mut String, image: &Image, counter: &Counted, limit: usize) {
     let interval = u128::from(counter.interval);
-    let estimate = |count: u128| format!("about {}", grouped(count.saturating_mul(interval)));
     let total = total(&counter.hits);
+    let estimates = Estimates { total, interval };
     let events = match counter.event {
         Event::CacheMisses => "cache misses",
         Event::BranchMispredictions => "branch mispredictions",
@@ -49,7 +72,7 @@ fn one(out: &mut String, image: &Image, counter: &Counted, limit: usize) {
     let _ = writeln!(
         out,
         "measured: {} {events} ({} hit{s}, one in {})",
-        estimate(total),
+        estimates.of(total),
         grouped(total),
         grouped(interval)
     );
@@ -60,11 +83,7 @@ fn one(out: &mut String, image: &Image, counter: &Counted, limit: usize) {
     if total < FEW {
         out.push_str("Too few hits to compare.\n");
     }
-    // No estimate is longer than that of all hits.
-    let width = estimate(total).len();
-    listing(out, image, &counter.hits, limit, &|count| {
-        format!("{}  {:>width$}", percent(count, total), estimate(count))
-    });
+    listing(out, image, &counter.hits, limit, &estimates);
 }
 
 #[cfg(test)]

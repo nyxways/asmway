@@ -1,7 +1,7 @@
 //! Whether one build takes fewer cycles than another.
 
 /// With fewer runs of a side, resampling them shows too little of the noise.
-const FEWEST_RUNS: usize = 5;
+pub(super) const FEWEST_RUNS: usize = 5;
 const ROUNDS: usize = 2000;
 const SEED: u64 = 0x5EED;
 
@@ -20,16 +20,26 @@ pub struct Comparison {
 /// The range is from minus to plus infinity when a side has fewer than 5 runs or the old median is 0.
 #[must_use]
 pub fn compare(old: &[u64], new: &[u64]) -> Option<Comparison> {
+    let old_median = median(&mut old.to_vec())?;
+    let new_median = median(&mut new.to_vec())?;
+    let unknown = Comparison { old: old_median, new: new_median, low: f64::NEG_INFINITY, high: f64::INFINITY };
+    if old_median == 0 {
+        return Some(unknown);
+    }
+    let (low, high) = range(old, new, 0.05, change).unwrap_or((unknown.low, unknown.high));
+    Some(Comparison { low, high, ..unknown })
+}
+
+/// The range of the change of the median, which is outside of it with the chance `outside`. `change` takes the old and
+/// the new median. `None` when a side has too few runs.
+pub(super) fn range(old: &[u64], new: &[u64], outside: f64, change: fn(u64, u64) -> f64) -> Option<(f64, f64)> {
+    if old.len() < FEWEST_RUNS || new.len() < FEWEST_RUNS {
+        return None;
+    }
     // Sorted, so that the result does not depend on the order of the runs.
     let (mut old, mut new) = (old.to_vec(), new.to_vec());
     old.sort_unstable();
     new.sort_unstable();
-    let old_median = median(&mut old.clone())?;
-    let new_median = median(&mut new.clone())?;
-    let unknown = Comparison { old: old_median, new: new_median, low: f64::NEG_INFINITY, high: f64::INFINITY };
-    if old.len() < FEWEST_RUNS || new.len() < FEWEST_RUNS || old_median == 0 {
-        return Some(unknown);
-    }
     // Percentile bootstrap: Efron and Tibshirani, An Introduction to the Bootstrap, 1993, chapter 13.
     let mut state = SEED;
     let (mut old_drawn, mut new_drawn) = (Vec::with_capacity(old.len()), Vec::with_capacity(new.len()));
@@ -40,12 +50,12 @@ pub fn compare(old: &[u64], new: &[u64]) -> Option<Comparison> {
         changes.push(change(median(&mut old_drawn)?, median(&mut new_drawn)?));
     }
     changes.sort_unstable_by(f64::total_cmp);
-    let tail = ROUNDS / 40;
-    let point = change(old_median, new_median);
+    let tail = (ROUNDS as f64 * outside / 2.0) as usize;
+    let point = change(median(&mut old)?, median(&mut new)?);
     // The range takes in the measured change, so that the two never point in different directions.
     let low = changes.get(tail)?.min(point);
     let high = changes.get(ROUNDS - 1 - tail)?.max(point);
-    Some(Comparison { low, high, ..unknown })
+    Some((low, high))
 }
 
 /// One or two lines. Says that there is no difference to be seen when zero is in the range.
@@ -88,7 +98,7 @@ fn change(old: u64, new: u64) -> f64 {
 }
 
 /// Reorders the values.
-fn median(values: &mut [u64]) -> Option<u64> {
+pub(super) fn median(values: &mut [u64]) -> Option<u64> {
     let middle = values.len() / 2;
     if middle >= values.len() {
         return None;

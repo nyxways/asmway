@@ -7,7 +7,7 @@ mod elf;
 mod object_file;
 mod pdb;
 mod pdb_lines;
-mod pe;
+pub(crate) mod pe;
 mod wasm;
 
 use std::collections::BTreeMap;

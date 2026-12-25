@@ -1,0 +1,461 @@
+//! The calls that a stopped thread is in, from a copy of its stack and the unwind data of x86-64 PE files.
+//!
+//! The format: https://learn.microsoft.com/cpp/build/exception-handling-x64.
+
+use std::collections::BTreeMap;
+
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
+
+use crate::load::pe::unwind_data;
+use crate::model::Image;
+
+const RSP: usize = 4;
+/// Parts of one function that lead to each other. More are damage.
+const MAX_CHAIN: usize = 32;
+const CHAINED: u8 = 4;
+
+/// A thread at the moment it was stopped.
+#[derive(Debug, Clone, Copy)]
+pub struct Thread<'a> {
+    pub address: u64,
+    /// By number, as `model::Reg`.
+    pub registers: [u64; 16],
+    /// The memory from the stack pointer on.
+    pub stack: &'a [u8],
+}
+
+/// A place in a module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct At {
+    /// As `Unwinder::add` gave it.
+    pub module: usize,
+    /// From the start of the module. Of a caller, it is in the call instruction.
+    pub offset: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Path {
+    /// The place where the thread was first, then its callers.
+    pub places: Vec<At>,
+    /// It goes back to the start of the thread.
+    pub whole: bool,
+}
+
+/// The unwind data of one file.
+#[derive(Debug, Clone, Default)]
+pub struct Table {
+    /// Loaded at 0.
+    image: Image,
+    entries: Vec<Entry>,
+}
+
+/// A part of a function.
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    start: u32,
+    end: u32,
+    data: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct State<'a> {
+    address: u64,
+    registers: [u64; 16],
+    stack: &'a [u8],
+    /// The address of the first byte of `stack`.
+    stack_start: u64,
+}
+
+impl State<'_> {
+    fn read(&self, address: u64) -> Option<u64> {
+        let at = usize::try_from(address.checked_sub(self.stack_start)?).ok()?;
+        self.stack.get(at..)?.first_chunk().map(|bytes| u64::from_le_bytes(*bytes))
+    }
+
+    fn register(&self, number: usize) -> u64 {
+        self.registers.get(number).copied().unwrap_or_default()
+    }
+
+    fn set(&mut self, number: usize, value: u64) {
+        if let Some(register) = self.registers.get_mut(number) {
+            *register = value;
+        }
+    }
+
+    fn pop(&mut self) -> Option<u64> {
+        let top = self.register(RSP);
+        let value = self.read(top)?;
+        self.set(RSP, top.wrapping_add(8));
+        Some(value)
+    }
+
+    fn drop_bytes(&mut self, count: u64) {
+        self.set(RSP, self.register(RSP).wrapping_add(count));
+    }
+
+    fn return_from(&mut self) -> Option<()> {
+        self.address = self.pop()?;
+        Some(())
+    }
+}
+
+impl Table {
+    /// `None` when it is no PE file for x86-64 with unwind data.
+    #[must_use]
+    pub fn read(file: &[u8]) -> Option<Self> {
+        let (segments, entries) = unwind_data(file)?;
+        let entries = entries.into_iter().map(|[start, end, data]| Entry { start, end, data }).collect();
+        Some(Self { image: Image { segments, ..Image::default() }, entries })
+    }
+
+    fn entry(&self, offset: u32) -> Option<Entry> {
+        let at = self.entries.partition_point(|e| e.start <= offset).checked_sub(1)?;
+        self.entries.get(at).copied().filter(|e| offset < e.end)
+    }
+
+    fn bytes<const N: usize>(&self, offset: u32) -> Option<[u8; N]> {
+        self.image.read(offset.into(), N)?.first_chunk().copied()
+    }
+
+    /// An odd value is the place of another entry whose data counts.
+    fn data(&self, entry: Entry) -> Option<u32> {
+        let mut data = entry.data;
+        for _ in 0..MAX_CHAIN {
+            if data & 1 == 0 {
+                return Some(data);
+            }
+            data = u32::from_le_bytes(self.bytes(data.checked_add(7)?)?);
+        }
+        None
+    }
+
+    /// The entry that this unwind data goes on with.
+    fn chained(&self, data: u32) -> Option<Entry> {
+        let [flags, _, count, _] = self.bytes(data)?;
+        if (flags >> 3) & CHAINED == 0 {
+            return None;
+        }
+        let at = data.checked_add(4 + u32::from(count).next_multiple_of(2) * 2)?;
+        let number = |at: u32| Some(u32::from_le_bytes(self.bytes(at)?));
+        Some(Entry { start: number(at)?, end: number(at.checked_add(4)?)?, data: number(at.checked_add(8)?)? })
+    }
+
+    /// Where the function begins that the entry is a part of.
+    fn function(&self, mut entry: Entry) -> u32 {
+        for _ in 0..MAX_CHAIN {
+            let Some(next) = self.data(entry).and_then(|data| self.chained(data)) else { break };
+            entry = next;
+        }
+        entry.start
+    }
+
+    /// Goes from a function to its caller. `innermost`: the thread was stopped in it, so it can be anywhere in it.
+    fn step(&self, state: &mut State, offset: u32, innermost: bool) -> Option<()> {
+        // A function without an entry calls nothing and leaves the stack as it is.
+        let Some(entry) = self.entry(offset) else { return state.return_from() };
+        if innermost && let Some(after) = self.epilog(entry, offset, state) {
+            *state = after;
+            return Some(());
+        }
+        let mut data = self.data(entry)?;
+        let mut done = offset - entry.start;
+        for _ in 0..MAX_CHAIN {
+            if self.undo(data, done, state)? {
+                return Some(());
+            }
+            let Some(next) = self.chained(data) else { return state.return_from() };
+            data = self.data(next)?;
+            // The function had been entered in full before it got to this part.
+            done = u32::MAX;
+        }
+        None
+    }
+
+    /// Takes back what the prolog did up to `done` bytes from its start. True when that gave the address too.
+    fn undo(&self, data: u32, done: u32, state: &mut State) -> Option<bool> {
+        let [_, _, count, frame] = self.bytes(data)?;
+        let codes = self.image.read(u64::from(data) + 4, usize::from(count) * 2)?;
+        let slot = |at: usize| Some(u16::from_le_bytes(*codes.get(at * 2..)?.first_chunk()?));
+        let wide = |at: usize| Some(u64::from(slot(at)?) | u64::from(slot(at + 1)?) << 16);
+        let parts = |at: usize| {
+            let [offset, code] = slot(at)?.to_le_bytes();
+            // The offset, the operation, its number, and how many slots it takes.
+            let (operation, number) = (code & 15, code >> 4);
+            let slots = match operation {
+                0 | 2 | 3 | 10 => 1,
+                1 if number == 0 => 2,
+                1 | 5 | 9 => 3,
+                4 | 6 | 8 => 2,
+                _ => return None,
+            };
+            Some((u32::from(offset), operation, usize::from(number), slots))
+        };
+        let of_frame = |state: &State| state.register(usize::from(frame & 15)).wrapping_sub(u64::from(frame >> 4) * 16);
+
+        // Registers are saved relative to where the stack pointer was after the prolog.
+        let mut base = state.register(RSP);
+        let mut at = 0;
+        while at < count.into() {
+            let (offset, operation, _, slots) = parts(at)?;
+            if operation == 3 && offset <= done {
+                base = of_frame(state);
+            }
+            at += slots;
+        }
+
+        let mut at = 0;
+        while at < count.into() {
+            let (offset, operation, number, slots) = parts(at)?;
+            let first = at + 1;
+            at += slots;
+            // Those of an epilog say where one is, which its instructions say too.
+            if offset > done || operation == 6 {
+                continue;
+            }
+            match operation {
+                0 => {
+                    let value = state.pop()?;
+                    state.set(number, value);
+                }
+                1 if number == 0 => state.drop_bytes(u64::from(slot(first)?) * 8),
+                1 => state.drop_bytes(wide(first)?),
+                2 => state.drop_bytes(number as u64 * 8 + 8),
+                3 => state.set(RSP, of_frame(state)),
+                4 => {
+                    let value = state.read(base.wrapping_add(u64::from(slot(first)?) * 8))?;
+                    state.set(number, value);
+                }
+                5 => {
+                    let value = state.read(base.wrapping_add(wide(first)?))?;
+                    state.set(number, value);
+                }
+                // The processor or the system put the address and the stack pointer there.
+                10 => {
+                    let top = state.register(RSP).wrapping_add(number as u64 * 8);
+                    state.address = state.read(top)?;
+                    let pointer = state.read(top.wrapping_add(24))?;
+                    state.set(RSP, pointer);
+                    return Some(true);
+                }
+                // Vector registers.
+                _ => {}
+            }
+        }
+        Some(false)
+    }
+
+    /// What is left of the function when the thread is in its last instructions, which the unwind data does not
+    /// describe: an optional release of the stack, pops, and a return or a jump to another function.
+    fn epilog<'a>(&self, entry: Entry, offset: u32, state: &State<'a>) -> Option<State<'a>> {
+        let mut state = *state;
+        let left = usize::try_from(entry.end - offset).ok()?.min(64);
+        let bytes = self.image.read(offset.into(), left)?;
+        let mut decoder = Decoder::with_ip(64, bytes, offset.into(), DecoderOptions::NONE);
+        let mut insn = Instruction::default();
+        let mut first = true;
+        while decoder.can_decode() {
+            decoder.decode_out(&mut insn);
+            match insn.mnemonic() {
+                Mnemonic::Add
+                    if first && insn.op0_register() == Register::RSP && insn.op1_kind() != OpKind::Register =>
+                {
+                    if insn.op1_kind() == OpKind::Memory {
+                        return None;
+                    }
+                    state.drop_bytes(insn.immediate(1));
+                }
+                Mnemonic::Lea if first && insn.op0_register() == Register::RSP => {
+                    let base = insn.memory_base();
+                    if !base.is_gpr64() || insn.memory_index() != Register::None {
+                        return None;
+                    }
+                    let value = state.register(base.number()).wrapping_add(insn.memory_displacement64());
+                    state.set(RSP, value);
+                }
+                Mnemonic::Pop if insn.op0_register().is_gpr64() => {
+                    let value = state.pop()?;
+                    state.set(insn.op0_register().number(), value);
+                }
+                Mnemonic::Ret => {
+                    state.return_from()?;
+                    if insn.op_count() == 1 {
+                        state.drop_bytes(insn.immediate(0));
+                    }
+                    return Some(state);
+                }
+                Mnemonic::Jmp if self.leaves(entry, &insn) => {
+                    state.return_from()?;
+                    return Some(state);
+                }
+                _ => return None,
+            }
+            first = false;
+        }
+        None
+    }
+
+    /// Whether the jump goes to another function, or to the start of this one, and not to a part of it.
+    fn leaves(&self, entry: Entry, jump: &Instruction) -> bool {
+        if jump.flow_control() == FlowControl::UnconditionalBranch {
+            let Ok(target) = u32::try_from(jump.near_branch_target()) else { return false };
+            let function = self.function(entry);
+            return target == function || self.entry(target).is_none_or(|e| self.function(e) != function);
+        }
+        // Compilers mark a jump through a register that leaves the function with a prefix it would not need.
+        let start = u32::try_from(jump.ip()).ok().and_then(|at| self.bytes::<1>(at));
+        jump.is_ip_rel_memory_operand() || start.is_some_and(|[prefix]| prefix & 0xf8 == 0x48)
+    }
+}
+
+struct Module {
+    number: usize,
+    size: u64,
+    table: Option<Table>,
+}
+
+/// The modules of a running program.
+#[derive(Default)]
+pub struct Unwinder {
+    modules: BTreeMap<u64, Module>,
+}
+
+impl Unwinder {
+    /// A module that was loaded at `base`, under a number of the caller's. One without a table ends the paths that go
+    /// through it.
+    pub fn add(&mut self, number: usize, base: u64, size: u64, table: Option<Table>) {
+        self.modules.insert(base, Module { number, size, table });
+    }
+
+    #[must_use]
+    pub fn path(&self, thread: &Thread) -> Path {
+        let mut state = State {
+            address: thread.address,
+            registers: thread.registers,
+            stack: thread.stack,
+            stack_start: thread.registers.get(RSP).copied().unwrap_or_default(),
+        };
+        let mut path = Path::default();
+        loop {
+            let innermost = path.places.is_empty();
+            let found = self.modules.range(..=state.address).next_back();
+            let Some((base, module)) = found.filter(|(base, module)| state.address - *base < module.size) else {
+                break;
+            };
+            let offset = state.address - base;
+            path.places
+                .push(At { module: module.number, offset: if innermost { offset } else { offset.saturating_sub(1) } });
+            let before = state.register(RSP);
+            let stepped = module
+                .table
+                .as_ref()
+                .zip(u32::try_from(offset).ok())
+                .and_then(|(table, offset)| table.step(&mut state, offset, innermost));
+            // Every call puts something on the stack.
+            if stepped.is_none() || state.register(RSP) <= before {
+                break;
+            }
+            if state.address == 0 {
+                path.whole = true;
+                break;
+            }
+        }
+        path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Segment;
+
+    /// `inner` at 0x1000 pushes rbx and takes 0x20 bytes; `outer` at 0x1020 has rbp as its frame pointer; `leaf` at
+    /// 0x1040 has no unwind data; a cold part of `inner` at 0x1050.
+    fn table() -> Table {
+        let mut bytes = vec![0xcc; 0x200];
+        let mut put = |at: usize, code: &[u8]| bytes[at..at + code.len()].copy_from_slice(code);
+        // push rbx; sub rsp, 0x20; nop; add rsp, 0x20; pop rbx; ret
+        put(0, &[0x53, 0x48, 0x83, 0xec, 0x20, 0x90, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3]);
+        // push rbp; sub rsp, 0x30; lea rbp, [rsp + 0x20]; nop
+        put(0x20, &[0x55, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x6c, 0x24, 0x20, 0x90]);
+        put(0x40, &[0x90, 0xc3]);
+        // nop; jmp back into `inner`
+        put(0x50, &[0x90, 0xe9, 0xaf, 0xff, 0xff, 0xff]);
+        put(0x100, &[1, 5, 2, 0, 5, 0x32, 1, 0x30]);
+        put(0x110, &[1, 10, 3, 0x25, 10, 0x03, 5, 0x52, 1, 0x50, 0, 0]);
+        put(0x120, &[0x21, 0, 0, 0, 0, 0x10, 0, 0, 0x0c, 0x10, 0, 0, 0, 0x11, 0, 0]);
+        let entry = |start, end, data| Entry { start, end, data };
+        Table {
+            image: Image {
+                segments: vec![Segment { address: 0x1000, bytes, executable: true, writable: false }],
+                ..Image::default()
+            },
+            entries: vec![entry(0x1000, 0x100c, 0x1100), entry(0x1020, 0x102b, 0x1110), entry(0x1050, 0x1056, 0x1120)],
+        }
+    }
+
+    const BASE: u64 = 0x7000_0000;
+    const STACK: u64 = 0x10_0000;
+
+    fn path(offset: u64, rbp: u64, stack: &[u64]) -> (Vec<u64>, bool) {
+        let mut unwinder = Unwinder::default();
+        unwinder.add(3, BASE, 0x2000, Some(table()));
+        let bytes: Vec<u8> = stack.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut registers = [0; 16];
+        (registers[RSP], registers[5]) = (STACK, rbp);
+        let path = unwinder.path(&Thread { address: BASE + offset, registers, stack: &bytes });
+        assert!(path.places.iter().all(|at| at.module == 3));
+        (path.places.iter().map(|at| at.offset).collect(), path.whole)
+    }
+
+    /// The return address of a call in `outer` whose frame ends the thread.
+    const CALL: u64 = BASE + 0x102a;
+
+    /// The stack of `outer` in its body: 0x30 bytes, rbp, and the return address 0.
+    fn outer() -> Vec<u64> {
+        vec![0; 8]
+    }
+
+    #[test]
+    fn every_place_of_a_function_leads_to_its_caller() {
+        // What `inner` has on the stack at each instruction, before the return address.
+        for (offset, words) in [(0, 0), (1, 1), (5, 5), (6, 5), (0xa, 1), (0xb, 0), (0x50, 5), (0x51, 5)] {
+            let mut stack = vec![7; words];
+            stack.push(CALL);
+            let rbp = STACK + stack.len() as u64 * 8 + 0x20;
+            stack.extend(outer());
+            assert_eq!(path(0x1000 + offset, rbp, &stack), (vec![0x1000 + offset, 0x1029], true), "at {offset:#x}");
+        }
+    }
+
+    #[test]
+    fn a_function_without_unwind_data_has_nothing_on_the_stack() {
+        let mut stack = vec![CALL];
+        stack.extend(outer());
+        assert_eq!(path(0x1040, STACK + 0x28, &stack), (vec![0x1040, 0x1029], true));
+    }
+
+    #[test]
+    fn a_path_ends_where_the_stack_or_the_modules_do() {
+        assert_eq!(path(0x1005, 0, &[7; 5]), (vec![0x1005], false));
+        assert_eq!(path(0x1005, 0, &[]), (vec![0x1005], false));
+        assert_eq!(path(0x1040, 0, &[0x1234]), (vec![0x1040], false));
+        assert_eq!(path(0x9000, 0, &[0]), (vec![], false));
+        // The frame pointer points below the stack.
+        assert_eq!(path(0x102a, 0, &[0; 8]), (vec![0x102a], false));
+    }
+
+    #[test]
+    fn damaged_unwind_data_ends_the_path() {
+        for data in [[1, 5, 200, 0], [1, 5, 1, 0]] {
+            let mut table = table();
+            table.image.segments[0].bytes[0x100..0x104].copy_from_slice(&data);
+            // An operation that does not exist.
+            table.image.segments[0].bytes[0x104..0x106].copy_from_slice(&[5, 0x3f]);
+            let mut unwinder = Unwinder::default();
+            unwinder.add(0, BASE, 0x2000, Some(table));
+            let thread = Thread { address: BASE + 0x1005, registers: [STACK; 16], stack: &[0; 64] };
+            assert!(!unwinder.path(&thread).whole);
+        }
+        assert!(Table::read(b"MZ").is_none());
+    }
+}

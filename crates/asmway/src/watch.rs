@@ -1,18 +1,25 @@
 //! The commands that run a program.
 
 use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 use std::time::Duration;
 
 use asmway_core::diff;
 use asmway_core::model::Arch;
 use asmway_core::run::cache::{Caches, Level};
+use asmway_core::run::calls::{Paths, times};
 use asmway_core::run::counters::{Counted, Event};
 use asmway_core::run::profile::Samples;
+use asmway_core::run::saved::{Saved, compare};
 use asmway_core::run::trace::Moment;
+use asmway_core::run::unwind::{Table, Thread, Unwinder};
 use asmway_core::run::{cache as caches, counters as events, cycles as counts, profile as places, trace as paths};
-use asmway_watch::{CacheLevel, Module, Program, WatchError};
+use asmway_watch::{CacheLevel, Module, Program, Seen, Stopped, WatchError};
 
+use crate::Answer;
 use crate::args::{Args, parse};
 use crate::files::{Build, function, open};
 
@@ -67,24 +74,113 @@ fn counters_left_out(error: &WatchError) -> String {
     format!("cache and branch misses left out: {}\n", explain(error))
 }
 
-pub(crate) fn profile(args: &[String]) -> Result<String, String> {
-    let args = parse(args, &["--counters"], &[])?;
-    let [path] = args.plain.as_slice() else { return Err("asmway profile needs a program".to_owned()) };
-    let Build { image, .. } = open(path)?;
-    let program = program(path, &args);
-    let (run, counted) = if args.has("--counters") {
-        let (run, counted) = asmway_watch::sample_counted(&program, INTERVAL).map_err(|e| explain(&e))?;
-        (run, Some(counted))
-    } else {
-        (asmway_watch::sample(&program, INTERVAL).map_err(|e| explain(&e))?, None)
+/// What the sampler hands to the thread that follows the calls, so that it is not late for the next tick.
+enum Message {
+    Module(Module),
+    Stopped { address: u64, registers: [u64; 16], stack: Vec<u8> },
+}
+
+/// Follows the calls of each stopped thread until the sampler is done.
+fn follow(messages: &Receiver<Message>, own: &str, base: u64) -> Paths {
+    let (mut unwinder, mut paths) = (Unwinder::default(), Paths::default());
+    let (mut names, mut own_module) = (Vec::new(), None);
+    for message in messages {
+        match message {
+            Message::Module(module) => {
+                let name = file_name(&module.path);
+                if name.eq_ignore_ascii_case(own) {
+                    own_module = Some(names.len());
+                }
+                let table = fs::read(&module.path).ok().and_then(|file| Table::read(&file));
+                unwinder.add(names.len(), module.base, module.size, table);
+                names.push(name);
+            }
+            Message::Stopped { address, registers, stack } => {
+                let path = unwinder.path(&Thread { address, registers, stack: &stack });
+                paths.add(&path, own_module, base, &names);
+            }
+        }
+    }
+    paths
+}
+
+/// Runs the program once and gives what `watch` gives, with the calls.
+fn with_paths<T>(own: &str, base: u64, watch: impl FnOnce(&mut dyn FnMut(Seen<'_>)) -> T) -> (T, Paths) {
+    let (sender, receiver) = mpsc::channel();
+    thread::scope(|scope| {
+        let paths = scope.spawn(move || follow(&receiver, own, base));
+        let watched = watch(&mut |seen| {
+            let message = match seen {
+                Seen::Module(module) => Message::Module(module.clone()),
+                Seen::Stopped(Stopped { address, registers, stack }) => {
+                    Message::Stopped { address, registers, stack: stack.to_vec() }
+                }
+            };
+            // It can only fail when the other thread has panicked, which the join says.
+            let _ = sender.send(message);
+        });
+        drop(sender);
+        (watched, paths.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })
+}
+
+fn runs(args: &Args, without: usize) -> Result<usize, String> {
+    match args.value("--runs") {
+        Some(text) => text.parse().ok().filter(|&n| n > 0).ok_or_else(|| "--runs needs a number above 0".to_owned()),
+        None => Ok(without),
+    }
+}
+
+fn saved(path: &str) -> Result<Saved, String> {
+    let text = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    Saved::read(&String::from_utf8_lossy(&text)).ok_or_else(|| format!("{path}: not a file of asmway profile --save"))
+}
+
+pub(crate) fn profile(args: &[String]) -> Result<Answer, String> {
+    let args = parse(args, &["--counters"], &["--runs", "--save"])?;
+    let runs = runs(&args, 1)?;
+    let path = match args.plain.as_slice() {
+        [path] => path,
+        [old, new] => {
+            let verdict = compare(&saved(old)?, &saved(new)?);
+            let code = verdict.slower.map_or(3, u8::from);
+            return Ok(Answer { text: verdict.text, code });
+        }
+        _ => return Err("asmway profile needs a program, or two saved profiles".to_owned()),
     };
+    if args.has("--counters") && runs > 1 {
+        return Err("--counters goes with one run".to_owned());
+    }
+    let Build { image, lines, .. } = open(path)?;
+    let program = program(path, &args);
     let own = file_name(Path::new(path));
-    let placed = |hits: &[u64]| placed(hits, &run.modules, &own, image.base);
-    let mut out = places::text(&image, &placed(&run.hits), FUNCTIONS);
+    let (mut samples, mut each, mut time, mut counted) = (Samples::default(), Vec::new(), Duration::ZERO, None);
+    let mut all = Paths::default();
+    for _ in 0..runs {
+        let (run, paths) = if args.has("--counters") {
+            let watch = |seen: &mut dyn FnMut(Seen<'_>)| asmway_watch::sample_counted(&program, INTERVAL, seen);
+            let (watched, paths) = with_paths(&own, image.base, watch);
+            let (run, counters) = watched.map_err(|e| explain(&e))?;
+            counted = Some((counters, run.modules.clone()));
+            (run, paths)
+        } else {
+            let watch = |seen: &mut dyn FnMut(Seen<'_>)| asmway_watch::sample(&program, INTERVAL, seen);
+            let (watched, paths) = with_paths(&own, image.base, watch);
+            (watched.map_err(|e| explain(&e))?, paths)
+        };
+        samples.add(&placed(&run.hits, &run.modules, &own, image.base));
+        each.push((times(&image, &lines, &paths), run.time));
+        all.merge(&paths);
+        time += run.time;
+    }
+    if let Some(file) = args.value("--save") {
+        fs::write(file, Saved::new(&each).json()).map_err(|e| format!("{file}: {e}"))?;
+    }
+    let mut out = places::text(&image, &samples, &times(&image, &lines, &all), time, FUNCTIONS);
     match counted {
         None => {}
-        Some(Err(error)) => out.push_str(&counters_left_out(&error)),
-        Some(Ok(counters)) => {
+        Some((Err(error), _)) => out.push_str(&counters_left_out(&error)),
+        Some((Ok(counters), modules)) => {
             let counted: Vec<Counted> = counters
                 .into_iter()
                 .map(|counter| Counted {
@@ -93,7 +189,7 @@ pub(crate) fn profile(args: &[String]) -> Result<String, String> {
                         asmway_watch::Event::BranchMispredictions => Event::BranchMispredictions,
                     },
                     interval: counter.interval,
-                    hits: placed(&counter.hits),
+                    hits: placed(&counter.hits, &modules, &own, image.base),
                     lost: counter.lost,
                 })
                 .collect();
@@ -101,16 +197,13 @@ pub(crate) fn profile(args: &[String]) -> Result<String, String> {
             out.push_str(&events::text(&image, &counted, FUNCTIONS));
         }
     }
-    Ok(out)
+    Ok(out.into())
 }
 
 pub(crate) fn cycles(args: &[String]) -> Result<String, String> {
     let args = parse(args, &[], &["--runs"])?;
     let [old, new] = args.plain.as_slice() else { return Err("asmway cycles needs two programs".to_owned()) };
-    let runs = match args.value("--runs") {
-        Some(text) => text.parse().ok().filter(|&n| n > 0).ok_or("--runs needs a number above 0")?,
-        None => RUNS,
-    };
+    let runs = runs(&args, RUNS)?;
     let (old, new) = (program(old, &args), program(new, &args));
     let (mut old_cycles, mut new_cycles) = (Vec::new(), Vec::new());
     // In turn, so that a machine that gets warmer or busier does not favour one side.

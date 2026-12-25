@@ -16,11 +16,13 @@ usage:
   asmway why <file> <function> <offset>
   asmway export <file> <folder>
   asmway passes <symbol> [--save <file>] [--old <file>] -- <compile command>
-  asmway profile [--counters] <program> [-- <arguments>]
+  asmway profile <program> [--runs <number>] [--save <file>] [--counters] [-- <arguments>]
+  asmway profile <old saved file> <new saved file>
   asmway cycles <old program> <new program> [--runs <number>] [-- <arguments>]
   asmway cache <program> <function> [--call <number>] [-- <arguments>]
 
 exit code of diff: 0 no findings, 1 findings, 3 most functions have no name to compare by; 2 when a command fails
+exit code of profile with two files: 0 nothing slower, 1 something slower, 3 too few runs to tell
 ";
 
 /// Text for standard output, and the exit code.
@@ -47,7 +49,7 @@ fn main() -> ExitCode {
         "why" => read::why(rest).map(Answer::from),
         "export" => read::export(rest).map(Answer::from),
         "passes" => compile::passes(rest).map(Answer::from),
-        "profile" => watch::profile(rest).map(Answer::from),
+        "profile" => watch::profile(rest),
         "cycles" => watch::cycles(rest).map(Answer::from),
         "cache" => watch::cache(rest).map(Answer::from),
         "help" | "--help" | "-h" => Ok(USAGE.to_owned().into()),

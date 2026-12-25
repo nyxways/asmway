@@ -69,6 +69,26 @@ pub struct Sampled {
     pub modules: Vec<Module>,
     /// Where a running thread was, each time one was stopped. Absolute addresses.
     pub hits: Vec<u64>,
+    /// The processor time of all threads.
+    pub time: Duration,
+}
+
+/// What a run shows while it goes on.
+#[derive(Debug)]
+pub enum Seen<'a> {
+    /// Comes before the threads that were stopped in it, but for the first moments of a module.
+    Module(&'a Module),
+    Stopped(Stopped<'a>),
+}
+
+/// A running thread at the moment it was stopped.
+#[derive(Debug, Clone, Copy)]
+pub struct Stopped<'a> {
+    pub address: u64,
+    /// In the order of `Step::registers`.
+    pub registers: [u64; 16],
+    /// The memory from the stack pointer on, as far as it was copied.
+    pub stack: &'a [u8],
 }
 
 /// The registers before an instruction runs.
@@ -88,16 +108,17 @@ pub struct Traced {
     pub cut: bool,
 }
 
-/// Runs the program to its end and stops its threads at each interval.
+/// Runs the program to its end and stops its threads at each interval. `seen` is called between the stops and delays the
+/// next one while it works.
 ///
 /// # Errors
 /// When the program cannot be started or watched.
-pub fn sample(program: &Program, interval: Duration) -> Result<Sampled, WatchError> {
+pub fn sample(program: &Program, interval: Duration, seen: &mut dyn FnMut(Seen<'_>)) -> Result<Sampled, WatchError> {
     #[cfg(windows)]
-    return windows::sample::sample(program, interval);
+    return windows::sample::sample(program, interval, seen);
     #[cfg(not(windows))]
     {
-        let _ = (program, interval);
+        let _ = (program, interval, seen);
         Err(WatchError::System)
     }
 }
@@ -110,12 +131,13 @@ pub fn sample(program: &Program, interval: Duration) -> Result<Sampled, WatchErr
 pub fn sample_counted(
     program: &Program,
     interval: Duration,
+    seen: &mut dyn FnMut(Seen<'_>),
 ) -> Result<(Sampled, Result<Vec<Counter>, WatchError>), WatchError> {
     #[cfg(windows)]
-    return windows::sample::sample_counted(program, interval);
+    return windows::sample::sample_counted(program, interval, seen);
     #[cfg(not(windows))]
     {
-        let _ = (program, interval);
+        let _ = (program, interval, seen);
         Err(WatchError::System)
     }
 }

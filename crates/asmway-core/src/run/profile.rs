@@ -1,10 +1,12 @@
 //! Samples put on functions and loops.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::time::Duration;
 
 use crate::model::{Body, Function, Image};
+use crate::run::calls::{Caller, NO_FUNCTION, Time, Times};
 use crate::run::cycles::grouped;
 use crate::{describe, diff, names};
 
@@ -19,6 +21,18 @@ pub struct Samples {
     pub elsewhere: BTreeMap<String, u64>,
 }
 
+impl Samples {
+    /// Adds those of another run.
+    pub fn add(&mut self, other: &Self) {
+        for (&address, &count) in &other.at {
+            *self.at.entry(address).or_default() += count;
+        }
+        for (module, &count) in &other.elsewhere {
+            *self.elsewhere.entry(module.clone()).or_default() += count;
+        }
+    }
+}
+
 /// The samples of one function, or of the addresses that are in none.
 #[derive(Default)]
 struct Hits {
@@ -26,27 +40,100 @@ struct Hits {
     at: Vec<(u64, u64)>,
 }
 
-/// The functions by their share of the samples, each with its loops, as text. At most `limit` functions.
+/// What stands beside the names of a list.
+pub(super) trait Columns {
+    fn function(&self, count: u128, name: &str) -> String;
+    /// Of a loop or another module.
+    fn part(&self, count: u128) -> String;
+    /// Lines below a function or another module.
+    fn notes(&self, _out: &mut String, _name: &str, _module: bool) {}
+}
+
+/// The most callers that are shown of one function.
+const CALLERS: usize = 3;
+/// A caller is shown from this share of the time of the function on, in percent.
+const CALLER_SHARE: u64 = 10;
+
+struct Shares<'a> {
+    total: u128,
+    times: &'a Times,
+}
+
+impl Columns for Shares<'_> {
+    fn function(&self, count: u128, name: &str) -> String {
+        let all = self.times.functions.get(name).map_or(count, |time| time.total.into());
+        format!("{}  {}", percent(count, self.total), percent(all, self.total))
+    }
+
+    fn part(&self, count: u128) -> String {
+        percent(count, self.total)
+    }
+
+    fn notes(&self, out: &mut String, name: &str, module: bool) {
+        let list = if module { &self.times.modules } else { &self.times.functions };
+        for line in list.get(name).map(callers).unwrap_or_default() {
+            let _ = writeln!(out, "    {line}");
+        }
+    }
+}
+
+fn callers(time: &Time) -> Vec<String> {
+    let mut callers: Vec<(&Caller, u64)> = time.callers.iter().map(|(caller, count)| (caller, *count)).collect();
+    callers.sort_by_key(|(_, count)| Reverse(*count));
+    callers.retain(|(_, count)| count.saturating_mul(100) >= time.total.saturating_mul(CALLER_SHARE));
+    let line = |(caller, count): (&Caller, u64)| {
+        let share = (count.saturating_mul(200) + time.total) / time.total.saturating_mul(2).max(1);
+        let name = caller.name.as_deref().unwrap_or("an unknown function");
+        let through = caller.through.as_ref().map(|name| format!(", through {name}")).unwrap_or_default();
+        format!("{share} % of it called from {name}{through}")
+    };
+    callers.into_iter().take(CALLERS).map(line).collect()
+}
+
+/// The functions by their share of the samples, each with its loops and who called it, then the functions that take
+/// time in what they call, as text. At most `limit` functions in each list.
 #[must_use]
-pub fn text(image: &Image, samples: &Samples, limit: usize) -> String {
+pub fn text(image: &Image, samples: &Samples, times: &Times, time: Duration, limit: usize) -> String {
     let total = total(samples);
     let s = if total == 1 { "" } else { "s" };
-    let mut out = format!("measured: {} sample{s}\n", grouped(total));
+    let mut out =
+        format!("measured: {} sample{s}, {} ms of processor time\n", grouped(total), grouped(time.as_millis()));
     if total < FEW {
         out.push_str("Too few samples to compare.\n");
     }
-    listing(&mut out, image, samples, limit, &|count| percent(count, total));
+    if times.cut.saturating_mul(100) >= times.samples && times.cut > 0 {
+        let share = percent(times.cut.into(), times.samples.into());
+        let _ = writeln!(out, "The calls of {} of the samples are known in part only.", share.trim_start());
+    }
+    if total > 0 {
+        out.push_str("   self    total\n");
+    }
+    let shown = listing(&mut out, image, samples, limit, &Shares { total, times });
+
+    let mut around: Vec<(&String, &Time)> = times
+        .functions
+        .iter()
+        .filter(|(name, time)| time.users && time.total > time.own && !shown.contains(*name) && *name != NO_FUNCTION)
+        .filter(|(_, time)| u128::from(time.total).saturating_mul(100) >= total)
+        .collect();
+    around.sort_by_key(|(name, time)| (Reverse(time.total), *name));
+    if !around.is_empty() {
+        out.push_str("With what they call:\n");
+    }
+    for (name, time) in around.into_iter().take(limit) {
+        let _ = writeln!(out, "{}  {name}", percent(time.total.into(), total));
+    }
     out
 }
 
-/// The functions, their loops and the other modules. `column` writes what stands before each name.
+/// The functions, their loops and the other modules. Gives the names of the functions.
 pub(super) fn listing(
     out: &mut String,
     image: &Image,
     samples: &Samples,
     limit: usize,
-    column: &dyn Fn(u128) -> String,
-) {
+    columns: &dyn Columns,
+) -> BTreeSet<String> {
     let total = total(samples);
     let counts_enough = |count: u128| count.saturating_mul(100) >= total;
 
@@ -64,20 +151,25 @@ pub(super) fn listing(
         modules.retain(|(_, count)| counts_enough(u128::from(**count)));
     }
 
+    let mut names = BTreeSet::new();
     for (index, hits) in functions.into_iter().take(limit) {
         let function = index.and_then(|i| image.functions.get(i));
-        let name = function.map_or_else(|| "(no function)".to_owned(), shown);
-        let _ = writeln!(out, "{}  {name}", column(hits.count));
+        let name = function.map_or_else(|| NO_FUNCTION.to_owned(), shown);
+        let _ = writeln!(out, "{}  {name}", columns.function(hits.count, &name));
+        columns.notes(out, &name, false);
         if let Some(function) = function {
-            loops(out, &diff::body(image, function), &hits.at, total, column);
+            loops(out, &diff::body(image, function), &hits.at, total, columns);
         }
+        names.insert(name);
     }
     if !modules.is_empty() {
         out.push_str("Other modules:\n");
         for (name, count) in modules {
-            let _ = writeln!(out, "{}  {name}", column(u128::from(*count)));
+            let _ = writeln!(out, "{}  {name}", columns.part(u128::from(*count)));
+            columns.notes(out, name, true);
         }
     }
+    names
 }
 
 /// The share of all samples, from 0 to 1, that are in the functions whose display name contains `name`.
@@ -113,7 +205,7 @@ fn by_function(image: &Image, samples: &Samples) -> BTreeMap<Option<usize>, Hits
 }
 
 /// The last function that starts at or before the address, so that the padding after a function is its own.
-fn function_of(image: &Image, address: u64) -> Option<usize> {
+pub(super) fn function_of(image: &Image, address: u64) -> Option<usize> {
     let index = image.functions.partition_point(|f| f.address <= address).checked_sub(1)?;
     let start = image.functions.get(index)?.address;
     // Padding does not reach into another segment.
@@ -134,7 +226,7 @@ pub(super) fn percent(count: u128, total: u128) -> String {
 }
 
 /// The loops that hold 1 % of all samples or more, those of inner loops included. The share shown is the loop's own.
-fn loops(out: &mut String, body: &Body, at: &[(u64, u64)], total: u128, column: &dyn Fn(u128) -> String) {
+fn loops(out: &mut String, body: &Body, at: &[(u64, u64)], total: u128, columns: &dyn Columns) {
     let cfg = &body.cfg;
     // Larger loops first, so that the innermost one is written last.
     let mut by_size: Vec<_> = body.loops.iter().enumerate().collect();
@@ -192,7 +284,7 @@ fn loops(out: &mut String, body: &Body, at: &[(u64, u64)], total: u128, column: 
         let words = describe::shape(shape);
         let colon = if words.is_empty() { "" } else { ": " };
         let indent = depth.saturating_add(1).saturating_mul(2);
-        let _ = writeln!(out, "{:indent$}{}  loop at {header:#x}{colon}{words}", "", column(own));
+        let _ = writeln!(out, "{:indent$}{}  loop at {header:#x}{colon}{words}", "", columns.part(own));
     }
 }
 
@@ -230,6 +322,47 @@ pub(super) mod tests {
         }
     }
 
+    /// Without calls.
+    fn plain(image: &Image, samples: &Samples, limit: usize) -> String {
+        text(image, samples, &Times::default(), Duration::from_millis(1234), limit)
+    }
+
+    #[test]
+    fn callers_and_totals() {
+        let image = image();
+        let caller = |name: Option<&str>, through: Option<&str>| Caller {
+            name: name.map(str::to_owned),
+            through: through.map(str::to_owned),
+        };
+        let callers = |list: &[(Caller, u64)]| list.iter().cloned().collect();
+        let time = |own, total, callers| Time { own, total, callers, users: true };
+        let times = Times {
+            samples: 100,
+            cut: 5,
+            functions: [
+                (
+                    "other".to_owned(),
+                    time(60, 80, callers(&[(caller(Some("open"), Some("insert")), 64), (caller(None, None), 16)])),
+                ),
+                ("open".to_owned(), time(0, 64, callers(&[]))),
+            ]
+            .into(),
+            modules: [(
+                "a.dll".to_owned(),
+                time(40, 40, callers(&[(caller(Some("open"), None), 37), (caller(Some("main"), None), 3)])),
+            )]
+            .into(),
+        };
+        assert_eq!(
+            text(&image, &samples(&[(0x1010, 60)], &[("a.dll", 40)]), &times, Duration::from_millis(1234), 10),
+            "measured: 100 samples, 1,234 ms of processor time\n\
+             The calls of 5.0 % of the samples are known in part only.\n   self    total\n 60.0 %   80.0 %  other\n    \
+             80 % of it called from open, through insert\n    20 % of it called from an unknown function\n\
+             Other modules:\n 40.0 %  a.dll\n    93 % of it called from open\n\
+             With what they call:\n 64.0 %  open\n"
+        );
+    }
+
     #[test]
     fn functions_loops_and_modules_by_share() {
         let image = image();
@@ -237,9 +370,9 @@ pub(super) mod tests {
         let shape = describe::shape(diff::body(&image, &image.functions[0]).shapes.first().unwrap());
         let colon = if shape.is_empty() { "" } else { ": " };
         assert_eq!(
-            text(&image, &samples, 10),
+            plain(&image, &samples, 10),
             format!(
-                "measured: 100 samples\n 95.0 %  kernel\n   80.0 %  loop at 0x1002{colon}{shape}\n\
+                "measured: 100 samples, 1,234 ms of processor time\n   self    total\n 95.0 %   95.0 %  kernel\n   80.0 %  loop at 0x1002{colon}{shape}\n\
                  Other modules:\n  5.0 %  ntdll.dll\n"
             )
         );
@@ -248,11 +381,17 @@ pub(super) mod tests {
     #[test]
     fn leaves_out_small_functions_unless_nothing_else_is_there() {
         let image = image();
-        let text_of = |s: &Samples| text(&image, s, 10);
+        let text_of = |s: &Samples| plain(&image, s, 10);
         let small = samples(&[(0x1010, 1)], &[("a.dll", 999)]);
-        assert_eq!(text_of(&small), "measured: 1,000 samples\n  0.1 %  other\nOther modules:\n 99.9 %  a.dll\n");
+        assert_eq!(
+            text_of(&small),
+            "measured: 1,000 samples, 1,234 ms of processor time\n   self    total\n  0.1 %    0.1 %  other\nOther modules:\n 99.9 %  a.dll\n"
+        );
         let both = samples(&[(0x1010, 500), (0x1009, 1)], &[("a.dll", 499)]);
-        assert_eq!(text_of(&both), "measured: 1,000 samples\n 50.0 %  other\nOther modules:\n 49.9 %  a.dll\n");
+        assert_eq!(
+            text_of(&both),
+            "measured: 1,000 samples, 1,234 ms of processor time\n   self    total\n 50.0 %   50.0 %  other\nOther modules:\n 49.9 %  a.dll\n"
+        );
     }
 
     #[test]
@@ -260,12 +399,15 @@ pub(super) mod tests {
         let image = image();
         let outside = samples(&[(0x0fff, 1), (0x1011, 1), (u64::MAX, 1)], &[]);
         assert_eq!(
-            text(&image, &outside, 10),
-            "measured: 3 samples\nToo few samples to compare.\n100.0 %  (no function)\n"
+            plain(&image, &outside, 10),
+            "measured: 3 samples, 1,234 ms of processor time\nToo few samples to compare.\n   self    total\n100.0 %  100.0 %  (no function)\n"
         );
-        assert_eq!(text(&image, &Samples::default(), 10), "measured: 0 samples\nToo few samples to compare.\n");
+        assert_eq!(
+            plain(&image, &Samples::default(), 10),
+            "measured: 0 samples, 1,234 ms of processor time\nToo few samples to compare.\n"
+        );
         let huge = samples(&[(0x1010, u64::MAX), (0x1009, u64::MAX)], &[("a.dll", u64::MAX)]);
-        assert!(text(&image, &huge, 1).contains(" 33.3 %  kernel\n"));
+        assert!(plain(&image, &huge, 1).contains(" 33.3 %   33.3 %  kernel\n"));
     }
 
     #[test]

@@ -12,7 +12,7 @@ Each layer works without the ones after it.
 
 1. **Static diff.** Pairs functions and loops of two builds and reports findings: checks, calls, divisions of integers and of floats, spills, loads and stores at a fixed address, branches, shuffles, scalar conversions, early exits, vector width, unrolling and the number of loops. A finding is in the main loop, in a loop for the rest, or outside the loops; outside them only checks, calls and tests for overlapping memory count. An overlap test is one where two compares in a block hold each of two addresses against the end of the other's range; that it appeared or is gone is not said when the other build compares a distance, which can be the same test in another form. Of a main loop that holds other loops in both builds, the width, unrolling, shuffles and branches are not reported; the inner loops are compared. Versions of one source loop, of which a test before them picks one, are one loop with the counts of the version that has the most; the path of a `continue` is no loop of its own. Divisions, branches, shuffles, conversions and early exits are counted as the most that one way through a turn passes. What it still reads wrongly is in [`experiments/unseen-pairs.md`](experiments/unseen-pairs.md). How far an address gets in one turn, which tells unrolling, the loops for the rest and fixed addresses, comes from following the registers through a turn as sums of what they held at its start (`turn.rs`). A spill is a value that is parked in the function's own frame, or an argument that is read again from where the caller put it on the stack.
 2. **Reasons.** Joins findings with debug information (line, inlined function) and the compiler's optimization remarks.
-3. **Profile.** Puts samples of a real run on functions and loops.
+3. **Profile.** Puts samples of a real run on functions and loops, with the callers of each function and its time with all that it calls, and compares saved profiles.
 4. **Trace and cache.** Records the instructions and addresses of one call of one function, and simulates the caches on them: the path taken, hits and misses for each load and store, working set, stride.
 
 ## Every finding says what it rests on
@@ -47,8 +47,15 @@ Measured and simulated are never mixed in one number. A cache model does not kno
 - A timer of high resolution ticks every millisecond. Each wait varies by a quarter each way, so that the ticks do not beat with a period of the program.
 - A thread counts only when it ran for at least one part in 20 of the time since the last tick, by its cycle count. Stopping costs a thread some cycles, so a waiting one would otherwise look as if it ran.
 - A thread is stopped, read and let go with nothing allocated or locked in between.
-- Threads are listed with `NtGetNextThread`: the documented way reads those of the whole system, which can take longer than many ticks.
+- Threads are listed with `NtGetNextThread`: the documented way reads those of the whole system, which can take longer than many ticks. New ones are asked for at every tick, so that a thread that lives shortly is seen.
 - Modules are listed while the program runs, again when an address is in none of them: once it has ended they cannot be listed.
+
+### Calls
+
+- While a thread is stopped, its registers and up to 1 MB of its stack are copied. Another thread of asmway then follows the calls, with the unwind data (`.pdata`) that every x64 program for Windows has (`unwind.rs`). The program needs no special build.
+- With a limit of 64 KB, the calls of way's compiler were cut in 9 of 10 samples and those of rustc in 2 of 10; with 1 MB in almost none, and the processor time that was measured did not change. A path that is cut is said to be so, and never guessed.
+- Inlined functions come from the debug information. A caller is the nearest function of the user; one of a library in between is named with `through`. A call in tail position leaves no trace, and functions that the linker folded into one have one name.
+- Two saved profiles are compared by the median of the runs. A change counts when a 99 % range from resampling leaves out zero, and it is 1 % of the time of the program and 3 % of that of the function or more: the clock of the processor differs from one series of runs to the next. Between series of the same program, 1 of 28 pairs with 5 runs and 2 of 28 with 10 showed a change of one function.
 
 ### Cycles
 
