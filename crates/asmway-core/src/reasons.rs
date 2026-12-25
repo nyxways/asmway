@@ -111,8 +111,9 @@ fn same_file(a: &str, b: &str) -> bool {
 
 /// Takes a normalized path.
 pub(crate) fn is_users(path: &str) -> bool {
-    const ELSEWHERE: [&str; 9] = [
+    const ELSEWHERE: [&str; 11] = [
         "/lib/rustlib/src/rust/",
+        "/rust/deps/",
         "/registry/src/",
         "/cargo/git/checkouts/",
         "/.cargo/git/checkouts/",
@@ -120,6 +121,7 @@ pub(crate) fn is_users(path: &str) -> bool {
         "/windows kits/",
         "/vc/tools/msvc/",
         "/vctools/",
+        "/minkernel/crts/",
         "/applications/xcode",
     ];
     let toolchain = path.starts_with("/rustc/") && path.contains("/library/");
