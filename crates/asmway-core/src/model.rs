@@ -63,7 +63,7 @@ pub struct Function {
     pub address: u64,
     /// Where the file does not say, up to the next function or the end of the segment, so it can hold padding.
     pub size: u64,
-    /// As in the file, not demangled.
+    /// As in the file, not demangled, or what `renames` puts in its place.
     pub name: Option<String>,
 }
 

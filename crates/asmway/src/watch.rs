@@ -151,11 +151,12 @@ pub(crate) fn cache(args: &[String]) -> Result<String, String> {
     let [path, name] = args.plain.as_slice() else {
         return Err("asmway cache needs a program and a function".to_owned());
     };
-    let Build { image, .. } = open(path)?;
+    let build = open(path)?;
+    let image = &build.image;
     if image.arch != Arch::X86_64 {
         return Err(format!("{path}: asmway cache runs x86-64 programs only"));
     }
-    let function = function(&image, name)?;
+    let function = function(&build, name)?;
     let module = file_name(Path::new(path));
     let offset = function.address.wrapping_sub(image.base);
     let run =
@@ -165,11 +166,11 @@ pub(crate) fn cache(args: &[String]) -> Result<String, String> {
         .iter()
         .map(|s| Moment { address: s.address.wrapping_sub(run.base).wrapping_add(image.base), registers: s.registers })
         .collect();
-    let body = diff::body(&image, function);
+    let body = diff::body(image, function);
     let model = model(&asmway_watch::caches().unwrap_or_default());
     let cut = if run.cut { format!("only the first {} instructions\n", run.steps.len()) } else { String::new() };
     let accesses = paths::accesses(&body, &moments);
-    Ok(cut + &paths::text(&image, function, &body, &moments) + "\n" + &caches::text(&model, &body, &accesses))
+    Ok(cut + &paths::text(image, function, &body, &moments) + "\n" + &caches::text(&model, &body, &accesses))
 }
 
 #[cfg(test)]

@@ -20,18 +20,18 @@ usage:
   asmway cycles <old program> <new program> [--runs <number>] [-- <arguments>]
   asmway cache <program> <function> [--call <number>] [-- <arguments>]
 
-exit code of diff: 0 no findings, 1 findings; 2 when a command fails
+exit code of diff: 0 no findings, 1 findings, 3 most functions have no name to compare by; 2 when a command fails
 ";
 
-/// Text for standard output, and whether there is something to look at.
+/// Text for standard output, and the exit code.
 struct Answer {
     text: String,
-    found: bool,
+    code: u8,
 }
 
 impl From<String> for Answer {
     fn from(text: String) -> Self {
-        Self { text, found: false }
+        Self { text, code: 0 }
     }
 }
 
@@ -57,7 +57,7 @@ fn main() -> ExitCode {
         Ok(answer) => match io::stdout().write_all(answer.text.as_bytes()) {
             // A reader that stops early (`| head`) is no failure.
             Err(e) if e.kind() != io::ErrorKind::BrokenPipe => ExitCode::from(2),
-            _ => ExitCode::from(u8::from(answer.found)),
+            _ => ExitCode::from(answer.code),
         },
         Err(message) => {
             eprintln!("{message}");

@@ -41,8 +41,11 @@ pub fn text(diffs: &[FunctionDiff], limit: Option<usize>) -> String {
     if left > 0 {
         let _ = writeln!(out, "{} with findings; --all shows them", counted(left, "more function"));
     }
-    if out.is_empty() {
-        out.push_str("No findings.\n");
+    let compared = compared(diffs);
+    if unknown_mostly(diffs) {
+        let _ = writeln!(out, "Compared only {}.", counted(compared, "function"));
+    } else if out.is_empty() {
+        let _ = writeln!(out, "No findings in {}.", counted(compared, "function"));
     }
     for (side, old) in [("old", true), ("new", false)] {
         let count = only(diffs, old).count();
@@ -247,6 +250,19 @@ fn unknown(diffs: &[FunctionDiff], old: bool) -> usize {
     alone(diffs, old).count() - only(diffs, old).count()
 }
 
+fn compared(diffs: &[FunctionDiff]) -> usize {
+    diffs.iter().filter(|d| d.pair.old.is_some() && d.pair.new.is_some()).count()
+}
+
+/// Whether most functions of a build could not be compared because they have no name.
+#[must_use]
+pub fn unknown_mostly(diffs: &[FunctionDiff]) -> bool {
+    [true, false].into_iter().any(|old| {
+        let all = diffs.iter().filter(|d| if old { d.pair.old.is_some() } else { d.pair.new.is_some() }).count();
+        unknown(diffs, old) > all / 2
+    })
+}
+
 fn alone(diffs: &[FunctionDiff], old: bool) -> impl Iterator<Item = &FunctionDiff> {
     diffs.iter().filter(move |d| if old { d.pair.new.is_none() } else { d.pair.old.is_none() })
 }
@@ -258,6 +274,7 @@ struct Document {
     functions: Vec<Changed>,
     only_old: Vec<String>,
     only_new: Vec<String>,
+    compared: usize,
     /// How many functions without a name have no partner.
     unnamed_old: usize,
     unnamed_new: usize,
@@ -266,7 +283,7 @@ struct Document {
 #[derive(Serialize)]
 struct Changed {
     name: String,
-    /// Raw, for other tools.
+    /// Not demangled, for other tools.
     old_symbol: Option<String>,
     new_symbol: Option<String>,
     paired_by: &'static str,
@@ -409,6 +426,7 @@ pub fn json(diffs: &[FunctionDiff]) -> String {
             .collect(),
         only_old: names(true),
         only_new: names(false),
+        compared: compared(diffs),
         unnamed_old: unknown(diffs, true),
         unnamed_new: unknown(diffs, false),
     };
@@ -451,6 +469,25 @@ mod tests {
     }
 
     #[test]
+    fn a_build_without_names_is_not_called_the_same() {
+        let one = |old, new, name: Option<&str>| FunctionDiff {
+            pair: FunctionPair { old, new, by: PairedBy::Nothing },
+            old_name: name.map(str::to_owned),
+            new_name: name.map(str::to_owned),
+            findings: vec![],
+            reasons: vec![],
+        };
+        let mut diffs = vec![one(Some(0), Some(0), Some("f")), one(Some(1), None, None)];
+        assert!(!unknown_mostly(&diffs));
+        diffs.push(one(Some(2), None, None));
+        assert!(unknown_mostly(&diffs));
+        assert_eq!(
+            text(&diffs, None),
+            "Compared only 1 function.\nNot compared, for want of a name: 2 functions of the old build, 0 of the new\n"
+        );
+    }
+
+    #[test]
     fn documents() {
         let pair = |old, new, by| FunctionPair { old, new, by };
         let diffs = [
@@ -486,7 +523,8 @@ mod tests {
         assert_eq!(json["only_old"][0], "gone");
         assert_eq!(json["unnamed_new"], 1);
         assert!(json["functions"][0]["findings"][0].get("sources").is_none());
-        assert_eq!(text(&[], None), "No findings.\n");
+        assert_eq!(json["compared"], 1);
+        assert_eq!(text(&[], None), "No findings in 0 functions.\n");
     }
 
     fn diff(findings: Vec<Finding>, reasons: Vec<Reason>) -> FunctionDiff {

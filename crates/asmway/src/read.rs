@@ -36,13 +36,19 @@ pub(crate) fn diff(args: &[String]) -> Result<Answer, String> {
     let (old, new) = (evidence(old, "--old-remarks")?, evidence(new, "--new-remarks")?);
     reasons::attach(&mut diffs, (&old.0, &old.1), (&new.0, &new.1));
     rank::sort(&mut diffs);
-    let found = diffs.iter().any(|d| !d.findings.is_empty());
+    let code = if diffs.iter().any(|d| !d.findings.is_empty()) {
+        1
+    } else if report::unknown_mostly(&diffs) {
+        3
+    } else {
+        0
+    };
     let text = if args.has("--json") {
         report::json(&diffs) + "\n"
     } else {
         report::text(&diffs, (!args.has("--all")).then_some(SHOWN))
     };
-    Ok(Answer { text, found })
+    Ok(Answer { text, code })
 }
 
 pub(crate) fn text_of(path: &str) -> Result<String, String> {
@@ -59,14 +65,15 @@ fn decode(bytes: &[u8]) -> String {
 pub(crate) fn show(args: &[String]) -> Result<String, String> {
     let args = parse(args, &["--full", "--chart"], &[])?;
     let [file, name] = args.plain.as_slice() else { return Err("asmway show needs a file and a function".to_owned()) };
-    let Build { image, lines } = open(file)?;
-    let function = function(&image, name)?;
-    let body = stages::body(&image, function);
+    let build = open(file)?;
+    let function = function(&build, name)?;
+    let Build { image, lines, .. } = &build;
+    let body = stages::body(image, function);
     if args.has("--chart") {
-        return Ok(chart::chart(&image, function, &body));
+        return Ok(chart::chart(image, function, &body));
     }
     let detail = if args.has("--full") { Detail::Full } else { Detail::Outline };
-    Ok(view::show(&image, function, &body, &lines, detail))
+    Ok(view::show(image, function, &body, lines, detail))
 }
 
 pub(crate) fn why(args: &[String]) -> Result<String, String> {
@@ -76,10 +83,11 @@ pub(crate) fn why(args: &[String]) -> Result<String, String> {
     };
     let digits = offset.trim_start_matches('@').trim_start_matches("0x");
     let offset = u64::from_str_radix(digits, 16).map_err(|_| format!("{offset} is no offset such as @1f"))?;
-    let Build { image, lines } = open(file)?;
-    let function = function(&image, name)?;
-    let body = stages::body(&image, function);
-    view::why(&image, function, &body, &lines, function.address.wrapping_add(offset))
+    let build = open(file)?;
+    let function = function(&build, name)?;
+    let Build { image, lines, .. } = &build;
+    let body = stages::body(image, function);
+    view::why(image, function, &body, lines, function.address.wrapping_add(offset))
         .ok_or_else(|| format!("no instruction starts at @{offset:x}"))
 }
 
@@ -93,7 +101,7 @@ pub(crate) fn export(args: &[String]) -> Result<String, String> {
     if fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_some()) {
         return Err(format!("{folder}: is not empty"));
     }
-    let Build { image, lines } = open(file)?;
+    let Build { image, lines, .. } = open(file)?;
     let files = tree::export(&image, &lines);
     for file in &files {
         let path = root.join(&file.path);

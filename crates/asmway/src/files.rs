@@ -6,17 +6,19 @@ use std::path::Path;
 use asmway_core::load::{LoadError, lines, load};
 use asmway_core::model::{Function, Image, Lines};
 use asmway_core::names;
+use asmway_core::renames::Renames;
 
 pub(crate) struct Build {
     pub(crate) image: Image,
     pub(crate) lines: Lines,
+    renames: Renames,
 }
 
 pub(crate) fn open(path: &str) -> Result<Build, String> {
     let path = Path::new(path);
     let shown = path.display();
     let explain = |e| match e {
-        LoadError::Format => format!("{shown}: not a PE, COFF, ELF or WebAssembly file"),
+        LoadError::Format => format!("{shown}: not a PE, COFF, ELF or WebAssembly file, nor an archive of objects"),
         LoadError::Machine => format!("{shown}: not x86-64 or AArch64"),
         LoadError::Damaged(what) => format!("{shown}: damaged {what}"),
         LoadError::OtherBuild => format!("{shown}: is of another build"),
@@ -24,7 +26,7 @@ pub(crate) fn open(path: &str) -> Result<Build, String> {
     let file = fs::read(path).map_err(|e| format!("{shown}: {e}"))?;
     let debug_path = path.with_extension("pdb");
     let mut debug = if debug_path == path { None } else { fs::read(&debug_path).ok() };
-    let image = match load(&file, debug.as_deref()) {
+    let mut image = match load(&file, debug.as_deref()) {
         Err(LoadError::OtherBuild) => {
             eprintln!("{}: is of another build, so names may be missing", debug_path.display());
             debug = None;
@@ -34,15 +36,21 @@ pub(crate) fn open(path: &str) -> Result<Build, String> {
     }
     .map_err(explain)?;
     // Without lines the rest is still true.
-    let lines = lines(&file, debug.as_deref(), &image).unwrap_or_else(|e| {
+    let mut lines = lines(&file, debug.as_deref(), &image).unwrap_or_else(|e| {
         eprintln!("{}, so source lines may be missing", explain(e));
         Lines::default()
     });
-    Ok(Build { image, lines })
+    let renames = fs::read(path.with_extension("names")).ok();
+    let renames = renames.map(|text| Renames::parse(&String::from_utf8_lossy(&text))).unwrap_or_default();
+    renames.apply(&mut image, &mut lines);
+    Ok(Build { image, lines, renames })
 }
 
 /// The one function that `text` names: its whole name, raw or for people, or else a part of only one name.
-pub(crate) fn function<'a>(image: &'a Image, text: &str) -> Result<&'a Function, String> {
+pub(crate) fn function<'a>(build: &'a Build, text: &str) -> Result<&'a Function, String> {
+    let image = &build.image;
+    let renamed = build.renames.name(text);
+    let text = renamed.as_deref().unwrap_or(text);
     let named: Vec<(&Function, String)> =
         image.functions.iter().filter_map(|f| Some((f, names::display(f.name.as_deref()?)))).collect();
     let whole = named.iter().filter(|(f, shown)| shown == text || f.name.as_deref() == Some(text));

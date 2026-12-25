@@ -17,6 +17,7 @@ pub mod passes;
 pub mod rank;
 pub mod reasons;
 pub mod remarks;
+pub mod renames;
 pub mod report;
 pub mod run;
 pub mod shape;

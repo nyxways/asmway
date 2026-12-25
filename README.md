@@ -2,7 +2,15 @@
 
 Compares the machine code of two builds and says what the source change did to it. It also shows one build and watches a run.
 
-It reads x86-64 and AArch64 PE, COFF objects and ELF, and WebAssembly modules. The `pdb` of a PE file is taken from beside it. Design: [`docs/design.md`](docs/design.md). How to get faster code with it: [`docs/reading.md`](docs/reading.md).
+It reads x86-64 and AArch64 PE, COFF objects and ELF, archives of objects (`.rlib`, `.lib`, `.a`), and WebAssembly modules. The `pdb` of a PE file is taken from beside it.
+
+A compiler that gives rustc or LLVM names that say nothing can write the real ones beside the build, `app.names` for `app.exe`: a line for each symbol, with a space before the name to show. Lines that start with `#` are left out. Functions are then shown and found by those names.
+
+```text
+__way_fn_044b196fdb49d25c v::main
+```
+
+Design: [`docs/design.md`](docs/design.md). How to get faster code with it: [`docs/reading.md`](docs/reading.md).
 
 ## Build
 
@@ -51,11 +59,19 @@ An index and a file for each function, with its outline and assembly, into a fol
 asmway export target/cases/spill/after/kernel.dll target/export
 ```
 
-What each pass of the compiler did to a function. Give the raw symbol name and a command that compiles the file again; `rustc`, `cargo rustc` and `clang` work. `--save <file>` keeps the output, `--old <file>` compares with a kept one:
+What each pass of the compiler did to a function. Give the raw symbol name and a command that compiles the file again; `rustc`, `cargo rustc`, `clang`, `opt` and `llc` work. `--save <file>` keeps the output, `--old <file>` compares with a kept one:
 
 ```sh
 asmway passes kernel --save target/before.passes -- clang -O3 -march=x86-64-v3 -ffreestanding -c -o target/kernel.o cases/c-store-to-local/before.c
 asmway passes kernel --old target/before.passes -- clang -O3 -march=x86-64-v3 -ffreestanding -c -o target/kernel.o cases/c-store-to-local/after.c
+```
+
+For any other language that uses LLVM, let its compiler write LLVM IR before the optimizer, and give that to `clang`, or to `opt` and then `llc`. Take tools of the same LLVM version and the CPU of the real build, or the passes do other things:
+
+```sh
+asmway passes kernel -- clang -O3 -march=x86-64-v3 -c -o target/kernel.o kernel.ll
+asmway passes kernel -- opt -O3 -mcpu=x86-64-v3 -o target/kernel.bc kernel.ll
+asmway passes kernel -- llc -O3 -mcpu=x86-64-v3 -filetype=obj -o target/kernel.o target/kernel.bc
 ```
 
 The next three run a program, on Windows; `cache` needs x86-64. `app.exe` stands for yours; arguments go after `--`.
@@ -91,3 +107,4 @@ asmway cache app.exe kernel -- input.bin
 | 0 | done; `diff` found nothing |
 | 1 | `diff` has findings |
 | 2 | the command failed |
+| 3 | `diff` found nothing, but most functions of a build have no name to compare by |
