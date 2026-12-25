@@ -2,7 +2,7 @@
 
 use std::arch::x86_64::_rdtsc;
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
@@ -218,13 +218,7 @@ unsafe extern "system" {
         flags: u32,
         next: *mut HANDLE,
     ) -> i32;
-    fn NtQueryInformationThread(
-        thread: HANDLE,
-        class: i32,
-        into: *mut BasicInformation,
-        size: u32,
-        written: *mut u32,
-    ) -> i32;
+    fn NtQueryInformationThread(thread: HANDLE, class: i32, into: *mut c_void, size: u32, written: *mut u32) -> i32;
 }
 
 /// `THREAD_BASIC_INFORMATION`, which windows-sys does not have either.
@@ -238,12 +232,31 @@ struct BasicInformation {
     priorities: [i32; 2],
 }
 
+/// `THREAD_LAST_SYSCALL_INFORMATION`.
+#[repr(C)]
+#[derive(Default)]
+struct LastCall {
+    argument: u64,
+    number: u16,
+}
+
+/// Whether the thread waits in a call of the system that it made. The system says what the last call of a thread was
+/// only while the thread waits in it.
+fn waits(thread: HANDLE) -> bool {
+    let mut call = LastCall::default();
+    let size = size_of::<LastCall>() as u32;
+    // SAFETY: the handle may read the thread, and class 21 writes this structure.
+    unsafe { NtQueryInformationThread(thread, 21, (&raw mut call).cast(), size, null_mut()) >= 0 }
+}
+
 /// Where the stack of the thread ends. 0 when the system does not say.
 fn stack_end(process: HANDLE, thread: HANDLE) -> u64 {
     let mut basic = BasicInformation::default();
     let size = size_of::<BasicInformation>() as u32;
     // SAFETY: the handle may query the thread, and class 0 writes this structure.
-    if unsafe { NtQueryInformationThread(thread, 0, &mut basic, size, null_mut()) } < 0 || basic.environment == 0 {
+    if unsafe { NtQueryInformationThread(thread, 0, (&raw mut basic).cast(), size, null_mut()) } < 0
+        || basic.environment == 0
+    {
         return 0;
     }
     let mut end = [0; 8];
@@ -314,6 +327,12 @@ impl Threads {
 /// be stopped as shortly as can be.
 fn stop(process: HANDLE, thread: &mut Thread, since: u64, reading: &mut Reading) -> bool {
     let handle = &thread.handle;
+    // WHY: to be stopped, a waiting thread has to run first. Where the program is busy on all the processors it may use,
+    // that takes until its turn comes, 100 ms and more.
+    if waits(handle.raw()) {
+        thread.cycles = handle.thread_cycles().unwrap_or(thread.cycles);
+        return false;
+    }
     // SAFETY: the handle is open with the right to suspend and resume.
     if unsafe { SuspendThread(handle.raw()) } == u32::MAX {
         return false;

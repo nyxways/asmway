@@ -48,6 +48,7 @@ Measured and simulated are never mixed in one number. A cache model does not kno
 
 - A timer of high resolution ticks every millisecond. Each wait varies by a quarter each way, so that the ticks do not beat with a period of the program.
 - A thread counts only when it ran for at least one part in 20 of the time since the last tick, by its cycle count. Stopping costs a thread some cycles, so a waiting one would otherwise look as if it ran.
+- A thread that waits in a call of the system is not stopped. To be stopped it would have to run first, and where the program is busy on all the processors it may use, that took 100 ms and more.
 - A thread is stopped, read and let go with nothing allocated or locked in between.
 - Threads are listed with `NtGetNextThread`: the documented way reads those of the whole system, which can take longer than many ticks. New ones are asked for at every tick, so that a thread that lives shortly is seen.
 - Modules are listed while the program runs, again when an address is in none of them: once it has ended they cannot be listed.
