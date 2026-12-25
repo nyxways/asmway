@@ -3,6 +3,8 @@ title: Pairing functions takes most of the time of diff
 priority: 2
 kind: feature
 area: core
+owner: Ore U
+branch: perf/pair-functions
 ---
 
 ## Why
