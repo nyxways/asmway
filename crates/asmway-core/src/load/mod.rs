@@ -1,5 +1,6 @@
 //! From the bytes of a file to an `Image`.
 
+mod archive;
 mod coff_lines;
 mod dwarf;
 mod elf;
@@ -49,7 +50,8 @@ pub fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError> {
     match kind(file)? {
         Kind::Pe => pe::load(file, debug),
         Kind::Elf => elf::load(file),
-        Kind::Object => object_file::load(file),
+        Kind::Object => object_file::load(file, object_file::BASE).map(|(image, _)| image),
+        Kind::Archive => archive::load(file),
         Kind::Wasm => wasm::load(file),
     }
 }
@@ -63,9 +65,14 @@ pub fn lines(file: &[u8], debug: Option<&[u8]>, image: &Image) -> Result<Lines, 
         (Kind::Pe, Some(debug)) => pdb_lines::lines(debug, image.base),
         (Kind::Wasm, _) => dwarf::wasm_lines(file, image),
         (Kind::Pe, _) => Ok(Lines::default()),
-        (Kind::Object, _) if !file.starts_with(b"\x7fELF") => coff_lines::lines(file, image),
-        (Kind::Elf | Kind::Object, _) => dwarf::lines(file, image),
+        (Kind::Archive, _) => archive::lines(file),
+        (Kind::Object, _) => object_lines(file, image),
+        (Kind::Elf, _) => dwarf::lines(file, image),
     }
+}
+
+fn object_lines(file: &[u8], image: &Image) -> Result<Lines, LoadError> {
+    if file.starts_with(b"\x7fELF") { dwarf::lines(file, image) } else { coff_lines::lines(file, image) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +80,8 @@ enum Kind {
     Pe,
     Elf,
     Object,
+    /// Object files in one file: `.rlib`, `.lib`, `.a`.
+    Archive,
     Wasm,
 }
 
@@ -83,6 +92,9 @@ const ELF_MACHINES: [u16; 2] = [62, 183];
 fn kind(file: &[u8]) -> Result<Kind, LoadError> {
     if file.starts_with(b"\0asm") {
         return Ok(Kind::Wasm);
+    }
+    if file.starts_with(b"!<arch>\n") {
+        return Ok(Kind::Archive);
     }
     if file.starts_with(b"MZ") {
         let header = u32_at(file, 0x3c)

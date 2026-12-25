@@ -11,7 +11,7 @@ use object::{
 use super::{Known, LoadError, MAX_NAMES, adr_immediate};
 use crate::model::{Arch, Image, Segment};
 
-const BASE: u64 = 0x1_0000;
+pub(super) const BASE: u64 = 0x1_0000;
 /// Sections are at least this aligned and at least this far apart, and so are the symbols from outside.
 const STEP: u64 = 16;
 /// A section header can claim any size for memory that the file does not hold.
@@ -86,7 +86,8 @@ struct Placed {
     segment: usize,
 }
 
-pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
+/// The sections start at `base`, a multiple of 64 KiB. Also gives the first address after all that the image uses.
+pub(super) fn load(file: &[u8], base: u64) -> Result<(Image, u64), LoadError> {
     if !matches!(FileKind::parse(file), Ok(FileKind::Elf32 | FileKind::Elf64 | FileKind::Coff | FileKind::CoffBig)) {
         return Err(LoadError::Format);
     }
@@ -103,7 +104,7 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
 
     // One limit for all, as many headers can name the same bytes of the file.
     let mut budget = file.len().saturating_add(ZERO_LIMIT);
-    let mut end = BASE;
+    let mut end = base;
     let mut segments: Vec<Segment> = Vec::new();
     let mut placed = BTreeMap::new();
     for section in object.sections() {
@@ -246,12 +247,13 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
             apply_a64(segment, offset, fix, value, relocation.has_implicit_addend());
         }
     }
+    let after = got.address.saturating_add(got.bytes.len() as u64);
     if !got.bytes.is_empty() {
         segments.push(Segment { address: got.address, bytes: got.bytes, executable: false, writable: false });
     }
 
     let functions = super::functions(&segments, &[functions]);
-    Ok(Image { arch, segments, functions, names, thread_offsets, ..Image::default() })
+    Ok((Image { arch, segments, functions, names, thread_offsets, ..Image::default() }, after))
 }
 
 /// (executable, writable) of a section that is in memory when the program runs. `None` for the others.
@@ -434,9 +436,13 @@ fn fixed(word: u32, fix: Fix, value: u64, place: u64, implicit: bool) -> Option<
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::elf::tests::{PROGBITS, RELA, STRTAB, SYMTAB, Section, file, rela, symbols};
     use super::*;
+
+    fn load(file: &[u8]) -> Result<Image, LoadError> {
+        super::load(file, BASE).map(|(image, _)| image)
+    }
 
     fn names(image: &Image) -> Vec<(u64, &str)> {
         image.names.iter().map(|(&address, name)| (address, name.as_str())).collect()
@@ -446,7 +452,7 @@ mod tests {
         image.functions.iter().map(|f| (f.address, f.name.as_deref())).collect()
     }
 
-    fn elf_object() -> Vec<u8> {
+    pub(in super::super) fn elf_object() -> Vec<u8> {
         // call helper; call [rip+b@GOTPCREL]; ret
         let a = vec![0xe8, 0, 0, 0, 0, 0xff, 0x15, 0, 0, 0, 0, 0xc3];
         let (symtab, strtab) = symbols(&[("a", 0x12, 1, 0, 12), ("b", 0x12, 2, 0, 1), ("helper", 0x10, 0, 0, 0)]);
