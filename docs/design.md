@@ -1,6 +1,6 @@
 # Design
 
-Status: layers 1 to 4 work; counting with `--counters` has only been run by an account without the right to it. `diff`, `show`, `why` and `export` read x86-64 and AArch64 PE, COFF objects and ELF, archives of objects, and WebAssembly modules.
+Status: layers 1 to 4 work. `diff`, `show`, `why` and `export` read x86-64 and AArch64 PE, COFF objects and ELF, archives of objects, and WebAssembly modules.
 
 ## Purpose
 
@@ -34,6 +34,8 @@ Measured and simulated are never mixed in one number. A cache model does not kno
 - Programs can be watched on Windows only. A trace needs x86-64.
 - The standard output of a watched program is discarded.
 - `profile --counters` reads hardware cache misses and branch mispredictions through ETW. It needs the right to profile the system, and virtual machines often give none; without either, only the time is shown. A hit lands some instructions after the one that missed (skid).
+- With `--counters` the program stays off the first core. On an i9-13900K with Windows 11 the counters of that core stopped 9 to 520 ms after the start, without a word from the system, so that a third of the events was counted. Off it, a loop that has to mispredict 200 million times in the mean gave 200.5 to 202.0 million in three runs.
+- Cache misses are what the processor asked memory for, also ahead of the program: 10 million loads at random places in 256 MB gave 25 million.
 
 | Need | How | Limit |
 |---|---|---|

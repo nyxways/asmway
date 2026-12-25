@@ -133,6 +133,13 @@ impl Process {
         self.handle.raw()
     }
 
+    /// Keeps the program off the first core, where there are others.
+    pub(super) fn leave_first_core(&self) {
+        if let Some(mask) = processors(&cpu_sets(&self.handle)).and_then(|all| mask_without_first_core(&all)) {
+            stay_on(&self.handle, mask);
+        }
+    }
+
     pub(super) fn id(&self) -> u32 {
         // SAFETY: the handle is open.
         unsafe { GetProcessId(self.handle.raw()) }
@@ -278,6 +285,24 @@ fn command_line(program: &OsStr, args: &[OsString]) -> Option<Vec<u16>> {
 /// Keeps the program on the fastest kind of core, where there is more than one kind, so that runs compare. Left as it
 /// is when the system does not say or does not allow it.
 fn use_fastest_cores(process: &Handle) {
+    if let Some(mask) = processors(&cpu_sets(process)).and_then(|all| fastest_mask(&all)) {
+        stay_on(process, mask);
+    }
+}
+
+/// Lets the process run only on the processors of the mask, as far as it could before.
+fn stay_on(process: &Handle, mask: usize) {
+    let (mut allowed, mut system) = (0, 0);
+    // SAFETY: the handle is open, and both are valid places for the answers.
+    let known = unsafe { GetProcessAffinityMask(process.raw(), &mut allowed, &mut system) };
+    if known != 0 && mask & allowed != 0 {
+        // SAFETY: the handle is open, and the mask is a part of what the process may use.
+        unsafe { SetProcessAffinityMask(process.raw(), mask & allowed) };
+    }
+}
+
+/// What `GetSystemCpuSetInformation` writes. Empty when it fails.
+fn cpu_sets(process: &Handle) -> Vec<u8> {
     let mut length = 0;
     // SAFETY: without a buffer the call only gives the length that is needed.
     unsafe { GetSystemCpuSetInformation(null_mut(), 0, &mut length, process.raw(), 0) };
@@ -287,51 +312,57 @@ fn use_fastest_cores(process: &Handle) {
     // SAFETY: the buffer is aligned for the records and has `size` bytes.
     let got = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), size, &mut length, process.raw(), 0) };
     if got == 0 {
-        return;
+        return Vec::new();
     }
-    let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).take(length as usize).collect();
-    let Some(fastest) = fastest_mask(&bytes) else {
-        return;
-    };
-    let (mut allowed, mut system) = (0, 0);
-    // SAFETY: the handle is open, and both are valid places for the answers.
-    let known = unsafe { GetProcessAffinityMask(process.raw(), &mut allowed, &mut system) };
-    if known != 0 && fastest & allowed != 0 {
-        // SAFETY: the handle is open, and the mask is a part of what the process may use.
-        unsafe { SetProcessAffinityMask(process.raw(), fastest & allowed) };
-    }
+    buffer.iter().flat_map(|word| word.to_le_bytes()).take(length as usize).collect()
 }
 
-/// The processors of the highest efficiency class in what `GetSystemCpuSetInformation` wrote. `None` when all are of
-/// one class, or when there are processor groups, which one mask cannot name.
-fn fastest_mask(mut records: &[u8]) -> Option<usize> {
-    let (mut lowest, mut highest, mut mask) = (u8::MAX, 0, 0usize);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Processor {
+    /// Its place in a mask.
+    bit: usize,
+    /// The same for the processors of one core.
+    core: u8,
+    /// Higher is faster.
+    class: u8,
+}
+
+/// Reads what `cpu_sets` gives. `None` when there are processor groups, which one mask cannot name.
+fn processors(mut records: &[u8]) -> Option<Vec<Processor>> {
+    let mut found = Vec::new();
     while let Some(&size) = records.first_chunk::<4>() {
         let size = u32::from_le_bytes(size) as usize;
         let Some((record, rest)) = records.split_at_checked(size).filter(|_| size >= 20) else {
             break;
         };
         records = rest;
-        // Type 0 is a CPU set: group at 12, processor in the group at 14, efficiency class at 18.
+        // Type 0 is a CPU set: group at 12, processor in the group at 14, core at 15, efficiency class at 18.
         if record.get(4..8) != Some([0; 4].as_slice()) {
             continue;
         }
-        let (Some(group), Some(&processor), Some(&class)) = (record.get(12..14), record.get(14), record.get(18)) else {
-            continue;
-        };
-        if group != [0; 2].as_slice() {
+        let Some(&[group_low, group_high, processor, core, _, _, class]) = record.get(12..19) else { continue };
+        if [group_low, group_high] != [0; 2] {
             return None;
         }
-        let bit = 1usize.checked_shl(u32::from(processor))?;
-        lowest = lowest.min(class);
-        if mask == 0 || class > highest {
-            highest = class;
-            mask = bit;
-        } else if class == highest {
-            mask |= bit;
-        }
+        found.push(Processor { bit: 1usize.checked_shl(u32::from(processor))?, core, class });
     }
-    (lowest < highest).then_some(mask)
+    Some(found)
+}
+
+fn mask(processors: impl Iterator<Item = Processor>) -> usize {
+    processors.fold(0, |mask, processor| mask | processor.bit)
+}
+
+/// The processors of the highest efficiency class. `None` when all are of one class.
+fn fastest_mask(all: &[Processor]) -> Option<usize> {
+    let highest = all.iter().map(|p| p.class).max()?;
+    all.iter().any(|p| p.class < highest).then(|| mask(all.iter().copied().filter(|p| p.class == highest)))
+}
+
+/// The processors that are not in the core of the first one.
+fn mask_without_first_core(all: &[Processor]) -> Option<usize> {
+    let first = all.iter().find(|p| p.bit == 1)?.core;
+    Some(mask(all.iter().copied().filter(|p| p.core != first)))
 }
 
 #[cfg(test)]
@@ -361,6 +392,29 @@ mod tests {
         // A lone surrogate is passed through.
         let odd = OsString::from_wide(&[0xd800]);
         assert!(command_line(OsStr::new("x"), &[odd]).is_some_and(|units| units.contains(&0xd800)));
+    }
+
+    /// Of what the system writes.
+    fn fastest_mask(records: &[u8]) -> Option<usize> {
+        super::fastest_mask(&processors(records)?)
+    }
+
+    #[test]
+    fn the_first_core_is_left_with_both_its_processors() {
+        let of = |list: &[(u8, u8)]| {
+            let record = |&(processor, core): &(u8, u8)| {
+                let mut record = record(0, processor, 0);
+                if let Some(byte) = record.get_mut(15) {
+                    *byte = core;
+                }
+                record
+            };
+            mask_without_first_core(&processors(&list.iter().flat_map(record).collect::<Vec<_>>())?)
+        };
+        assert_eq!(of(&[(0, 0), (1, 0), (2, 2), (3, 2), (4, 4)]), Some(0b1_1100));
+        // Nothing is left, and then the program stays where it is.
+        assert_eq!(of(&[(0, 0), (1, 0)]), Some(0));
+        assert_eq!(of(&[(3, 0)]), None);
     }
 
     fn record(group: u16, processor: u8, class: u8) -> Vec<u8> {
