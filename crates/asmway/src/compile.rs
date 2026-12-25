@@ -54,10 +54,12 @@ pub(crate) fn passes(args: &[String]) -> Result<String, String> {
     }
 }
 
-/// The first errors of a compiler. rustc and cargo start a line with them, clang puts the place before.
+/// The first errors of a compiler. rustc and cargo start a line with them, clang puts the place before. The LLVM tools
+/// do not call each of theirs an error, and then its first lines are given.
 fn errors(said: &str) -> String {
     let error = |l: &&str| l.starts_with("error") || l.contains(": error: ") || l.contains("fatal error: ");
-    said.lines().filter(error).take(5).collect::<Vec<_>>().join("\n")
+    let errors: Vec<&str> = said.lines().filter(error).take(5).collect();
+    if errors.is_empty() { said.lines().take(5).collect::<Vec<_>>().join("\n") } else { errors.join("\n") }
 }
 
 fn name_of(compiler: &str) -> String {
@@ -99,10 +101,14 @@ fn flags(compiler: &str, args: &[String], symbol: Option<&str>) -> Result<Vec<St
         let divider = (!args.iter().any(|a| a == "--")).then(|| "--".to_owned());
         return Ok(divider.into_iter().chain(rustc).collect());
     }
+    // Installed beside other versions, they are called `opt-22`.
+    if matches!(name.split_once('-').map_or(name.as_str(), |(tool, _)| tool), "opt" | "llc") {
+        return Ok([Some(print), only].into_iter().flatten().collect());
+    }
     if name.starts_with("clang") {
         return Ok([Some(print), only].into_iter().flatten().flat_map(|flag| ["-mllvm".to_owned(), flag]).collect());
     }
-    Err(format!("{compiler}: only rustc, cargo rustc and clang can be asked for their passes"))
+    Err(format!("{compiler}: only rustc, cargo rustc, clang, opt and llc can be asked for their passes"))
 }
 
 #[cfg(test)]
@@ -123,6 +129,10 @@ mod tests {
             flags("C:/llvm/bin/clang++.exe", &[], Some("f")).unwrap(),
             ["-mllvm", "-print-changed=quiet", "-mllvm", "-filter-print-funcs=f"]
         );
+        for tool in ["opt", "opt-22", "C:/llvm/bin/llc.exe"] {
+            assert_eq!(flags(tool, &[], Some("f")).unwrap(), ["-print-changed=quiet", "-filter-print-funcs=f"]);
+        }
+        assert!(flags("optimize", &[], Some("f")).is_err());
         assert!(flags("gcc", &[], Some("f")).is_err());
         assert_eq!(flags("rustc", &[], None).unwrap(), ["-C", "llvm-args=-print-changed=quiet"]);
         assert_eq!(flags("clang", &[], None).unwrap(), ["-mllvm", "-print-changed=quiet"]);
@@ -132,6 +142,7 @@ mod tests {
     fn errors_of_each_compiler() {
         let said = "warning: x\nerror[E0425]: no y\n  --> a.rs:1\na.c:1:2: error: no z\n1 error generated.\n";
         assert_eq!(errors(said), "error[E0425]: no y\na.c:1:2: error: no z");
+        assert_eq!(errors("opt: unknown pass name 'x'\n"), "opt: unknown pass name 'x'");
     }
 
     #[test]
