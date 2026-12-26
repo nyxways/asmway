@@ -3,6 +3,8 @@ title: show can leave out the paths that take no time
 priority: 3
 kind: feature
 area: read
+owner: Ore U
+branch: feature/hot
 ---
 
 ## Why
