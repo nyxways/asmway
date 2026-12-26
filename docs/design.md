@@ -63,7 +63,7 @@ Measured and simulated are never mixed in one number. A cache model does not kno
 
 ### Cycles
 
-The two builds run in turn, 15 times each unless `--runs` says otherwise, so that a machine that gets warmer or busier favours neither. The result is the change of the median and a 95 % range from resampling. Below 5 runs there is no comparison. Where the processor has kinds of cores, the program stays on the fastest.
+The two builds run in turn, 15 times each unless `--runs` says otherwise, so that a machine that gets warmer or busier favours neither. The result is the change of the median and a 95 % range from resampling. Below 5 runs there is no comparison. Where the processor has kinds of cores, the program stays on the fastest; so it does in `profile` and `cache`. `--cores` replaces every choice that asmway makes itself, also that of leaving the first core.
 
 ## How a function is shown
 

@@ -115,7 +115,9 @@ pub(crate) fn sample_counted(
     // WHY: on an i9-13900K with Windows 11 the counters of the first core stopped 9 to 520 ms after the start and did not
     // go on, in seven of seven runs that were looked at, and the system said nothing of it. Those of the other cores
     // counted to the end.
-    process.leave_first_core();
+    if program.cores.is_none() {
+        process.leave_first_core();
+    }
     let counting = Counting::start(process.id(), process.main_thread_id());
     let sampled = watch(&process, interval, seen)?;
     let counts = counting.and_then(|counting| counting.finish(sampled.time));
@@ -466,14 +468,14 @@ mod tests {
 
     #[test]
     fn a_missing_program_is_not_started() {
-        let program = Program { path: "no-such-program-asmway.exe".into(), args: Vec::new() };
+        let program = Program { path: "no-such-program-asmway.exe".into(), args: Vec::new(), cores: None };
         let sampled = sample(&program, Duration::from_millis(1), &mut |_| {});
         assert_eq!(sampled, Err(WatchError::Failed("start the program", 2)));
     }
 
     #[test]
     fn counting_with_or_without_the_right_still_samples_the_program() {
-        let program = Program { path: "cmd.exe".into(), args: vec!["/c".into(), "exit".into()] };
+        let program = Program { path: "cmd.exe".into(), args: vec!["/c".into(), "exit".into()], cores: None };
         let counted = sample_counted(&program, Duration::from_millis(1), &mut |_| {}).map(|(_, counters)| counters);
         assert!(matches!(
             counted,

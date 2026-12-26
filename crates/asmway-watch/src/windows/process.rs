@@ -125,8 +125,13 @@ impl Process {
             unsafe { TerminateProcess(handle.raw(), 1) };
             return Err(error);
         }
-        use_fastest_cores(&handle);
-        Ok(Self { handle, main_thread, _job: job })
+        // Dropped on an error, which ends the program.
+        let process = Self { handle, main_thread, _job: job };
+        match program.cores {
+            Some(cores) => run_on(&process.handle, cores)?,
+            None => use_fastest_cores(&process.handle),
+        }
+        Ok(process)
     }
 
     pub(super) fn raw(&self) -> HANDLE {
@@ -290,6 +295,28 @@ fn use_fastest_cores(process: &Handle) {
     }
 }
 
+/// Lets the process run on these processors only, also where it could not before.
+fn run_on(process: &Handle, cores: u64) -> Result<(), WatchError> {
+    let (mut allowed, mut system) = (0, 0);
+    // SAFETY: the handle is open, and both are valid places for the answers.
+    unsafe { GetProcessAffinityMask(process.raw(), &mut allowed, &mut system) };
+    // The system gives 0 where it does not say.
+    if let Some(core) = missing(cores, system as u64).filter(|_| system != 0) {
+        return Err(WatchError::NoCore(core));
+    }
+    // SAFETY: the handle is open.
+    if unsafe { SetProcessAffinityMask(process.raw(), cores as usize) } == 0 {
+        return Err(failed("choose the cores"));
+    }
+    Ok(())
+}
+
+/// The first of the processors that the system does not have.
+fn missing(cores: u64, system: u64) -> Option<u32> {
+    let missing = cores & !system;
+    (missing != 0).then(|| missing.trailing_zeros())
+}
+
 /// Lets the process run only on the processors of the mask, as far as it could before.
 fn stay_on(process: &Handle, mask: usize) {
     let (mut allowed, mut system) = (0, 0);
@@ -397,6 +424,29 @@ mod tests {
     /// Of what the system writes.
     fn fastest_mask(records: &[u8]) -> Option<usize> {
         super::fastest_mask(&processors(records)?)
+    }
+
+    #[test]
+    fn the_program_runs_on_the_chosen_cores() {
+        let start = |cores| {
+            let args = vec!["/c".into(), "exit".into()];
+            Process::start(&Program { path: "cmd.exe".into(), args, cores: Some(cores) })
+        };
+        let process = start(1).unwrap();
+        let (mut allowed, mut system) = (0, 0);
+        // SAFETY: the handle is open, and both are valid places for the answers.
+        unsafe { GetProcessAffinityMask(process.raw(), &mut allowed, &mut system) };
+        assert_eq!(allowed, 1);
+        if let Some(core) = missing(u64::MAX, system as u64) {
+            assert_eq!(start(1 | 1 << core).err(), Some(WatchError::NoCore(core)));
+        }
+    }
+
+    #[test]
+    fn the_first_missing_processor_is_named() {
+        assert_eq!(missing(0b0110, 0b1111), None);
+        assert_eq!(missing(0b11_0001, 0b1111), Some(4));
+        assert_eq!(missing(1 << 63, 0b1111), Some(63));
     }
 
     #[test]

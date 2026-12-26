@@ -16,9 +16,9 @@ usage:
   asmway why <file> <function> <offset>
   asmway export <file> <folder>
   asmway passes <symbol> [--save <file>] [--old <file>] -- <compile command>
-  asmway profile <program> [--runs <number>] [--save <file>] [--counters] [-- <arguments>]
+  asmway profile <program> [--runs <number>] [--save <file>] [--counters] [--cores <list>] [-- <arguments>]
   asmway profile <old saved file> <new saved file>
-  asmway cycles <old program> <new program> [--runs <number>] [-- <arguments>]
+  asmway cycles <old program> <new program> [--runs <number>] [--cores <list>] [-- <arguments>]
   asmway cache <program> <function> [--call <number>] [-- <arguments>]
 
 exit code of diff: 0 no findings, 1 findings, 3 most functions have no name to compare by; 2 when a command fails

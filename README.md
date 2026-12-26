@@ -123,6 +123,8 @@ Whether a change made it faster:
 asmway cycles old/app.exe new/app.exe --runs 30 -- input.bin
 ```
 
+`--cores 4-7,12` keeps the program of `profile` or `cycles` on these logical processors, with the numbers of the Task Manager. Without it the program stays on the fastest kind of core.
+
 ```text
 measured: 1,000 -> 900 cycles, 10.0 % fewer (10.0 to 10.0 %)
 ```

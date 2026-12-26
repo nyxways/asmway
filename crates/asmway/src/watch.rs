@@ -33,16 +33,37 @@ const LINE: u64 = 64;
 const LEVELS: [Level; 3] =
     [Level { bytes: 48 << 10, ways: 12 }, Level { bytes: 2 << 20, ways: 16 }, Level { bytes: 36 << 20, ways: 12 }];
 
-fn program(path: &str, args: &Args) -> Program {
+/// The numbers in a text like `4-7,12`, bit N for number N.
+fn cores(text: &str) -> Result<u64, String> {
+    let mut cores = 0;
+    for part in text.split(',') {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let (Ok(first), Ok(last)) = (first.parse::<u32>(), last.parse::<u32>()) else {
+            return Err("--cores needs numbers, like 4 or 4-7,12".to_owned());
+        };
+        if first > last {
+            return Err(format!("--cores: write {last}-{first}, not {part}"));
+        }
+        if last > 63 {
+            return Err("--cores goes up to 63".to_owned());
+        }
+        cores |= (first..=last).fold(0, |cores, core| cores | 1 << core);
+    }
+    Ok(cores)
+}
+
+fn program(path: &str, args: &Args) -> Result<Program, String> {
     // The system searches for a relative path with `/` in it and does not find it.
     let path = std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path));
-    Program { path, args: args.after.iter().map(OsString::from).collect() }
+    let cores = args.value("--cores").map(cores).transpose()?;
+    Ok(Program { path, args: args.after.iter().map(OsString::from).collect(), cores })
 }
 
 fn explain(error: &WatchError) -> String {
     match error {
         WatchError::System => "programs can only be watched on Windows so far".to_owned(),
         WatchError::Failed(what, code) => format!("could not {what}: error {code}"),
+        WatchError::NoCore(core) => format!("this machine has no core {core}"),
         WatchError::NotReached => "the program ended without calling the function".to_owned(),
         WatchError::NotAllowed => "this account may not profile the system".to_owned(),
         WatchError::NoCounters => "this machine does not count them".to_owned(),
@@ -137,7 +158,7 @@ fn saved(path: &str) -> Result<Saved, String> {
 }
 
 pub(crate) fn profile(args: &[String]) -> Result<Answer, String> {
-    let args = parse(args, &["--counters"], &["--runs", "--save"])?;
+    let args = parse(args, &["--counters"], &["--runs", "--save", "--cores"])?;
     let runs = runs(&args, 1)?;
     let path = match args.plain.as_slice() {
         [path] => path,
@@ -152,7 +173,7 @@ pub(crate) fn profile(args: &[String]) -> Result<Answer, String> {
         return Err("--counters goes with one run".to_owned());
     }
     let Build { image, lines, .. } = open(path)?;
-    let program = program(path, &args);
+    let program = program(path, &args)?;
     let own = file_name(Path::new(path));
     let (mut samples, mut each, mut time, mut counted) = (Samples::default(), Vec::new(), Duration::ZERO, None);
     let mut all = Paths::default();
@@ -202,10 +223,10 @@ pub(crate) fn profile(args: &[String]) -> Result<Answer, String> {
 }
 
 pub(crate) fn cycles(args: &[String]) -> Result<String, String> {
-    let args = parse(args, &[], &["--runs"])?;
+    let args = parse(args, &[], &["--runs", "--cores"])?;
     let [old, new] = args.plain.as_slice() else { return Err("asmway cycles needs two programs".to_owned()) };
     let runs = runs(&args, RUNS)?;
-    let (old, new) = (program(old, &args), program(new, &args));
+    let (old, new) = (program(old, &args)?, program(new, &args)?);
     let (mut old_cycles, mut new_cycles) = (Vec::new(), Vec::new());
     // In turn, so that a machine that gets warmer or busier does not favour one side.
     for _ in 0..runs {
@@ -254,7 +275,7 @@ pub(crate) fn cache(args: &[String]) -> Result<String, String> {
     let module = file_name(Path::new(path));
     let offset = function.address.wrapping_sub(image.base);
     let run =
-        asmway_watch::trace(&program(path, &args), &module, offset, call, STEPS).map_err(|e| not_traced(&e, call))?;
+        asmway_watch::trace(&program(path, &args)?, &module, offset, call, STEPS).map_err(|e| not_traced(&e, call))?;
     let moments: Vec<Moment> = run
         .steps
         .iter()
@@ -280,6 +301,18 @@ mod tests {
         let levels = vec![Level { bytes: 128 << 10, ways: 8 }, LEVELS[1], Level { bytes: 8 << 20, ways: 16 }];
         assert_eq!(model(&found), Caches { line: 128, levels });
         assert_eq!(model(&[]), Caches { line: 64, levels: LEVELS.to_vec() });
+    }
+
+    #[test]
+    fn cores_by_number_and_range() {
+        assert_eq!(cores("4"), Ok(0b1_0000));
+        assert_eq!(cores("0,2-4,3"), Ok(0b1_1101));
+        assert_eq!(cores("0-63"), Ok(u64::MAX));
+        for wrong in ["", "a", "1,", "-3", "1-2-3", "-"] {
+            assert_eq!(cores(wrong), Err("--cores needs numbers, like 4 or 4-7,12".to_owned()), "{wrong}");
+        }
+        assert_eq!(cores("7-4"), Err("--cores: write 4-7, not 7-4".to_owned()));
+        assert_eq!(cores("4,64"), Err("--cores goes up to 63".to_owned()));
     }
 
     #[test]

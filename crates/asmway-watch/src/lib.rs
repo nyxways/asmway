@@ -11,6 +11,9 @@ use std::time::Duration;
 pub struct Program {
     pub path: PathBuf,
     pub args: Vec<OsString>,
+    /// The logical processors that it may use, bit N for number N. `None`: the fastest kind of core, and with counters not
+    /// the first core.
+    pub cores: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +22,8 @@ pub enum WatchError {
     System,
     /// What was being done, and the error code of the system.
     Failed(&'static str, u32),
+    /// The machine has no logical processor of this number.
+    NoCore(u32),
     /// The program ended before the call that was asked for.
     NotReached,
     /// The account lacks the right to profile the system.
