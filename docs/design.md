@@ -51,7 +51,8 @@ Measured and simulated are never mixed in one number. A cache model does not kno
 - A thread counts only when it ran for at least one part in 20 of the time since the last tick, by its cycle count. Stopping costs a thread some cycles, so a waiting one would otherwise look as if it ran.
 - A thread that waits in a call of the system is not stopped. To be stopped it would have to run first, and where the program is busy on all the processors it may use, that took 100 ms and more.
 - A thread is stopped, read and let go with nothing allocated or locked in between.
-- On Linux a thread is asked to stop and stops when its turn comes, while the others go on. Four busy threads on one core gave 1,624 samples in 1,650 ms there; on Windows such a program gives far fewer.
+- On Linux a thread is asked to stop and stops when its turn comes, while the others go on. Four busy threads on one core gave 1,624 samples in 1,650 ms there.
+- On Windows a thread that is ready but not running stops only when it runs, and reading it waits for that turn. So each stop is made by one of up to 64 helper threads, which suspend, read and resume the thread, and the sampler does not wait for them. In 3 s, four busy threads on one core give 2,224 samples and 45 without the helpers, 16 threads on four cores 8,762 and 64; one thread alone gives 2,216. The shares of the functions and the work that the program got done stay the same.
 - On Linux a program is told that it ended before its last stretch is in its processor time, so asmway waits a millisecond. Without that, 768 of 1,000 short runs read too little.
 - On Windows, threads are listed with `NtGetNextThread`: the documented way reads those of the whole system, which can take longer than many ticks. New ones are asked for at every tick, so that a thread that lives shortly is seen.
 - Modules are listed while the program runs, again when an address is in none of them: once it has ended they cannot be listed.

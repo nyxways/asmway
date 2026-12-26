@@ -1,13 +1,16 @@
 //! Stops the threads of a program at intervals.
 
 use std::arch::x86_64::_rdtsc;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
-use std::ptr::{null, null_mut};
+use std::ptr::{null, null_mut, without_provenance_mut};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HANDLE, HMODULE, STILL_ACTIVE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HMODULE, STILL_ACTIVE, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64, GetThreadContext, ReadProcessMemory,
 };
@@ -15,10 +18,10 @@ use windows_sys::Win32::System::ProcessStatus::{
     EnumProcessModulesEx, GetModuleFileNameExW, GetModuleInformation, LIST_MODULES_ALL, MODULEINFO,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentThread, GetExitCodeThread, GetThreadId,
-    INFINITE, ResumeThread, SetThreadPriority, SetWaitableTimer, SuspendThread, THREAD_GET_CONTEXT,
-    THREAD_PRIORITY_HIGHEST, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, TIMER_ALL_ACCESS,
-    WaitForMultipleObjects,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcess, GetCurrentThread,
+    GetExitCodeThread, GetThreadId, INFINITE, ResumeThread, SetThreadPriority, SetWaitableTimer, SuspendThread,
+    THREAD_GET_CONTEXT, THREAD_PRIORITY_HIGHEST, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
+    TIMER_ALL_ACCESS, WaitForMultipleObjects,
 };
 
 use super::etw::Counting;
@@ -28,6 +31,9 @@ use crate::{Counts, Module, Program, Sampled, Seen, Stopped, WatchError};
 /// A thread that ran for less than one part in this many of the time since the last tick counts as waiting. Being
 /// stopped costs a thread some cycles itself, so every waiting thread would otherwise look as if it ran.
 const RAN: u64 = 20;
+/// Most helper threads. Each makes one stop at a time, and waits in it for the thread to stop, so this many threads can
+/// be stopped at once.
+const HELPERS: usize = 64;
 
 /// How often the threads that have ended are dropped at least.
 const THREADS_EVERY: Duration = Duration::from_millis(50);
@@ -60,6 +66,12 @@ struct Reading {
 }
 
 impl Reading {
+    fn new() -> Self {
+        // SAFETY: all of CONTEXT is integers, and unions and arrays of integers, so zero is a value of it.
+        let context = Context(unsafe { std::mem::zeroed() });
+        Self { context, stack: vec![0; STACK], copied: 0 }
+    }
+
     fn stopped(&self) -> Stopped<'_> {
         let c = &self.context.0;
         Stopped {
@@ -127,49 +139,233 @@ pub(crate) fn sample_counted(
 /// Lets the started program run, and samples it until it ends.
 fn watch(process: &Process, interval: Duration, seen: &mut dyn FnMut(Seen<'_>)) -> Result<Sampled, WatchError> {
     let timer = timer()?;
-    // SAFETY: all of CONTEXT is integers, and unions and arrays of integers, so zero is a value of it.
-    let context = Context(unsafe { std::mem::zeroed() });
-    let mut reading = Reading { context, stack: vec![0; STACK], copied: 0 };
-    let mut threads = Threads::default();
-    let mut modules = BTreeMap::new();
-    let mut hits = Vec::new();
-    let mut threads_due = Due::new(THREADS_EVERY);
-    let mut modules_due = Due::new(MODULES_EVERY);
-    let mut last = 0;
-    let mut random = 0x9e37_79b9_7f4a_7c15;
     // SAFETY: the handle of the calling thread is always there. A failure only means more waiting.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    let mut sampling = Sampling::default();
     // SAFETY: every x86-64 processor has the instruction.
     let started = (Instant::now(), unsafe { _rdtsc() });
     process.resume()?;
-    while !ended_before_tick(process, &timer, due_time(interval, &mut random))? {
-        let now = Instant::now();
-        if threads_due.take(now, false) {
-            threads.clear_ended(process.raw());
-        }
-        threads.add_new(process.raw());
-        // The system counts the cycles of threads with the same clock.
-        // SAFETY: every x86-64 processor has the instruction.
-        let clock = unsafe { _rdtsc() };
-        let since = clock.saturating_sub(std::mem::replace(&mut last, clock));
-        let mut unknown = false;
-        for thread in threads.open.values_mut() {
-            if stop(process.raw(), thread, since, &mut reading) {
-                let stopped = reading.stopped();
-                unknown |= !covered(&modules, stopped.address);
-                hits.push(stopped.address);
-                seen(Seen::Stopped(stopped));
-            }
-        }
-        // While the program still runs: once it has ended its modules cannot be listed.
-        if modules_due.take(now, unknown) {
-            add_modules(process.raw(), &mut modules, seen);
-        }
-    }
+    let ended = sampling.run(process, &timer, interval, seen);
+    // A helper holds the program's handle until it reports, so the reports are taken before the program is let go.
+    sampling.drain(seen);
+    ended?;
     // SAFETY: as above.
     let clock = unsafe { _rdtsc() }.saturating_sub(started.1).max(1);
     let time = started.0.elapsed().mul_f64(process.cycles()? as f64 / clock as f64);
-    Ok(Sampled { modules: modules.into_values().collect(), hits, time })
+    Ok(Sampled { modules: sampling.modules.into_values().collect(), hits: sampling.hits, time })
+}
+
+/// What a run keeps while it samples.
+#[derive(Default)]
+struct Sampling {
+    threads: Threads,
+    helpers: Helpers,
+    modules: BTreeMap<u64, Module>,
+    hits: Vec<u64>,
+}
+
+impl Sampling {
+    /// Stops the threads at each tick, until the program ends.
+    fn run(
+        &mut self,
+        process: &Process,
+        timer: &Handle,
+        interval: Duration,
+        seen: &mut dyn FnMut(Seen<'_>),
+    ) -> Result<(), WatchError> {
+        let mut threads_due = Due::new(THREADS_EVERY);
+        let mut modules_due = Due::new(MODULES_EVERY);
+        let mut last = 0;
+        let mut random = 0x9e37_79b9_7f4a_7c15;
+        while !ended_before_tick(process, timer, due_time(interval, &mut random))? {
+            let now = Instant::now();
+            if threads_due.take(now, false) {
+                self.threads.clear_ended(process.raw());
+            }
+            self.threads.add_new(process.raw());
+            // The system counts the cycles of threads with the same clock.
+            // SAFETY: every x86-64 processor has the instruction.
+            let clock = unsafe { _rdtsc() };
+            let since = clock.saturating_sub(std::mem::replace(&mut last, clock));
+            let mut unknown = false;
+            while let Ok(done) = self.helpers.reports.try_recv() {
+                unknown |= self.finish(done, seen);
+            }
+            self.start(process, since)?;
+            // While the program still runs: once it has ended its modules cannot be listed.
+            if modules_due.take(now, unknown) {
+                add_modules(process.raw(), &mut self.modules, seen);
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives every thread that is not waiting in a call of the system to a helper, which stops it at its next turn.
+    fn start(&mut self, process: &Process, since: u64) -> Result<(), WatchError> {
+        for (&id, thread) in &mut self.threads.open {
+            if self.helpers.under_way.contains(&id) {
+                continue;
+            }
+            // WHY: to be stopped, a waiting thread has to run first. Where the program is busy on all the processors it
+            // may use, that takes until its turn comes, 100 ms and more.
+            if waits(thread.handle.raw()) {
+                thread.cycles = thread.handle.thread_cycles().unwrap_or(thread.cycles);
+                continue;
+            }
+            let Some(helper) = self.helpers.free()? else { continue };
+            let Some(copy) = duplicate(thread.handle.raw()) else {
+                self.helpers.idle.push(helper);
+                continue;
+            };
+            let job = Job {
+                id,
+                thread: copy.addr(),
+                process: process.raw().addr(),
+                stack_end: thread.stack_end,
+                cycles: thread.cycles,
+                since,
+            };
+            self.helpers.send(helper, job)?;
+            self.helpers.under_way.insert(id);
+        }
+        Ok(())
+    }
+
+    /// Takes the report of a helper: the stop is passed on when the thread ran, and the helper is free again.
+    fn finish(&mut self, done: Done, seen: &mut dyn FnMut(Seen<'_>)) -> bool {
+        self.helpers.under_way.remove(&done.id);
+        self.helpers.idle.push(done.helper);
+        if let Some(thread) = self.threads.open.get_mut(&done.id) {
+            thread.cycles = done.cycles;
+        }
+        let Some(stop) = done.stop else { return false };
+        let unknown = !covered(&self.modules, stop.address);
+        self.hits.push(stop.address);
+        seen(Seen::Stopped(Stopped { address: stop.address, registers: stop.registers, stack: stop.stack.as_slice() }));
+        unknown
+    }
+
+    /// Takes the reports that are still to come, as the helpers may still read the program.
+    fn drain(&mut self, seen: &mut dyn FnMut(Seen<'_>)) {
+        while !self.helpers.under_way.is_empty() {
+            let Ok(done) = self.helpers.reports.recv() else { return };
+            self.finish(done, seen);
+        }
+    }
+}
+
+/// The helper threads, and the threads that they are stopping.
+struct Helpers {
+    /// One channel for each helper, in order of their numbers.
+    jobs: Vec<Sender<Job>>,
+    /// Helpers that have no stop to make.
+    idle: Vec<usize>,
+    /// Threads that a helper is stopping, until it reports.
+    under_way: BTreeSet<u32>,
+    report: Sender<Done>,
+    reports: Receiver<Done>,
+}
+
+impl Default for Helpers {
+    fn default() -> Self {
+        let (report, reports) = mpsc::channel();
+        Self { jobs: Vec::new(), idle: Vec::new(), under_way: BTreeSet::new(), report, reports }
+    }
+}
+
+impl Helpers {
+    /// A helper that has no stop to make, or a new one while there is room for it.
+    fn free(&mut self) -> Result<Option<usize>, WatchError> {
+        if let Some(helper) = self.idle.pop() {
+            return Ok(Some(helper));
+        }
+        if self.jobs.len() >= HELPERS {
+            return Ok(None);
+        }
+        let helper = self.jobs.len();
+        let (jobs, received) = mpsc::channel();
+        let report = self.report.clone();
+        std::thread::Builder::new().spawn(move || helper_loop(received, report, helper)).map_err(|error| {
+            let code = error.raw_os_error().and_then(|code| u32::try_from(code).ok()).unwrap_or(0);
+            WatchError::Failed("start a helper", code)
+        })?;
+        self.jobs.push(jobs);
+        Ok(Some(helper))
+    }
+
+    fn send(&self, helper: usize, job: Job) -> Result<(), WatchError> {
+        match self.jobs.get(helper) {
+            Some(jobs) if jobs.send(job).is_ok() => Ok(()),
+            _ => Err(WatchError::Failed("stop a thread", 0)),
+        }
+    }
+}
+
+/// A stop for a helper. The thread is a copy of its handle, which the helper closes.
+struct Job {
+    id: u32,
+    /// The address of the handle, so that the job can be sent to the helper.
+    thread: usize,
+    /// The address of the handle of the program.
+    process: usize,
+    stack_end: u64,
+    cycles: u64,
+    since: u64,
+}
+
+/// What a helper reports: the stop of a thread, when it ran since it was last looked at.
+struct Done {
+    id: u32,
+    helper: usize,
+    cycles: u64,
+    stop: Option<Stop>,
+}
+
+/// A running thread at the moment it was stopped, with the stack that was copied of it.
+struct Stop {
+    address: u64,
+    registers: [u64; 16],
+    stack: Vec<u8>,
+}
+
+impl Job {
+    /// Stops the thread and reads it. The handle is closed after that.
+    fn run(self, reading: &mut Reading, helper: usize) -> Done {
+        let Some(handle) = Handle::new(without_provenance_mut(self.thread)) else {
+            return Done { id: self.id, helper, cycles: self.cycles, stop: None };
+        };
+        let mut thread = Thread { handle, stack_end: self.stack_end, cycles: self.cycles };
+        let found = stop(without_provenance_mut(self.process), &mut thread, self.since, reading).then(|| {
+            let stopped = reading.stopped();
+            Stop { address: stopped.address, registers: stopped.registers, stack: stopped.stack.to_vec() }
+        });
+        Done { id: self.id, helper, cycles: thread.cycles, stop: found }
+    }
+}
+
+/// Makes the stops that it is given, one at a time, and reports each. The wait for a thread to stop is here, so that
+/// the sampler does not wait for it.
+fn helper_loop(jobs: Receiver<Job>, report: Sender<Done>, helper: usize) {
+    // WHY: a helper is woken when its thread stops, and runs before the threads that are not stopped, so that the
+    // thread is let go at once.
+    // SAFETY: the pseudo handle of this thread. A failure only leaves the priority as it was.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    let mut reading = Reading::new();
+    for job in jobs {
+        if report.send(job.run(&mut reading, helper)).is_err() {
+            return;
+        }
+    }
+}
+
+/// A copy of a thread's handle, which the helper closes. `None` when the system gives none.
+fn duplicate(thread: HANDLE) -> Option<HANDLE> {
+    let mut copy = null_mut();
+    // SAFETY: returns a constant pseudo handle.
+    let this = unsafe { GetCurrentProcess() };
+    // SAFETY: a handle that is not open makes the call fail; `copy` is a valid place for the answer.
+    let copied = unsafe { DuplicateHandle(this, thread, this, &mut copy, 0, 0, DUPLICATE_SAME_ACCESS) };
+    (copied != 0).then_some(copy)
 }
 
 fn timer() -> Result<Handle, WatchError> {
@@ -325,17 +521,10 @@ impl Threads {
     }
 }
 
-/// Reads the thread, if it ran since the last tick. A thread is stopped, read and let go. While it runs, the system does
-/// not count its cycles, so they are only right while it is stopped. Nothing here may allocate or lock: the thread is to
-/// be stopped as shortly as can be.
+/// Stops the thread, reads it if it ran since it was last looked at, and lets it go, with nothing allocated or locked
+/// in between. Only a helper calls this, as it waits for the thread to stop.
 fn stop(process: HANDLE, thread: &mut Thread, since: u64, reading: &mut Reading) -> bool {
     let handle = &thread.handle;
-    // WHY: to be stopped, a waiting thread has to run first. Where the program is busy on all the processors it may use,
-    // that takes until its turn comes, 100 ms and more.
-    if waits(handle.raw()) {
-        thread.cycles = handle.thread_cycles().unwrap_or(thread.cycles);
-        return false;
-    }
     // SAFETY: the handle is open with the right to suspend and resume.
     if unsafe { SuspendThread(handle.raw()) } == u32::MAX {
         return false;

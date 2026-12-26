@@ -28,6 +28,10 @@ All notable changes to this project are written here. The format follows [Keep a
 - `cycles` compares the two runs of each turn, and the build that runs first alternates, so a busy machine hides less of a change.
 - C++ names of the Itanium form, such as `_ZN3foo3barEv`, are shown demangled, and found by the shown name.
 
+### Fixed
+
+- `profile` on Windows no longer waits for each thread that is ready but not running before it stops the next one.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added
