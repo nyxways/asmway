@@ -19,6 +19,7 @@ All notable changes to this project are written here. The format follows [Keep a
 
 - `asmway` alone shows what to start with, and an error says what to write instead, such as a name or a command that is close to a mistyped one.
 - `show` and `why` name the variables that only the debug information names.
+- `show` of a program with a large PDB takes about half the time.
 
 ## [0.1.0] - 2026-12-26
 

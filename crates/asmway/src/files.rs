@@ -18,8 +18,9 @@ pub(crate) struct Build {
     pub(crate) lines: Lines,
     renames: Renames,
     path: PathBuf,
+    file: Vec<u8>,
     /// The PDB that belongs to it.
-    debug: Option<PathBuf>,
+    debug: Option<Vec<u8>>,
     /// The file with what the user gave the places of the build.
     pub(crate) notes: PathBuf,
 }
@@ -72,8 +73,7 @@ pub(crate) fn read(path: &str) -> Result<Option<Build>, String> {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => eprintln!("{}: {e}", notes.display()),
     }
-    let debug = debug.map(|_| debug_path);
-    Ok(Some(Build { image, lines, renames, path: path.to_owned(), debug, notes }))
+    Ok(Some(Build { image, lines, renames, path: path.to_owned(), file, debug, notes }))
 }
 
 /// Why a file cannot be read, and what could be meant.
@@ -170,13 +170,8 @@ pub(crate) fn with_legend<'a>(mut text: String, builds: impl IntoIterator<Item =
 impl Build {
     /// Read only when a command asks for them: they are most of the debug information.
     pub(crate) fn types(&self) -> Types {
-        let read = |path: &Path| fs::read(path).map_err(|e| e.to_string());
-        let types = read(&self.path).and_then(|file| {
-            let debug = self.debug.as_deref().map(read).transpose()?;
-            types(&file, debug.as_deref(), &self.image).map_err(|_| "damaged debug information".to_owned())
-        });
-        types.unwrap_or_else(|e| {
-            eprintln!("{}: {e}, so types are missing", self.path.display());
+        types(&self.file, self.debug.as_deref(), &self.image).unwrap_or_else(|_| {
+            eprintln!("{}: damaged debug information, so types are missing", self.path.display());
             Types::default()
         })
     }

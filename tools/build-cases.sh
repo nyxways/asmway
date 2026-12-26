@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds both sides of every case into target/cases/<case>/<side>/: kernel.dll, kernel.pdb, kernel.s, remarks.txt,
 # wasm/kernel.wasm and wasm/kernel.s, and for C and C++ a64/kernel.o and a64/kernel.s.
-# With two arguments, the cases of another folder into another one.
+# With two arguments, the cases of another folder into another one. Without, target/cases/shown/ too: a build without
+# optimization, for the names of fields and types.
 set -eu
 cd "$(dirname "$0")/.."
 for dir in "${1:-cases}"/*/; do
@@ -44,3 +45,11 @@ for dir in "${1:-cases}"/*/; do
         esac || { grep -v remark "$out/remarks.txt" | grep -A5 error >&2; exit 1; }
     done
 done
+if [ $# -eq 0 ]; then
+    source=crates/asmway/tests/shown/shown.rs
+    out=target/cases/shown
+    if ! [ "$out/shown.dll" -nt "$source" ] || ! [ "$out/shown.dll" -nt rust-toolchain.toml ]; then
+        mkdir -p "$out"
+        rustc --edition 2024 --crate-type cdylib -C opt-level=0 -C debuginfo=2 -o "$out/shown.dll" "$source"
+    fi
+fi

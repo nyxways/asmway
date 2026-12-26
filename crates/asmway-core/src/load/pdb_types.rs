@@ -1,13 +1,13 @@
 //! Variables from a PDB, with their sizes.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Cursor;
-
-use pdb::PDB;
+use std::ops::Range;
 
 use super::Known;
 use super::codeview_types::{Reader, basic_size, size as number};
-use super::pdb_lines::{Bytes, Records, modules, section_starts, stream, type_key};
+use super::msf::Container;
+use super::pdb_lines::{Bytes, Records, modules, section_starts, type_key};
 use crate::model::Arch;
 
 pub(super) const S_LDATA32: u16 = 0x110c;
@@ -30,7 +30,7 @@ fn read(debug: &[u8], base: u64) -> Option<Vec<Known>> {
     let (type_stream, symbols) = streams(debug)?;
     let types = Types::new(Records::new(&type_stream));
     let mut found = Found { types: &types, sections: &symbols.sections, base, entries: BTreeMap::new() };
-    symbols.lists.iter().for_each(|list| found.add(list));
+    symbols.lists().for_each(|list| found.add(list));
     let known = |(address, entry): (u64, Entry)| Known { address, size: entry.size, name: Some(entry.name.2) };
     Some(found.entries.into_iter().map(known).collect())
 }
@@ -39,7 +39,7 @@ fn read(debug: &[u8], base: u64) -> Option<Vec<Known>> {
 pub(super) fn types(debug: &[u8], base: u64, arch: Arch) -> Option<crate::types::Types> {
     let (type_stream, symbols) = streams(debug)?;
     let mut reader = Reader::new(Records::new(&type_stream), arch);
-    for list in &symbols.lists {
+    for list in symbols.lists() {
         reader.symbols(list, |section, offset| {
             let start = symbols.sections.get(usize::from(section).checked_sub(1)?)?;
             base.checked_add(start.checked_add(offset)?.into())
@@ -48,21 +48,29 @@ pub(super) fn types(debug: &[u8], base: u64, arch: Arch) -> Option<crate::types:
     Some(reader.finish())
 }
 
-struct Symbols {
+struct Symbols<'s> {
     /// Where each section starts.
     sections: Vec<u32>,
     /// The global ones, then those of each module.
-    lists: Vec<Vec<u8>>,
+    streams: Vec<(Cow<'s, [u8]>, Range<usize>)>,
+}
+
+impl Symbols<'_> {
+    fn lists(&self) -> impl Iterator<Item = &[u8]> {
+        self.streams.iter().filter_map(|(stream, part)| stream.get(part.clone()))
+    }
 }
 
 /// The stream of the types, and the symbols.
-fn streams(debug: &[u8]) -> Option<(Vec<u8>, Symbols)> {
-    let mut pdb = PDB::open(Cursor::new(debug)).ok()?;
-    let dbi = stream(&mut pdb, 3, debug.len())?;
-    let sections = section_starts(&mut pdb, &dbi, debug.len()).ok()?;
-    let types = stream(&mut pdb, 2, debug.len()).unwrap_or_default();
+fn streams(debug: &[u8]) -> Option<(Cow<'_, [u8]>, Symbols<'_>)> {
+    let pdb = Container::open(debug)?;
+    let dbi = pdb.stream(3, debug.len())?;
+    let sections = section_starts(&pdb, &dbi, debug.len()).ok()?;
+    let types = pdb.stream(2, debug.len()).unwrap_or_default();
     let globals = dbi.get(20..).and_then(|rest| Bytes(rest).u16())?;
-    let mut lists = vec![stream(&mut pdb, globals, debug.len()).unwrap_or_default()];
+    let all = pdb.stream(globals, debug.len()).unwrap_or_default();
+    let end = all.len();
+    let mut streams = vec![(all, 0..end)];
     // Statics inside of functions are in the modules only.
     let mut read = BTreeSet::new();
     let mut room = debug.len().saturating_mul(2);
@@ -70,14 +78,13 @@ fn streams(debug: &[u8]) -> Option<(Vec<u8>, Symbols)> {
         if !read.insert(module.stream) {
             continue;
         }
-        let Some(mut bytes) = stream(&mut pdb, module.stream, room.min(debug.len())) else { continue };
+        let Some(bytes) = pdb.stream(module.stream, room.min(debug.len())) else { continue };
         room = room.saturating_sub(bytes.len());
         // After a signature of 4 bytes.
-        bytes.truncate(module.symbols);
-        bytes.drain(..bytes.len().min(4));
-        lists.push(bytes);
+        let end = module.symbols.min(bytes.len());
+        streams.push((bytes, 4..end));
     }
-    Some((types, Symbols { sections, lists }))
+    Some((types, Symbols { sections, streams }))
 }
 
 struct Entry {

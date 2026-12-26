@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use super::{Field, Type, TypeId, TypeKind, Types};
+use super::{Field, Name, Type, TypeId, TypeKind, Types};
 
 /// Types in types end here, so that one that has itself in it ends too.
 const MAX_DEPTH: usize = 32;
@@ -136,10 +136,10 @@ impl Types {
                         }
                         return known(path, element);
                     };
-                    element = element_of(&one.name).or(element);
-                    slice |= one.name.starts_with('&') || one.name.starts_with("core::slice::iter::Iter");
+                    element = element_of(one.name.raw()).or(element);
+                    slice |= is_slice(&one.name);
                     // The layers of a library around one thing say nothing.
-                    if only.is_none() || !is_of_library(&one.name) {
+                    if only.is_none() || !is_of_library(one.name.raw()) {
                         path.push('.');
                         path.push_str(if field.name.is_empty() { "-" } else { &field.name });
                     }
@@ -215,7 +215,7 @@ impl Types {
             match &one.kind {
                 TypeKind::Fields { word, fields } => {
                     let field = self.field_at(word, fields, part)?;
-                    if self.only(fields).is_none() || !is_of_library(&one.name) {
+                    if self.only(fields).is_none() || !is_of_library(one.name.raw()) {
                         path.push('.');
                         path.push_str(&field.name);
                     }
@@ -250,7 +250,7 @@ impl Types {
                     let next = fields.iter().filter(|next| next.offset > field.offset).min_by_key(|next| next.offset);
                     let next = next.and_then(|next| next.of).and_then(|of| self.plain(of));
                     alone = !next.is_some_and(|(_, next)| matches!(next.kind, TypeKind::Array { .. }));
-                    if self.only(fields).is_none() || !is_of_library(&one.name) {
+                    if self.only(fields).is_none() || !is_of_library(one.name.raw()) {
                         path.push('.');
                         path.push_str(&field.name);
                     }
@@ -291,7 +291,7 @@ impl Types {
                     };
                 }
                 TypeKind::Fields { word: "struct", fields } => {
-                    element = element_of(&one.name).or(element);
+                    element = element_of(one.name.raw()).or(element);
                     id = self.only(fields)?.of?;
                 }
                 TypeKind::Fields { word: "enum", fields } => {
@@ -318,7 +318,7 @@ impl Types {
             let mut by_name = HashMap::new();
             for (at, one) in self.list.iter().enumerate() {
                 if !one.name.is_empty() && one.size.is_some_and(|size| size > 0) {
-                    by_name.entry(one.name.clone()).or_insert(at);
+                    by_name.entry(one.name.raw().to_owned()).or_insert(at);
                 }
             }
             by_name
@@ -332,7 +332,14 @@ impl Types {
     }
 }
 
+/// A reference to several values, or what goes through them. A PDB writes `ref$<slice2$<u8> >` for `&[u8]`.
+fn is_slice(name: &Name) -> bool {
+    ["&", "ref$<", "ref_mut$<", "core::slice::iter::Iter"].iter().any(|start| name.raw().starts_with(start))
+}
+
+/// The name is as in the debug information. A PDB puts that of an `enum` in `enum2$<..>`.
 fn is_of_library(name: &str) -> bool {
+    let name = name.strip_prefix("enum2$<").unwrap_or(name);
     ["core::", "alloc::", "std::"].iter().any(|prefix| name.starts_with(prefix))
 }
 
@@ -360,8 +367,17 @@ fn element_of(name: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn names_as_a_pdb_has_them() {
+        assert!(is_of_library("enum2$<core::option::Option<app::Item> >") && is_of_library("alloc::vec::Vec<u8>"));
+        assert!(!is_of_library("enum2$<app::Kind>"));
+        assert!(is_slice(&"ref$<slice2$<u8> >".into()) && is_slice(&"&[u8]".into()));
+        let of = "alloc::raw_vec::RawVec<enum2$<core::option::Option<u8> >,alloc::alloc::Global>";
+        assert_eq!(element_of(of).as_deref(), Some("enum2$<core::option::Option<u8> >"));
+    }
+
     fn kind(name: &str, size: u64, kind: TypeKind) -> Type {
-        Type { name: name.to_owned(), size: Some(size), kind }
+        Type { name: name.into(), size: Some(size), kind }
     }
 
     fn fields(word: &'static str, fields: &[(&str, u64, TypeId)]) -> TypeKind {

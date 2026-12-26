@@ -141,7 +141,7 @@ Only passes that change something worth saying get a line. With two builds, they
 - The core is a row of stages that only share the types of `model.rs`: load, decode, blocks and loops, stack, shape, pairing, findings, report.
 - The functions of a build are worked on by all cores (`parallel.rs`); the result does not depend on how many there are.
 - `isa.rs` is the one place that asks which instruction set the code has: decoding, instruction text, the condition of a jump, what sets flags, register names. The stages after it know none. Each set keeps its own instruction meaning; control flow, loops, data flow and pairing are shared.
-- Decoders from crates: `iced-x86`, `yaxpeax-arm`, `wasmparser`; `object` and `pdb` for the containers, `addr2line` for DWARF. Vector instructions are decoded.
+- Decoders from crates: `iced-x86`, `yaxpeax-arm`, `wasmparser`; `object` for the containers, `pdb` for the functions of a PDB, `addr2line` for DWARF. Vector instructions are decoded.
 - Rust and clang (C and C++) come first. Another language, such as Zig, is added when it is needed or asked for. Names come as data, not as code: a language that writes a `.names` file beside its build needs nothing here for them (`renames.rs`). There are no plugins; a table is all that was needed so far. What a language needs of its own: how its names read when it writes no such file, which of its functions never return, and how its compiler is asked for remarks and passes.
 - Output for people, and JSON (`diff --json`) for agents that edit, build and compare in a loop.
 

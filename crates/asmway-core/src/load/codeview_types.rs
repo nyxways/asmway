@@ -6,8 +6,7 @@ use super::pdb_lines::{Bytes, PROCEDURES, Records, procedure, type_key, type_nam
 use super::pdb_types::{FORWARD, S_GDATA32, S_LDATA32};
 use crate::a64;
 use crate::model::{Arch, Reg};
-use crate::names;
-use crate::types::{At, Field, Global, Local, Span, Type, TypeId, TypeKind, Types};
+use crate::types::{At, Field, Global, Local, Name, Span, Type, TypeId, TypeKind, Types};
 use crate::values::Holder;
 
 const S_END: u16 = 0x0006;
@@ -110,10 +109,10 @@ impl<'a> Reader<'a> {
         }
         let one = if index >> 8 & 7 == 0 {
             let (name, size) = basic(index)?;
-            Type { name: name.to_owned(), size: Some(size), kind: TypeKind::Plain }
+            Type { name: name.into(), size: Some(size), kind: TypeKind::Plain }
         } else {
             let size = Some(if index >> 8 & 7 == 6 { 8 } else { 4 });
-            Type { name: String::new(), size, kind: TypeKind::Pointer(self.basic(index & 0xff)) }
+            Type { name: Name::default(), size, kind: TypeKind::Pointer(self.basic(index & 0xff)) }
         };
         let id = self.types.list.len();
         self.types.list.push(one);
@@ -125,7 +124,7 @@ impl<'a> Reader<'a> {
         let record = *self.records.items.get(at)?;
         let mut bytes = Bytes(record);
         let kind = bytes.u16()?;
-        let unnamed = |size, kind| Some(Type { name: String::new(), size, kind });
+        let unnamed = |size, kind| Some(Type { name: Name::default(), size, kind });
         match kind {
             LF_MODIFIER => {
                 let of = bytes.u32()?;
@@ -135,7 +134,7 @@ impl<'a> Reader<'a> {
                 let (of, attributes) = (bytes.u32()?, bytes.u32()?);
                 unnamed(Some(u64::from(attributes >> 13 & 0x3f)), TypeKind::Pointer(self.id(of)))
             }
-            LF_PROCEDURE | LF_MFUNCTION => Some(Type { name: "fn".to_owned(), ..Type::default() }),
+            LF_PROCEDURE | LF_MFUNCTION => Some(Type { name: "fn".into(), ..Type::default() }),
             LF_ARRAY => {
                 let of = bytes.u32()?;
                 bytes.u32()?;
@@ -153,7 +152,7 @@ impl<'a> Reader<'a> {
                 let raw = String::from_utf8_lossy(raw);
                 let last = raw.rfind("::<").and_then(|at| raw.get(at + 2..)).unwrap_or(&raw);
                 let unnamed = last.starts_with("<unnamed") || last.starts_with("<anonymous");
-                let name = if unnamed { String::new() } else { names::display(&raw) };
+                let name = if unnamed { Name::default() } else { Name::from(&*raw) };
                 if properties & FORWARD != 0 {
                     return Some(Type { name, ..Type::default() });
                 }
@@ -330,7 +329,7 @@ impl<'a> Reader<'a> {
             (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(())?;
             let TypeKind::Fields { fields, .. } = &types.get(field.of)?.kind else { return None };
             let value = fields.iter().find(|field| field.name == "value")?;
-            let name = &types.get(value.of)?.name;
+            let name = types.get(value.of)?.name.raw();
             // The path before it can have generic arguments with paths in them.
             let start = name.rfind("::").map_or(0, |at| at + 2);
             Some((name.get(start..)?.to_owned(), field.offset.checked_add(value.offset)?, value.of))

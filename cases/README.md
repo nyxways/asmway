@@ -52,6 +52,8 @@ The table is what the machine code shows with rustc 1.98.1 (LLVM 22.1.8), `-C op
 
 `expected.txt` has the findings that `asmway diff` must give for `kernel`, written from the assembly before the tool gave its first answer. For the 13 cases from `arc-clone-in-loop` on, the file was made from the answer of the tool, and then compared with a reading of the assembly by one who did not know that answer. Its first line is the number of instructions on each side that can be reached, the padding inside the function included, but not the `ud2` after a panic call: when that is not right, the compiler makes other code, and the file has to be written again. `sh tools/check.sh` compares them.
 
+`tools/build-cases.sh` also builds [`shown.rs`](../crates/asmway/tests/shown/shown.rs), whose names of fields and types from a real PDB are compared with `expected.txt` beside it. `ASMWAY_WRITE=1 cargo test -p asmway --test shown` writes that file again.
+
 The eight from `depth-scan-stats` on are from the pairs of [`docs/experiments/unseen-pairs.md`](../docs/experiments/unseen-pairs.md), whose rules the tool did not have when it first saw them. Their files are its answers after the repairs, compared with the assembly by others.
 
 `expected-wasm.txt` and `expected-a64.txt` have the findings for wasm32 with `simd128` and, of the C and C++ cases, for aarch64-linux-gnu. They were made and compared in the same way. Where the reading and the file say different things, it is this:

@@ -8,8 +8,7 @@ use super::LoadError;
 use super::dwarf::{Reader, Sections, damaged};
 use crate::a64;
 use crate::model::{Arch, Image, Reg};
-use crate::names;
-use crate::types::{At, Field, Global, Local, Span, Type, TypeId, TypeKind, Types};
+use crate::types::{At, Field, Global, Local, Name, Span, Type, TypeId, TypeKind, Types};
 use crate::values::Holder;
 
 type Entry<'a> = gimli::DebuggingInformationEntry<Reader<'a>>;
@@ -118,19 +117,19 @@ impl Collected<'_> {
                 Some(Around::Path(own.map_or_else(|| path.to_owned(), |own| full(&own))))
             }
             gimli::DW_TAG_base_type | gimli::DW_TAG_unspecified_type => {
-                let name = own.unwrap_or_default();
+                let name = own.unwrap_or_default().into();
                 self.put(from, entry, Type { name, size, kind: TypeKind::Plain });
                 Some(Around::Nothing)
             }
             gimli::DW_TAG_pointer_type | gimli::DW_TAG_reference_type | gimli::DW_TAG_rvalue_reference_type => {
                 let of = self.of(from, entry);
                 let size = size.or(Some(from.unit.encoding().address_size.into()));
-                self.put(from, entry, Type { name: own.unwrap_or_default(), size, kind: TypeKind::Pointer(of) });
+                self.put(from, entry, Type { name: own.unwrap_or_default().into(), size, kind: TypeKind::Pointer(of) });
                 Some(Around::Nothing)
             }
             gimli::DW_TAG_typedef => {
                 let of = self.of(from, entry);
-                self.put(from, entry, Type { name: named, size: None, kind: TypeKind::Alias(of) });
+                self.put(from, entry, Type { name: named.into(), size: None, kind: TypeKind::Alias(of) });
                 Some(Around::Nothing)
             }
             gimli::DW_TAG_const_type
@@ -138,17 +137,17 @@ impl Collected<'_> {
             | gimli::DW_TAG_restrict_type
             | gimli::DW_TAG_atomic_type => {
                 let of = self.of(from, entry);
-                self.put(from, entry, Type { name: String::new(), size: None, kind: TypeKind::Alias(of) });
+                self.put(from, entry, Type { name: Name::default(), size: None, kind: TypeKind::Alias(of) });
                 Some(Around::Nothing)
             }
             gimli::DW_TAG_subroutine_type => {
-                self.put(from, entry, Type { name: "fn".to_owned(), ..Type::default() });
+                self.put(from, entry, Type { name: "fn".into(), ..Type::default() });
                 Some(Around::Nothing)
             }
             gimli::DW_TAG_array_type => {
                 let of = self.of(from, entry);
                 let kind = TypeKind::Array { of, counts: Vec::new() };
-                let id = self.put(from, entry, Type { name: String::new(), size, kind })?;
+                let id = self.put(from, entry, Type { name: Name::default(), size, kind })?;
                 Some(Around::Type(id, String::new()))
             }
             gimli::DW_TAG_subrange_type => {
@@ -168,13 +167,13 @@ impl Collected<'_> {
             | gimli::DW_TAG_interface_type => {
                 let word = if entry.tag() == gimli::DW_TAG_union_type { "union" } else { "struct" };
                 let kind = TypeKind::Fields { word, fields: Vec::new() };
-                self.whole_or_not(from, entry, named, Type { name: String::new(), size, kind })
+                self.whole_or_not(from, entry, named, Type { name: Name::default(), size, kind })
             }
             gimli::DW_TAG_enumeration_type => self.whole_or_not(
                 from,
                 entry,
                 named,
-                Type { name: String::new(), size, kind: TypeKind::Values(Vec::new()) },
+                Type { name: Name::default(), size, kind: TypeKind::Values(Vec::new()) },
             ),
             gimli::DW_TAG_enumerator => {
                 if let Around::Type(id, _) = around
@@ -263,7 +262,7 @@ impl Collected<'_> {
         if declared {
             one = Type::default();
         }
-        one.name = named.clone();
+        one.name = named.as_str().into();
         let id = self.put(from, entry, one)?;
         if !declared && !named.is_empty() {
             self.whole.entry(named.clone()).or_insert(id);
@@ -404,14 +403,11 @@ impl Collected<'_> {
         for at in 0..self.types.list.len() {
             let Some(one) = self.types.list.get(at) else { continue };
             if one.kind == TypeKind::Plain && one.size.is_none() {
-                let whole = self.whole.get(&one.name).and_then(|&whole| self.types.list.get(whole)).cloned();
+                let whole = self.whole.get(one.name.raw()).and_then(|&whole| self.types.list.get(whole)).cloned();
                 if let (Some(whole), Some(slot)) = (whole, self.types.list.get_mut(at)) {
                     *slot = whole;
                 }
             }
-        }
-        for one in &mut self.types.list {
-            one.name = names::display(&one.name);
         }
         self.types.name_unnamed();
         self.types

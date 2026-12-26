@@ -1,0 +1,52 @@
+kernel
+  line: shown::Line*
+  words: &[&str]
+  extra: u64
+  length: u64
+  why: alloc::string::String
+  at: u64
+shown::find
+  line: shown::Line*
+  id: u32
+  iter: core::iter::adapters::enumerate::Enumerate<core::slice::iter::Iter<shown::Item> >
+  at: u64
+  item: shown::Item*
+shown::kernel::{closure#0}
+  : shown::kernel::{closure#0}*
+  word: &str*
+shown::length
+  line: shown::Line*
+  id: u32
+  item: shown::Item*
+  next: shown::Item**
+  next: u64
+  many: u64
+  few: u32
+  residual: core::result::Result<core::convert::Infallible, shown::Fault>
+    next
+    residual.Bad.why.buf.ptr
+    residual.Bad.why.len
+    residual.Bad.at
+
+shown::Fault  32 bytes  enum
+shown::Fault+0x0  Empty  shown::Fault::Empty
+shown::Fault+0x0  Bad  shown::Fault::Bad
+shown::Fault+0x0  tag  u64
+shown::Fault::Bad  32 bytes  struct
+shown::Fault::Bad+0x0  why  alloc::string::String
+shown::Fault::Bad+0x18  at  u64
+shown::Fault::Empty  32 bytes  struct
+shown::Fault::Variant0  32 bytes  struct
+shown::Fault::Variant0+0x0  value  shown::Fault::Empty
+shown::Fault::Variant1  32 bytes  struct
+shown::Fault::Variant1+0x0  value  shown::Fault::Bad
+shown::Fault::VariantNames  4 bytes  enum
+shown::Fault::VariantNames = 0  Empty
+shown::Fault::VariantNames = 1  Bad
+shown::Item  40 bytes  struct
+shown::Item+0x0  name  alloc::string::String
+shown::Item+0x18  next  core::option::Option<alloc::boxed::Box<shown::Item, alloc::alloc::Global>>
+shown::Item+0x20  id  u32
+shown::Line  48 bytes  struct
+shown::Line+0x0  last  core::option::Option<(u64, u32)>
+shown::Line+0x18  items  alloc::vec::Vec<shown::Item,alloc::alloc::Global>

@@ -26,7 +26,7 @@ impl Types {
     fn name_within(&self, id: Option<TypeId>, depth: u32) -> String {
         let Some(one) = self.get(id).filter(|_| depth < MAX_DEPTH) else { return "?".to_owned() };
         if !one.name.is_empty() {
-            return one.name.clone();
+            return one.name.to_string();
         }
         match &one.kind {
             // C has no type for nothing.
@@ -92,7 +92,7 @@ pub fn list(types: &Types, only: Option<&BTreeSet<TypeId>>) -> String {
         if !one.name.is_empty() && only.is_none_or(|only| only.contains(&id)) {
             let text = described(types, one);
             if !text.is_empty() {
-                texts.entry(&one.name).or_default().insert(text);
+                texts.entry(&*one.name).or_default().insert(text);
             }
         }
     }

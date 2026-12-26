@@ -682,7 +682,7 @@ mod tests {
 
     #[test]
     fn types_and_variables_are_those_of_what_is_written() {
-        let kind = |name: &str| Type { name: name.to_owned(), size: Some(8), kind: TypeKind::Plain };
+        let kind = |name: &str| Type { name: name.into(), size: Some(8), kind: TypeKind::Plain };
         let fields = |of| TypeKind::Fields { word: "struct", fields: vec![Field::new("at".to_owned(), 0, Some(of))] };
         let list = vec![
             kind("u64"),

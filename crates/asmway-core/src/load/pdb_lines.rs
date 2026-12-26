@@ -1,17 +1,14 @@
 //! Source lines and inlined functions from a PDB, and the parts of CodeView that COFF object files share with it.
 //!
 //! The streams are read here: the line and inline site parsers of the `pdb` crate panic on damaged data, and it does
-//! not say which stream a module is in. Only the container (MSF) is left to the crate.
+//! not say which stream a module is in.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::Cursor;
-
-use pdb::{PDB, StreamIndex};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::LoadError;
+use super::msf::Container;
 use crate::model::{Frame, LineRange, Lines};
-
-pub(super) type Container<'s> = PDB<'s, Cursor<&'s [u8]>>;
 
 /// Inline sites nested deeper than this are left out, so that one range cannot have any number of frames.
 const MAX_DEPTH: usize = 128;
@@ -28,15 +25,15 @@ const DEBUG_S_INLINEELINES: u32 = 0xf6;
 
 /// `base` is the image base. That the PDB belongs to the image is checked by `pdb::functions` already.
 pub(super) fn lines(debug: &[u8], base: u64) -> Result<Lines, LoadError> {
-    let mut pdb = PDB::open(Cursor::new(debug)).map_err(|_| LoadError::Damaged("PDB"))?;
-    let dbi = stream(&mut pdb, 3, debug.len()).ok_or(LoadError::Damaged("PDB debug information"))?;
-    let sections = section_starts(&mut pdb, &dbi, debug.len())?;
+    let pdb = Container::open(debug).ok_or(LoadError::Damaged("PDB"))?;
+    let dbi = pdb.stream(3, debug.len()).ok_or(LoadError::Damaged("PDB debug information"))?;
+    let sections = section_starts(&pdb, &dbi, debug.len())?;
     let modules = modules(&dbi).ok_or(LoadError::Damaged("PDB modules"))?;
 
     // What is missing of these only takes names away.
-    let names_stream = named_stream(&mut pdb, b"/names", debug.len()).unwrap_or_default();
-    let type_stream = stream(&mut pdb, 2, debug.len()).unwrap_or_default();
-    let id_stream = stream(&mut pdb, 4, debug.len()).unwrap_or_default();
+    let names_stream = named_stream(&pdb, b"/names", debug.len()).unwrap_or_default();
+    let type_stream = pdb.stream(2, debug.len()).unwrap_or_default();
+    let id_stream = pdb.stream(4, debug.len()).unwrap_or_default();
     let strings = string_buffer(&names_stream).unwrap_or_default();
     let mut reader = Reader::new(strings, Records::new(&type_stream), Records::new(&id_stream), debug.len());
 
@@ -46,7 +43,7 @@ pub(super) fn lines(debug: &[u8], base: u64) -> Result<Lines, LoadError> {
         if !read.insert(module.stream) {
             continue;
         }
-        let Some(bytes) = stream(&mut pdb, module.stream, room.min(debug.len())) else { continue };
+        let Some(bytes) = pdb.stream(module.stream, room.min(debug.len())) else { continue };
         room = room.saturating_sub(bytes.len());
         reader.module(&module, &bytes, |section, offset| {
             let start = sections.get(usize::from(section).checked_sub(1)?)?;
@@ -57,16 +54,8 @@ pub(super) fn lines(debug: &[u8], base: u64) -> Result<Lines, LoadError> {
     Ok(reader.finish())
 }
 
-/// A stream of at most `limit` bytes. A longer one than the file repeats pages.
-pub(super) fn stream(pdb: &mut Container<'_>, number: u16, limit: usize) -> Option<Vec<u8>> {
-    let stream = pdb.raw_stream(StreamIndex(number)).ok()??;
-    let bytes = stream.as_slice();
-    (bytes.len() <= limit).then(|| bytes.to_vec())
-}
-
-/// Looked up here because the crate's lookup by name panics on a damaged table.
-fn named_stream(pdb: &mut Container<'_>, name: &[u8], limit: usize) -> Option<Vec<u8>> {
-    let info = stream(pdb, 1, limit)?;
+fn named_stream<'s>(pdb: &Container<'s>, name: &[u8], limit: usize) -> Option<Cow<'s, [u8]>> {
+    let info = pdb.stream(1, limit)?;
     let mut bytes = Bytes(&info);
     // Version, signature, age and GUID.
     bytes.take(28)?;
@@ -83,7 +72,7 @@ fn named_stream(pdb: &mut Container<'_>, name: &[u8], limit: usize) -> Option<Ve
         let at = bytes.size()?;
         let number = bytes.u32()?;
         if buffer.get(at..).and_then(|rest| Bytes(rest).cstr()) == Some(name) {
-            return stream(pdb, u16::try_from(number).ok()?, limit);
+            return pdb.stream(u16::try_from(number).ok()?, limit);
         }
     }
     None
@@ -101,7 +90,7 @@ fn string_buffer(stream: &[u8]) -> Option<&[u8]> {
 }
 
 /// The address of each section, relative to the image base.
-pub(super) fn section_starts(pdb: &mut Container<'_>, dbi: &[u8], limit: usize) -> Result<Vec<u32>, LoadError> {
+pub(super) fn section_starts(pdb: &Container<'_>, dbi: &[u8], limit: usize) -> Result<Vec<u32>, LoadError> {
     const DAMAGED: LoadError = LoadError::Damaged("PDB section headers");
     let field = |at: usize| dbi.get(at..).and_then(|rest| Bytes(rest).u32());
     // The sizes of the parts between the 64 bytes of the header and the debug header, in the header's order.
@@ -117,7 +106,7 @@ pub(super) fn section_starts(pdb: &mut Container<'_>, dbi: &[u8], limit: usize) 
         return Err(LoadError::Damaged("PDB of an image that was rearranged after linking"));
     }
     let number = debug_header.get(10..).and_then(|rest| Bytes(rest).u16()).ok_or(DAMAGED)?;
-    let headers = stream(pdb, number, limit).ok_or(DAMAGED)?;
+    let headers = pdb.stream(number, limit).ok_or(DAMAGED)?;
     headers.chunks(40).map(|header| header.get(12..).and_then(|rest| Bytes(rest).u32()).ok_or(DAMAGED)).collect()
 }
 
@@ -177,7 +166,7 @@ impl<'a> Bytes<'a> {
     }
 
     /// A `u32` that counts bytes or items.
-    fn size(&mut self) -> Option<usize> {
+    pub(super) fn size(&mut self) -> Option<usize> {
         usize::try_from(self.u32()?).ok()
     }
 
@@ -290,22 +279,28 @@ fn function_name(ids: &Records<'_>, types: &Records<'_>, index: u32) -> Option<S
     })
 }
 
-/// Strings, each once.
+/// Strings, each once, by numbers in the order that they came in.
 #[derive(Default)]
-struct Names {
-    list: Vec<String>,
-    ids: BTreeMap<String, usize>,
-}
+struct Names(HashMap<String, usize>);
 
 impl Names {
-    fn add(&mut self, name: String) -> usize {
-        if let Some(&id) = self.ids.get(&name) {
+    fn add(&mut self, name: Cow<'_, str>) -> usize {
+        if let Some(&id) = self.0.get(&*name) {
             return id;
         }
-        let id = self.list.len();
-        self.list.push(name.clone());
-        self.ids.insert(name, id);
+        let id = self.0.len();
+        self.0.insert(name.into_owned(), id);
         id
+    }
+
+    fn list(self) -> Vec<String> {
+        let mut list = vec![String::new(); self.0.len()];
+        for (name, id) in self.0 {
+            if let Some(slot) = list.get_mut(id) {
+                *slot = name;
+            }
+        }
+        list
     }
 }
 
@@ -654,6 +649,8 @@ pub(super) struct Reader<'a> {
     file_at: BTreeMap<u32, Option<usize>>,
     files: Names,
     functions: Names,
+    /// Index into `functions` by the number of an inlined function. Most are inlined many times.
+    inlined: HashMap<u32, Option<usize>>,
     /// Addresses of the procedures read. Folded functions share one, and the first is taken.
     seen: BTreeSet<u64>,
     budget: usize,
@@ -670,6 +667,7 @@ impl<'a> Reader<'a> {
             file_at: BTreeMap::new(),
             files: Names::default(),
             functions: Names::default(),
+            inlined: HashMap::new(),
             seen: BTreeSet::new(),
             // Procedures that overlap, or name one stream many times, would otherwise multiply the work.
             budget: len.saturating_mul(4),
@@ -678,7 +676,7 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn finish(self) -> Lines {
-        Lines { ranges: flatten(self.ranges), files: self.files.list, functions: self.functions.list }
+        Lines { ranges: flatten(self.ranges), files: self.files.list(), functions: self.functions.list() }
     }
 
     /// `checksums` is the subsection that a file number of the module is an offset into.
@@ -692,7 +690,7 @@ impl<'a> Reader<'a> {
         let starts = start == 0 || self.strings.get(start - 1) == Some(&0);
         let name = self.strings.get(start..).filter(|_| starts).and_then(|rest| Bytes(rest).cstr());
         let name = name.filter(|name| !name.is_empty());
-        let file = name.map(|name| self.files.add(String::from_utf8_lossy(name).into()));
+        let file = name.map(|name| self.files.add(String::from_utf8_lossy(name)));
         self.file_at.insert(at, file);
         file
     }
@@ -734,8 +732,8 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let end = procedure.offset.saturating_add(procedure.len);
-            let name = (!procedure.name.is_empty())
-                .then(|| self.functions.add(String::from_utf8_lossy(procedure.name).into()));
+            let name =
+                (!procedure.name.is_empty()).then(|| self.functions.add(String::from_utf8_lossy(procedure.name)));
             let mut sites = vec![Site { parent: 0, depth: 0, function: name }];
             let mut rows = Vec::new();
 
@@ -759,8 +757,10 @@ impl<'a> Reader<'a> {
             }
 
             for inlined in &procedure.inlined {
-                let function = function_name(&self.ids, &self.types, inlined.inlinee);
-                let function = function.map(|name| self.functions.add(name));
+                let function = *self.inlined.entry(inlined.inlinee).or_insert_with(|| {
+                    let name = function_name(&self.ids, &self.types, inlined.inlinee)?;
+                    Some(self.functions.add(name.into()))
+                });
                 let site = sites.len();
                 sites.push(Site { parent: inlined.parent, depth: inlined.depth, function });
                 // Without its first line a site still says which function the code is of.

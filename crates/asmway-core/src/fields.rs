@@ -558,7 +558,7 @@ mod tests {
     const VEC: TypeId = 8;
 
     fn types() -> Types {
-        let kind = |name: &str, size, kind| Type { name: name.to_owned(), size: Some(size), kind };
+        let kind = |name: &str, size, kind| Type { name: name.into(), size: Some(size), kind };
         let field = |name: &str, offset, of| Field::new(name.to_owned(), offset, Some(of));
         let fields = |word, fields| TypeKind::Fields { word, fields };
         let node = vec![

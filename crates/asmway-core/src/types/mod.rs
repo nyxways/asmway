@@ -1,11 +1,13 @@
 //! The types and the variables that debug information describes.
 
+mod name;
 mod path;
 mod text;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
+pub use name::Name;
 pub(crate) use path::{Inside, Pointee};
 pub(crate) use text::own_globals;
 pub use text::{globals, list, locals, used};
@@ -30,7 +32,7 @@ pub struct Types {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Type {
     /// For people. Empty for one that is named after what it is made of.
-    pub name: String,
+    pub name: Name,
     pub size: Option<u64>,
     pub kind: TypeKind,
 }
@@ -123,30 +125,38 @@ impl Types {
         while let Some(at) = left.pop() {
             let Some(one) = self.list.get(at).filter(|one| !one.name.is_empty()) else { continue };
             let parts: Vec<(TypeId, String)> = match &one.kind {
-                TypeKind::Alias(Some(of)) => vec![(*of, one.name.clone())],
+                TypeKind::Alias(of) => {
+                    of.and_then(|of| self.unnamed(of)).map(|of| (of, one.name.to_string())).into_iter().collect()
+                }
                 TypeKind::Fields { fields, .. } => fields
                     .iter()
-                    .filter_map(|field| Some((field.of?, format!("{}::{}", one.name, field.name))))
+                    .filter_map(|field| Some((self.unnamed(field.of?)?, format!("{}::{}", one.name, field.name))))
                     .collect(),
                 _ => Vec::new(),
             };
-            for (mut of, name) in parts {
-                // An array of them has no name either. Bounded, because damage can make a circle.
-                for _ in 0..self.list.len() {
-                    match self.list.get(of) {
-                        Some(Type { kind: TypeKind::Array { of: Some(inner), .. }, .. }) => of = *inner,
-                        _ => break,
-                    }
-                }
-                if let Some(part) = self.list.get_mut(of)
-                    && part.name.is_empty()
-                    && matches!(part.kind, TypeKind::Fields { .. } | TypeKind::Values(_))
-                {
-                    part.name = name;
+            for (of, name) in parts {
+                // Two parts can have one type.
+                if let Some(part) = self.list.get_mut(of).filter(|part| part.name.is_empty()) {
+                    part.name = Name::plain(name);
                     left.push(of);
                 }
             }
         }
+    }
+
+    /// The type itself or the element of an array, when it has parts and no name.
+    fn unnamed(&self, mut of: TypeId) -> Option<TypeId> {
+        // An array of them has no name either. Bounded, because damage can make a circle.
+        for _ in 0..self.list.len() {
+            match self.list.get(of)? {
+                Type { kind: TypeKind::Array { of: Some(inner), .. }, .. } => of = *inner,
+                one => {
+                    let has_parts = matches!(one.kind, TypeKind::Fields { .. } | TypeKind::Values(_));
+                    return (has_parts && one.name.is_empty()).then_some(of);
+                }
+            }
+        }
+        None
     }
 
     /// Adds those of the next object of an archive.

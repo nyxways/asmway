@@ -355,7 +355,7 @@ fn a_variable_has_its_type_and_declaration() {
     let image = program();
     let lines = Lines::default();
     let index = Index::new(vec![Source { name: "app.exe", image: &image, lines: &lines }]);
-    let count = Type { name: "u64".to_owned(), size: Some(8), kind: TypeKind::Plain };
+    let count = Type { name: "u64".into(), size: Some(8), kind: TypeKind::Plain };
     let global = Global { of: Some(0), source: Some(("src/app.rs".to_owned(), 7)) };
     let types = [Types { list: vec![count], globals: [(DATA + 0x40, global)].into(), ..Types::default() }];
     let symbols = index.seek("app::count").unwrap().symbols;

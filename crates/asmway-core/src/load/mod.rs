@@ -6,6 +6,7 @@ mod coff_lines;
 mod dwarf;
 mod dwarf_types;
 mod elf;
+mod msf;
 mod object_file;
 mod pdb;
 mod pdb_lines;
