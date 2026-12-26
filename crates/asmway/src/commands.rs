@@ -71,10 +71,17 @@ pub(crate) const COMMANDS: [Command; 13] = [
     Command {
         name: "refs",
         group: READ,
-        what: "who calls a function, or reads and writes a variable",
+        what: "who calls a function, or reads and writes a variable or a field",
         forms: &["<file>... <name> [options]"],
         options: &[ALL, JSON],
-        more: None,
+        more: Some((
+            "names:",
+            &[
+                ("parse_header", "a function"),
+                ("token_count+0x18", "a variable, or a place in it"),
+                ("app::Store.items", "a field of a type"),
+            ],
+        )),
         example: "refs app.exe token_count",
         run: |args| refer::refs(args).map(Answer::from),
     },

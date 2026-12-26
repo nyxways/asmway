@@ -6,6 +6,7 @@ use std::path::Path as FilePath;
 use serde::Serialize;
 
 use super::calls::{Branch, Path, Row, Tree};
+use super::field::FieldUses;
 use super::query::{Place, Sought};
 use super::{Defined, Index, Kind, Symbol, Use, UseKind};
 use crate::chart::escape;
@@ -176,6 +177,27 @@ pub fn references(index: &Index<'_>, sought: &Sought, types: &[Types], limit: Op
     if hidden > 0 {
         let calls = if hidden == 1 { "1 call has".to_owned() } else { format!("{hidden} calls have") };
         text.push_str(&format!("{calls} a target that is not known and may be to it\n"));
+    }
+    text
+}
+
+/// Everything that uses the field, at most `limit` lines.
+#[must_use]
+pub fn field_references(index: &Index<'_>, field: &FieldUses, limit: Option<usize>) -> String {
+    let limit = limit.unwrap_or(usize::MAX);
+    let mut text = format!("{}: {}\n", field.name, plural(field.uses.len(), "reference"));
+    let row = |(one, name): &(Use, Option<String>)| {
+        let mut cells = vec![one.kind.word().to_owned(), index.place(one.file, one.address)];
+        cells.push(name.clone().unwrap_or_default());
+        cells.extend(index.file(one.file));
+        cells.push(shown_line(index.source(one)));
+        cells
+    };
+    text.push_str(&table(&field.uses.iter().take(limit).map(row).collect::<Vec<_>>()));
+    more(&mut text, field.uses.len().saturating_sub(limit));
+    if field.unknown > 0 {
+        let count = plural(field.unknown, "instruction");
+        text.push_str(&format!("{count} may be more: the type of what they read or write is not known\n"));
     }
     text
 }
@@ -521,6 +543,37 @@ pub fn references_json(index: &Index<'_>, sought: &Sought, types: &[Types]) -> S
         unknown_calls: index.hidden_calls(sought, &uses),
         references: uses.iter().map(row).collect(),
     })
+}
+
+#[must_use]
+pub fn field_references_json(index: &Index<'_>, field: &FieldUses) -> String {
+    #[derive(Serialize)]
+    struct FieldRow {
+        kind: &'static str,
+        from: Option<String>,
+        file: String,
+        address: String,
+        /// Such as `store.items.len`.
+        used: Option<String>,
+        source: Option<SourceRow>,
+    }
+    #[derive(Serialize)]
+    struct References {
+        name: String,
+        references: Vec<FieldRow>,
+        /// Instructions that read or write something whose type is not known.
+        unknown_uses: usize,
+    }
+    let row = |(one, name): &(Use, Option<String>)| FieldRow {
+        kind: one.kind.word(),
+        from: one.from.map(|from| index.name(from).to_owned()),
+        file: index.files.get(one.file).map(|file| file.name.to_owned()).unwrap_or_default(),
+        address: format!("0x{:x}", one.address),
+        used: name.clone(),
+        source: source_row(index.source(one)),
+    };
+    let references = field.uses.iter().map(row).collect();
+    json(References { name: field.name.clone(), references, unknown_uses: field.unknown })
 }
 
 #[must_use]

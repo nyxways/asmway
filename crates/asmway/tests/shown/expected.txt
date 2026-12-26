@@ -11,9 +11,13 @@ shown::find
   iter: core::iter::adapters::enumerate::Enumerate<core::slice::iter::Iter<shown::Item> >
   at: u64
   item: shown::Item*
+    item.id
+    item.id
 shown::kernel::{closure#0}
   : shown::kernel::{closure#0}*
   word: &str*
+    word.data_ptr
+    word.length
 shown::length
   line: shown::Line*
   id: u32
@@ -23,6 +27,11 @@ shown::length
   many: u64
   few: u32
   residual: core::result::Result<core::convert::Infallible, shown::Fault>
+    item.next
+    item.next
+    line.last.tag
+    line.last.Some.__0
+    line.last.Some.{__1}
     next
     residual.Bad.why.buf.ptr
     residual.Bad.why.len
@@ -50,3 +59,13 @@ shown::Item+0x20  id  u32
 shown::Line  48 bytes  struct
 shown::Line+0x0  last  core::option::Option<(u64, u32)>
 shown::Line+0x18  items  alloc::vec::Vec<shown::Item,alloc::alloc::Global>
+
+shown::Line.items
+  Address line.items in shown::find
+  Address line.items in shown::find
+shown::Item.name.len
+shown::Fault.Bad.at
+  Read residual.Bad.at in shown::length
+  Read e.Bad.at in core::result::impl$27::branch<&shown::Item, shown::Fault>
+  Read residual.Bad.at in core::result::impl$28::from_residual<usize, shown::Fault, shown::Fault>
+  Read e.Bad.at in core::result::impl$28::from_residual<usize, shown::Fault, shown::Fault>

@@ -98,6 +98,20 @@ write +0x18  app::read_token+0x19    src/token.rs:5
 
 A name can be an address such as `0x140001320`, or have an offset: `token_count+0x18`. A call through a pointer has no known target, so `refs` says how many there are when one of them may be to the function.
 
+With debug information, `refs` also takes a field of a type, whichever variable or pointer it is reached through:
+
+```sh
+asmway refs app.exe app::Store.items
+```
+
+```text
+app::Store.items: 3 references
+read     app::total+0x1c  store.items.len    src/store.rs:31
+write    app::load+0xd6   self.items.buf     src/store.rs:12
+address  app::clear+0x7b  app.store.items    src/main.rs:40
+210 instructions may be more: the type of what they read or write is not known
+```
+
 What you find out can stay with the build. Give a place a name, a note or both, and the other commands show it:
 
 ```sh

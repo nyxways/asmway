@@ -1,6 +1,7 @@
 //! Who defines, calls, reads and writes what, across the functions of one or more files.
 
 mod calls;
+mod field;
 mod query;
 mod report;
 mod uses;
@@ -10,8 +11,10 @@ use std::collections::HashMap;
 pub(crate) use uses::target;
 
 pub use calls::{Limits, Path, Tree};
+pub use field::FieldUses;
 pub use query::{Place, Sought, is_like};
 pub use report::{calls, definitions, definitions_json, path, path_chart, path_json, references, references_json};
+pub use report::{field_references, field_references_json};
 pub use report::{tree, tree_chart, tree_json};
 
 use crate::model::{Image, Lines};

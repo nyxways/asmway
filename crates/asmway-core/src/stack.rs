@@ -380,6 +380,15 @@ pub(crate) fn frames(cfg: &Cfg) -> Vec<[Option<i64>; 2]> {
 
 #[must_use]
 pub fn spills(cfg: &Cfg) -> Spills {
+    accesses(cfg).spills()
+}
+
+/// From here up, other code can write the frame, less the stack pointer at the entry.
+pub(crate) fn open(cfg: &Cfg) -> i64 {
+    accesses(cfg).open
+}
+
+fn accesses(cfg: &Cfg) -> Accesses {
     let mut accesses = Accesses {
         slots: BTreeMap::new(),
         open: i64::MAX,
@@ -422,7 +431,7 @@ pub fn spills(cfg: &Cfg) -> Spills {
             accesses.give_array(from);
         }
     }
-    accesses.spills()
+    accesses
 }
 
 #[cfg(test)]

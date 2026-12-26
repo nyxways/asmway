@@ -4,10 +4,11 @@
 //! copies, sums and loads. Where the paths to an instruction do not agree on what a register points to, nothing is said.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
-use crate::index::target;
+use crate::index::{UseKind, target};
 use crate::model::{Arch, Cfg, Class, Flow, Function, Image, Insn, Mem, Reg, Sum};
-use crate::types::{At, Inside, Local, Pointee, TypeId, Types};
+use crate::types::{At, Inside, Local, Pointee, TypeId, Types, Wanted};
 use crate::values::Holder;
 use crate::{isa, stack};
 
@@ -27,6 +28,8 @@ enum Place {
     /// This far from what the register held that the debug information counts places from.
     Near(Reg, i64),
     Fixed(u64),
+    /// Nothing is known of it but that it is the value that the instruction of this number put in the register.
+    Same(usize, Reg),
     /// No address, but a number that is `rest` more than a multiple of `step`, or `rest` itself where that is 0.
     Number {
         step: u64,
@@ -40,7 +43,7 @@ struct Pointer {
     /// From where a value of the type starts.
     offset: i64,
     /// What the pointer is called. `None`: it is one of several, and the type names it.
-    name: Option<String>,
+    name: Option<Rc<str>>,
     /// The name is the one of what is there, and not of a pointer to it.
     is_object: bool,
     /// There are more values of the type after this one.
@@ -49,20 +52,87 @@ struct Pointer {
     any: bool,
 }
 
-type State = Vec<Option<Place>>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct State {
+    regs: Vec<Option<Place>>,
+    /// Whole registers that were put in the stack frame, by the address less the stack pointer at the entry.
+    slots: BTreeMap<i64, Place>,
+}
+
+impl State {
+    fn reg(&self, reg: Reg) -> Option<&Place> {
+        self.regs.get(usize::from(reg.0))?.as_ref()
+    }
+
+    fn forget(&mut self, which: impl Fn(&Place) -> bool) {
+        self.regs.iter_mut().filter(|place| place.as_ref().is_some_and(&which)).for_each(|place| *place = None);
+        self.slots.retain(|_, place| !which(place));
+    }
+}
 
 /// What the memory operand of each instruction is, as far as it is known.
 #[must_use]
 pub fn of(image: &Image, function: &Function, cfg: &Cfg, types: &Types) -> Fields {
+    let mut fields = Fields::new();
+    each(image, function, cfg, types, |insn, used| {
+        if let Some(name) = used.name {
+            fields.insert(insn.address, name);
+        }
+    });
+    fields
+}
+
+/// An instruction that uses a field, and its operand in the names of the source.
+pub(crate) type FieldUse = (u64, UseKind, Option<String>);
+
+/// The instructions that use the field, and how many use memory behind a pointer to something that is not known.
+pub(crate) fn uses(
+    image: &Image,
+    function: &Function,
+    cfg: &Cfg,
+    types: &Types,
+    wanted: &Wanted,
+) -> (Vec<FieldUse>, usize) {
+    let (mut found, mut unknown) = (Vec::new(), 0);
+    each(image, function, cfg, types, |insn, used| {
+        let mem = insn.facts.mem;
+        let Some((of, offset, size)) = used.place else {
+            let behind = |mem: Mem| mem.base.is_some_and(|base| base != Reg::SP && base != Reg::BP);
+            unknown += usize::from(mem.is_some_and(behind));
+            return;
+        };
+        if types.reaches(of, offset, size, wanted) {
+            let kind = match mem {
+                Some(mem) if mem.read && mem.write => UseKind::Update,
+                Some(mem) if mem.write => UseKind::Write,
+                Some(mem) if mem.read => UseKind::Read,
+                _ => UseKind::Address,
+            };
+            found.push((insn.address, kind, used.name));
+        }
+    });
+    (found, unknown)
+}
+
+/// What an instruction uses or makes the address of.
+#[derive(Default)]
+struct Used {
+    name: Option<String>,
+    /// A type, how far into it, and how many bytes.
+    place: Option<(TypeId, u64, u64)>,
+}
+
+fn each(image: &Image, function: &Function, cfg: &Cfg, types: &Types, mut found: impl FnMut(&Insn, Used)) {
     if types.list.is_empty() {
-        return Fields::new();
+        return;
     }
     let locals: Vec<Local<'_>> = types.locals.at(function.address).collect();
     let held = held(cfg, &locals);
-    let walk = Walk { image, function, cfg, types, locals, held, frames: stack::frames(cfg) };
+    let walk = Walk { image, function, cfg, types, locals, held, frames: stack::frames(cfg), open: stack::open(cfg) };
     let mut states: Vec<Option<State>> = vec![None; cfg.blocks.len()];
     if let Some(first) = states.first_mut() {
-        *first = Some(vec![None; REGS]);
+        let regs = (0..).map(|reg| Some(Place::Same(usize::MAX, Reg(reg)))).take(REGS).collect();
+        *first = Some(State { regs, slots: BTreeMap::new() });
     }
     let mut work = vec![0];
     // Ends: what is known of a register only gets less.
@@ -86,17 +156,15 @@ pub fn of(image: &Image, function: &Function, cfg: &Cfg, types: &Types) -> Field
             }
         }
     }
-    let mut fields = Fields::new();
     for (state, block) in states.into_iter().zip(&cfg.blocks) {
         let Some(mut state) = state else { continue };
         for at in block.first..block.end {
-            let name = walk.step(at, &mut state);
-            if let (Some(name), Some(insn)) = (name, cfg.insns.get(at)) {
-                fields.insert(insn.address, name);
+            let used = walk.step(at, &mut state);
+            if let Some(insn) = cfg.insns.get(at) {
+                found(insn, used);
             }
         }
     }
-    fields
 }
 
 /// For each instruction, the variables that have a place before it: their number and the number of the place.
@@ -122,6 +190,8 @@ struct Walk<'a> {
     locals: Vec<Local<'a>>,
     held: Vec<Vec<(usize, usize)>>,
     frames: Vec<[Option<i64>; 2]>,
+    /// From here up, other code can write the stack frame.
+    open: i64,
 }
 
 /// A name and what is there.
@@ -155,14 +225,16 @@ impl Walk<'_> {
         }
     }
 
-    /// The name of the memory that the instruction uses or makes the address of. Then `state` is the one after it.
-    fn step(&self, at: usize, state: &mut State) -> Option<String> {
-        let insn = self.cfg.insns.get(at)?;
+    /// Then `state` is the one after the instruction.
+    fn step(&self, at: usize, state: &mut State) -> Used {
+        let Some(insn) = self.cfg.insns.get(at) else { return Used::default() };
         for (local, place, part) in self.places(at) {
             self.learn(at, local, place, part, state);
         }
         let facts = &insn.facts;
-        let mut named = facts.mem.and_then(|mem| self.memory(at, insn, mem, state));
+        let there = facts.mem.and_then(|mem| Some((self.memory(at, insn, mem, state)?, u64::from(mem.size))));
+        let mut named = there.as_ref().and_then(|(pointer, size)| self.named(pointer, *size));
+        let mut place = there.and_then(|(pointer, size)| Some((pointer.of, self.element(&pointer)?.1, size)));
         let made = facts.sets.map(|sum| (sum.to, self.sum(at, insn, sum, state)));
         // The address of a field. One of the whole says nothing.
         if facts.mem.is_none()
@@ -170,39 +242,50 @@ impl Walk<'_> {
             && pointer.offset != 0
         {
             named = self.start(pointer).map(|name| Named { name, pointee: None });
+            place = self.element(pointer).map(|(_, offset)| (pointer.of, offset, 1));
         }
         let loaded = named.as_ref().filter(|_| self.is_load(insn)).and_then(|named| {
             let pointee = named.pointee?;
-            let name = Some(named.name.clone()).filter(|name| name.len() <= MAX_PATH);
+            let name = Some(named.name.as_str()).filter(|name| name.len() <= MAX_PATH).map(Rc::from);
             let pointer =
                 Pointer { of: pointee.of, offset: 0, name, is_object: false, array: pointee.array, any: false };
             Some(Place::To(pointer))
         });
-        let mut writes = facts.writes;
+        let loaded = loaded.or_else(|| {
+            let from = facts.mem.filter(|_| self.is_load(insn)).and_then(|mem| self.on_stack(at, mem))?;
+            state.slots.get(&from).cloned()
+        });
         // The facts have what both conventions let a call overwrite.
+        let mut writes = facts.writes;
         if matches!(insn.flow, Flow::Call(_)) && self.image.arch == Arch::X86_64 && !self.image.windows {
             [Reg(6), Reg(7)].into_iter().for_each(|reg| writes.add(reg));
         }
-        for (reg, slot) in (0..).map(Reg).zip(state.iter_mut()) {
+        // A copy of a value that nothing is known of is still the same value.
+        let made = made.map(|(to, place)| {
+            let copied = facts.sets.filter(|sum| sum.index.is_none() && sum.disp == 0).and_then(|sum| sum.base);
+            let same = || state.reg(copied?).filter(|place| matches!(place, Place::Same(..))).cloned();
+            (to, place.or_else(same))
+        });
+        self.store(at, insn, state);
+        // In the next turn of a loop the instruction makes another value.
+        state.forget(|place| matches!(place, Place::Same(made, _) if *made == at));
+        for (reg, slot) in (0..).map(Reg).zip(state.regs.iter_mut()) {
             let base = if let Some(Place::Near(base, _)) = slot { *base } else { reg };
             if writes.has(base) && base != reg {
                 *slot = None;
             }
             if writes.has(reg) {
-                slot.clone_from(&loaded);
+                *slot = loaded.clone().or(Some(Place::Same(at, reg)));
             }
         }
         // From the values before the instruction, so one that counts from the register itself is lost too.
-        let made = made.map(|(to, place)| match place {
-            Some(Place::Near(base, _)) if writes.has(base) => (to, None),
-            place => (to, place),
-        });
-        if let Some((to, place)) = made
-            && let Some(slot) = state.get_mut(usize::from(to.0))
+        let made = made.filter(|(_, place)| !matches!(place, Some(Place::Near(base, _)) if writes.has(*base)));
+        if let Some((to, Some(place))) = made
+            && let Some(slot) = state.regs.get_mut(usize::from(to.0))
         {
-            *slot = place;
+            *slot = Some(place);
         }
-        named.map(|named| named.name)
+        Used { name: named.map(|named| named.name), place }
     }
 
     /// Whether the instruction puts a whole pointer from memory into one register and does nothing else to it.
@@ -221,6 +304,9 @@ impl Walk<'_> {
     /// What the debug information says of a register before the instruction.
     fn learn(&self, at: usize, local: &Local, place: At, part: Option<u64>, state: &mut State) {
         let Some(of) = local.of else { return };
+        if let Some(start) = self.start_of(at, place).filter(|_| part.is_none()) {
+            self.learn_slots(local, of, start, state);
+        }
         let (reg, known) = match place {
             At::Register(Holder::General(reg)) => {
                 let inside = match (part, self.types.size(Some(of))) {
@@ -230,9 +316,9 @@ impl Walk<'_> {
                 };
                 let Some(inside) = inside else { return };
                 let Some(pointee) = self.types.pointee(&inside) else { return };
-                let name = Some(local.name.to_owned() + &inside.path);
+                let name = Some((local.name.to_owned() + &inside.path).into());
                 // One of the variables that the pointer is can say more of what comes after it.
-                let before = state.get(usize::from(reg.0)).and_then(Option::as_ref);
+                let before = state.reg(reg);
                 let array = matches!(before, Some(Place::To(known)) if known.of == pointee.of && known.array);
                 let array = array || pointee.array;
                 (reg, Place::To(Pointer { of: pointee.of, offset: 0, name, is_object: false, array, any: false }))
@@ -241,7 +327,8 @@ impl Walk<'_> {
             _ => return,
         };
         // WHY: rustc says that a register has the pointer of an iterator when it has only the distance to it.
-        if let Some(slot) = state.get_mut(usize::from(reg.0)).filter(|slot| !matches!(slot, Some(Place::Number { .. })))
+        if let Some(slot) =
+            state.regs.get_mut(usize::from(reg.0)).filter(|slot| !matches!(slot, Some(Place::Number { .. })))
         {
             *slot = Some(known);
         }
@@ -251,11 +338,88 @@ impl Walk<'_> {
         if let Some(offset) = self.frame(at, reg) {
             return Some(Place::Stack(offset));
         }
-        state.get(usize::from(reg.0)).cloned().flatten()
+        state.reg(reg).filter(|place| !matches!(place, Place::Same(..))).cloned()
     }
 
-    fn memory(&self, at: usize, insn: &Insn, mem: Mem, state: &State) -> Option<Named> {
-        let size = u64::from(mem.size);
+    /// Where a variable in the stack frame starts, less the stack pointer at the entry.
+    fn start_of(&self, at: usize, place: At) -> Option<i64> {
+        // DWARF counts from the stack pointer before the call, which has put the return address there.
+        let entry = if self.image.arch == Arch::X86_64 { 8 } else { 0 };
+        match place {
+            At::Memory(reg, offset) => self.frame(at, reg)?.checked_add(offset),
+            At::Frame(offset) => offset.checked_add(entry),
+            _ => None,
+        }
+    }
+
+    /// The register whose value was put where a variable is has the value of the variable, and so has every copy.
+    fn learn_slots(&self, local: &Local, of: TypeId, start: i64, state: &mut State) {
+        let size = self.types.size(Some(of)).and_then(|size| i64::try_from(size).ok()).unwrap_or(0);
+        let end = start.saturating_add(size.max(0));
+        let there: Vec<(i64, usize, Reg)> = state
+            .slots
+            .range(start..end)
+            .filter_map(
+                |(&slot, place)| if let Place::Same(made, reg) = place { Some((slot, *made, *reg)) } else { None },
+            )
+            .collect();
+        for (slot, made, reg) in there {
+            let Ok(offset) = u64::try_from(slot - start) else { continue };
+            let Some(inside) = self.types.inside(of, offset, self.width()) else { continue };
+            let Some(Pointee { of, array }) = self.types.pointee(&inside) else { continue };
+            let name = Some((local.name.to_owned() + &inside.path).into());
+            let known = Place::To(Pointer { of, offset: 0, name, is_object: false, array, any: false });
+            for place in state.regs.iter_mut().flatten().chain(state.slots.values_mut()) {
+                if *place == Place::Same(made, reg) {
+                    place.clone_from(&known);
+                }
+            }
+        }
+    }
+
+    /// The address in the stack frame, less the stack pointer at the entry.
+    fn on_stack(&self, at: usize, mem: Mem) -> Option<i64> {
+        self.frame(at, mem.base?).filter(|_| mem.index.is_none())?.checked_add(mem.disp)
+    }
+
+    /// What the instruction does to the slots of the stack frame.
+    fn store(&self, at: usize, insn: &Insn, state: &mut State) {
+        let facts = &insn.facts;
+        if matches!(insn.flow, Flow::Call(_)) || facts.class == Class::Block {
+            state.slots.retain(|slot, _| *slot < self.open);
+        }
+        let width = i64::try_from(self.width()).unwrap_or(8);
+        let mut overwrite = |start: i64, size: i64| {
+            let end = start.saturating_add(size);
+            state.slots.retain(|&slot, _| slot.saturating_add(width) <= start || slot >= end);
+        };
+        let Some(mem) = facts.mem.filter(|mem| mem.write) else {
+            if let Some(sp) = self.frame(at, Reg::SP).filter(|_| facts.sp_change < 0) {
+                overwrite(sp.saturating_add(facts.sp_change), facts.sp_change.saturating_neg());
+            }
+            return;
+        };
+        let Some(start) = self.on_stack(at, mem) else {
+            match mem.base {
+                Some(Reg::SP | Reg::BP) => state.slots.clear(),
+                None if mem.index.is_none() => {}
+                _ => state.slots.retain(|slot, _| *slot < self.open),
+            }
+            return;
+        };
+        overwrite(start, mem.size.into());
+        let whole = !mem.read && facts.class == Class::Move && insn.flow == Flow::Next && i64::from(mem.size) == width;
+        let mut from = (0..).map(Reg).take(REGS).filter(|&reg| facts.reads.has(reg) && mem.base != Some(reg));
+        // Counted from a register, it is lost with that one.
+        if let (true, Some(reg), None) = (whole, from.next(), from.next())
+            && let Some(place) = state.reg(reg).filter(|place| !matches!(place, Place::Near(..)))
+        {
+            let place = place.clone();
+            state.slots.insert(start, place);
+        }
+    }
+
+    fn memory(&self, at: usize, insn: &Insn, mem: Mem, state: &State) -> Option<Pointer> {
         let direct = |base: Reg| {
             // Works too where the stack pointer was aligned and is not known any more.
             self.variable(at, |place| match place {
@@ -287,7 +451,7 @@ impl Walk<'_> {
                 None => place.or_else(|| target(self.image, self.function, insn).map(Place::Fixed)),
             }
         };
-        self.named(&self.pointer(at, place?)?, size)
+        self.pointer(at, place?)
     }
 
     fn sum(&self, at: usize, insn: &Insn, sum: Sum, state: &State) -> Option<Place> {
@@ -336,7 +500,7 @@ impl Walk<'_> {
         if found.any(|(other, ..)| other.name != local.name) {
             return None;
         }
-        let name = Some(local.name.to_owned());
+        let name = Some(local.name.into());
         Some(Place::To(Pointer { of, offset, name, is_object: true, array: false, any: false }))
     }
 
@@ -344,28 +508,17 @@ impl Walk<'_> {
     fn pointer(&self, at: usize, place: Place) -> Option<Pointer> {
         let place = match place {
             Place::To(pointer) => return Some(pointer),
-            Place::Number { .. } => return None,
+            Place::Number { .. } | Place::Same(..) => return None,
             Place::Near(base, address) => self.variable(at, |place| match place {
                 At::Memory(reg, offset) if reg == base => address.checked_sub(offset),
                 _ => None,
             }),
-            Place::Stack(address) => {
-                // DWARF counts from the stack pointer before the call, which has put the return address there.
-                let entry = if self.image.arch == Arch::X86_64 { 8 } else { 0 };
-                self.variable(at, |place| {
-                    let start = match place {
-                        At::Memory(reg, offset) => self.frame(at, reg)?.checked_add(offset)?,
-                        At::Frame(offset) => offset.checked_add(entry)?,
-                        _ => return None,
-                    };
-                    address.checked_sub(start)
-                })
-            }
+            Place::Stack(address) => self.variable(at, |place| address.checked_sub(self.start_of(at, place)?)),
             Place::Fixed(address) => {
                 let (&start, global) = self.types.globals.range(..=address).next_back()?;
                 let of = global.of?;
                 let inside = address - start < self.types.size(Some(of))?;
-                let name = Some(self.image.label(start)?);
+                let name = Some(self.image.label(start)?.into());
                 let offset = i64::try_from(address - start).ok()?;
                 inside.then_some(Place::To(Pointer { of, offset, name, is_object: true, array: false, any: false }))
             }
@@ -389,7 +542,7 @@ impl Walk<'_> {
         let (name, offset) = self.element(&pointer)?;
         let (path, of, offset) = self.types.array_at(pointer.of, offset, scale)?;
         let offset = i64::try_from(offset).ok()?;
-        let name = Some(name + &path);
+        let name = Some((name + &path).into());
         Some(Place::To(Pointer { of, offset, name, is_object: false, array: true, any: true }))
     }
 
@@ -402,7 +555,7 @@ impl Walk<'_> {
             let known = self.types.has_fields(pointer.of) && (number == 0 || pointer.any);
             return known.then(|| (self.types.name(Some(pointer.of)), offset));
         };
-        let name = if name.starts_with('*') { format!("({name})") } else { name.clone() };
+        let name = if name.starts_with('*') { format!("({name})") } else { name.to_string() };
         if pointer.any {
             return Some((name + "[]", offset));
         }
@@ -453,23 +606,31 @@ impl Walk<'_> {
     /// Leaves in `known` what is true on both ways. Whether that is less than before.
     fn meet(&self, known: &mut State, other: &State) -> bool {
         let mut changed = false;
-        for (known, other) in known.iter_mut().zip(other) {
-            if known.is_none() || known == other {
-                continue;
-            }
-            let both = match (known.as_ref(), other) {
-                (Some(Place::To(one)), Some(Place::To(other))) => self.both(one, other).map(Place::To),
-                (Some(&Place::Number { step, rest }), &Some(Place::Number { step: other, rest: end })) => {
-                    number(gcd(gcd(step, other), rest.abs_diff(end)), rest)
-                }
-                _ => None,
-            };
-            if *known != both {
-                *known = both;
+        for (known, other) in known.regs.iter_mut().zip(&other.regs) {
+            let Some(one) = known.as_ref().filter(|_| known != other) else { continue };
+            let common = other.as_ref().and_then(|other| self.common(one, other));
+            if *known != common {
+                *known = common;
                 changed = true;
             }
         }
+        known.slots.retain(|slot, one| {
+            let common = other.slots.get(slot).and_then(|other| self.common(one, other));
+            changed |= common.as_ref() != Some(one);
+            common.map(|common| *one = common).is_some()
+        });
         changed
+    }
+
+    fn common(&self, one: &Place, other: &Place) -> Option<Place> {
+        match (one, other) {
+            _ if one == other => Some(one.clone()),
+            (Place::To(one), Place::To(other)) => self.both(one, other).map(Place::To),
+            (&Place::Number { step, rest }, &Place::Number { step: other, rest: end }) => {
+                number(gcd(gcd(step, other), rest.abs_diff(end)), rest)
+            }
+            _ => None,
+        }
     }
 
     fn both(&self, one: &Pointer, other: &Pointer) -> Option<Pointer> {
@@ -502,6 +663,7 @@ fn shifted(place: Place, by: i64) -> Option<Place> {
         Place::Stack(at) => Place::Stack(at.checked_add(by)?),
         Place::Fixed(at) => Place::Fixed(at.checked_add_signed(by)?),
         Place::Near(base, at) => Place::Near(base, at.checked_add(by)?),
+        Place::Same(..) => return None,
         Place::Number { step, rest } => return number(step, rest.checked_add(by)?),
     })
 }
@@ -643,6 +805,81 @@ mod tests {
             a.ret()
         });
         assert_eq!(found, ["n.id", "n.next", "n.next.id", "n.next.grid", "n.next.grid[1][1]", "n.next.id"]);
+    }
+
+    #[test]
+    fn a_pointer_that_was_put_in_the_stack_frame() {
+        // The variable is only there after the store, as in a build without optimization.
+        let mut kept = local("n", TO_NODE, At::Frame(-0x10));
+        kept.2[0].from = CODE + 14;
+        let code = |between: fn(&mut CodeAssembler) -> Result<(), IcedError>| {
+            names(vec![kept.clone()], |a| {
+                a.sub(rsp, 0x38)?;
+                a.mov(qword_ptr(rsp + 0x20), rdi)?;
+                a.mov(qword_ptr(rsp + 0x30), rdi)?;
+                a.mov(edx, dword_ptr(rdi + 8))?;
+                between(a)?;
+                a.mov(rax, qword_ptr(rsp + 0x20))?;
+                a.mov(edx, dword_ptr(rax + 16))?;
+                a.add(rsp, 0x38)?;
+                a.ret()
+            })
+        };
+        assert_eq!(code(|_| Ok(())), ["n.id", "n.grid[0][0]"]);
+        assert_eq!(code(|a| a.call(CODE)), ["n.id", "n.grid[0][0]"]);
+        // Something else is there now, or can be.
+        assert_eq!(code(|a| a.mov(dword_ptr(rsp + 0x24), edx)), ["n.id"]);
+        assert_eq!(code(|a| a.mov(qword_ptr(rsp + rdx * 8), 0)), ["n.id"]);
+        let given = |a: &mut CodeAssembler| {
+            a.lea(rdx, qword_ptr(rsp + 0x18))?;
+            a.call(CODE)
+        };
+        assert_eq!(code(given), ["n.id"]);
+    }
+
+    #[test]
+    fn who_uses_a_field() {
+        let uses_of = |of: TypeId, path: &str| {
+            let image = Image {
+                functions: vec![Function { address: CODE, size: 0, name: None }],
+                variables: vec![Variable { address: DATA, size: Some(48), name: "head".to_owned() }],
+                ..Image::default()
+            };
+            let mut a = CodeAssembler::new(64).unwrap();
+            a.mov(rax, qword_ptr(rdi)).unwrap();
+            a.mov(dword_ptr(rax + 8), edx).unwrap();
+            a.add(dword_ptr(rdi + 24), 1).unwrap();
+            a.lea(rdx, qword_ptr(rdi + 16)).unwrap();
+            // Two fields in one load.
+            a.mov(rax, qword_ptr(rdi + 8)).unwrap();
+            a.mov(ecx, dword_ptr(DATA + 8)).unwrap();
+            // Nobody knows what is there.
+            a.mov(ecx, dword_ptr(r8)).unwrap();
+            a.ret().unwrap();
+            let bytes = a.assemble(CODE).unwrap();
+            let function = Function { address: CODE, size: bytes.len() as u64, name: None };
+            let segments = vec![Segment { address: CODE, bytes, executable: true, writable: false }];
+            let image = Image { segments, functions: vec![function.clone()], ..image };
+            let mut types = types();
+            let (name, to, spans) = first("n", TO_NODE, 7);
+            types.locals.push(CODE, Local { name, of: Some(to), parameter: true, spans: &spans });
+            let wanted = Wanted { types: [of].into(), path: path.split('.').map(str::to_owned).collect() };
+            let (found, unknown) = uses(&image, &function, &body(&image, &function).cfg, &types, &wanted);
+            assert_eq!(unknown, 1);
+            found.into_iter().map(|(_, kind, name)| (kind, name.unwrap_or_default())).collect::<Vec<_>>()
+        };
+        let named = |kind, name: &str| (kind, name.to_owned());
+        assert_eq!(
+            uses_of(NODE, "id"),
+            [
+                named(UseKind::Write, "n.next.id"),
+                named(UseKind::Read, "n.{id, either}"),
+                named(UseKind::Read, "head.id")
+            ]
+        );
+        assert_eq!(uses_of(NODE, "grid"), [named(UseKind::Update, "n.grid[0][2]"), named(UseKind::Address, "n.grid")]);
+        assert_eq!(uses_of(NODE, "next"), [named(UseKind::Read, "n.next")]);
+        assert_eq!(uses_of(OTHER, "a"), []);
     }
 
     #[test]

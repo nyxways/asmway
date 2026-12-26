@@ -3,6 +3,7 @@
 mod locals;
 mod name;
 mod path;
+mod reach;
 mod text;
 
 use std::collections::{BTreeMap, HashMap};
@@ -11,6 +12,7 @@ use std::sync::OnceLock;
 pub use locals::{Local, Locals};
 pub use name::Name;
 pub(crate) use path::{Inside, Pointee};
+pub use reach::{Wanted, is_field, seek_field};
 pub(crate) use text::own_globals;
 pub use text::{globals, list, locals, used};
 

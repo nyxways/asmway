@@ -11,6 +11,7 @@ All notable changes to this project are written here. The format follows [Keep a
 - `name`, which gives functions, data, loops, instructions and stack slots a name and a note that the other commands show. `--from` carries them to a new build.
 - Types and variables from debug information: `types.txt` and `globals.txt` in the folder of `export`, the parameters and variables of a function in its file and in `show --full`, and the type of a variable in `def`.
 - The field that an instruction uses, such as `store.items.len`, in `show`, `why` and `export`, and that of a variable in `refs`, where debug information gives the type.
+- `refs` of a field, such as `app::Store.items`.
 - `show`, `why` and `cache` take the address of a function that has no name.
 - `profile --callers <function>`, which follows the time of a function up through its callers, for a run or a saved file.
 - `asmway help <command>`, `--help` after a command, and `--version`.
@@ -19,6 +20,7 @@ All notable changes to this project are written here. The format follows [Keep a
 
 - `asmway` alone shows what to start with, and an error says what to write instead, such as a name or a command that is close to a mistyped one.
 - `show` and `why` name the variables that only the debug information names.
+- Many more fields are named in builds without optimization.
 - `show`, `find` and `export` of a program with a large PDB take much less time.
 
 ## [0.1.0] - 2026-12-26

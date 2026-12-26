@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use super::{Field, Name, Type, TypeId, TypeKind, Types};
 
 /// Types in types end here, so that one that has itself in it ends too.
-const MAX_DEPTH: usize = 32;
+pub(super) const MAX_DEPTH: usize = 32;
 /// How deep the forms of an `enum` or a `union` are compared.
 const MAX_FORMS: usize = 6;
 
@@ -32,9 +32,9 @@ pub(crate) struct Pointee {
 
 /// How large a part of a type is that is looked for.
 #[derive(Clone, Copy)]
-struct Part {
-    offset: u64,
-    size: u64,
+pub(super) struct Part {
+    pub offset: u64,
+    pub size: u64,
 }
 
 impl Part {
@@ -42,18 +42,31 @@ impl Part {
         field.offset <= self.offset && self.offset.saturating_add(self.size) <= field.offset.saturating_add(size)
     }
 
-    fn overlaps(self, field: &Field, size: u64) -> bool {
+    pub(super) fn overlaps(self, field: &Field, size: u64) -> bool {
         field.offset < self.offset.saturating_add(self.size) && self.offset < field.offset.saturating_add(size)
     }
 
-    fn after(self, start: u64) -> Self {
+    pub(super) fn after(self, start: u64) -> Self {
         Self { offset: self.offset.saturating_sub(start), ..self }
+    }
+
+    /// What of it is in the field that has `size` bytes from `start`.
+    pub(super) fn of_field(self, start: u64, size: u64) -> Self {
+        let offset = self.offset.max(start);
+        let end = self.offset.saturating_add(self.size).min(start.saturating_add(size));
+        Self { offset: offset - start, size: end.saturating_sub(offset) }
+    }
+
+    /// Its place in one element of an array, or all of one where it is in several.
+    pub(super) fn of_element(self, size: u64) -> Self {
+        let offset = self.offset % size;
+        if offset.saturating_add(self.size) > size { Self { offset: 0, size } } else { Self { offset, ..self } }
     }
 }
 
 impl Types {
     /// The type without its other names.
-    fn plain(&self, mut id: TypeId) -> Option<(TypeId, &Type)> {
+    pub(super) fn plain(&self, mut id: TypeId) -> Option<(TypeId, &Type)> {
         for _ in 0..MAX_DEPTH {
             match self.list.get(id)? {
                 Type { kind: TypeKind::Alias(of), .. } => id = (*of)?,
@@ -64,7 +77,7 @@ impl Types {
     }
 
     /// The fields that take room, each with its size. That of a bit field is up to the byte with its last bit.
-    fn parts<'t>(&'t self, fields: &'t [Field]) -> impl Iterator<Item = (&'t Field, u64)> {
+    pub(super) fn parts<'t>(&'t self, fields: &'t [Field]) -> impl Iterator<Item = (&'t Field, u64)> {
         fields.iter().filter_map(|field| {
             let size = match field.bits {
                 Some((first, count)) => first.checked_add(count)?.div_ceil(8),
@@ -75,7 +88,7 @@ impl Types {
     }
 
     /// The one field that takes room.
-    fn only<'t>(&'t self, fields: &'t [Field]) -> Option<&'t Field> {
+    pub(super) fn only<'t>(&'t self, fields: &'t [Field]) -> Option<&'t Field> {
         let mut parts = self.parts(fields);
         let (field, _) = parts.next()?;
         parts.next().is_none().then_some(field)
@@ -93,7 +106,7 @@ impl Types {
     }
 
     /// The one field that has the whole part in it. In an `enum` or a `union`, no other one may have data there.
-    fn field_at<'t>(&'t self, word: &str, fields: &'t [Field], part: Part) -> Option<&'t Field> {
+    pub(super) fn field_at<'t>(&'t self, word: &str, fields: &'t [Field], part: Part) -> Option<&'t Field> {
         let shared = word != "struct";
         let mut found = self.parts(fields).filter(|&(field, size)| {
             part.overlaps(field, size) && (!shared || self.has_data(field.of, part.after(field.offset), 0))
@@ -338,7 +351,7 @@ fn is_slice(name: &Name) -> bool {
 }
 
 /// The name is as in the debug information. A PDB puts that of an `enum` in `enum2$<..>`.
-fn is_of_library(name: &str) -> bool {
+pub(super) fn is_of_library(name: &str) -> bool {
     let name = name.strip_prefix("enum2$<").unwrap_or(name);
     ["core::", "alloc::", "std::"].iter().any(|prefix| name.starts_with(prefix))
 }

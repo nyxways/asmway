@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use asmway_core::index::{self, Index, Kind, Limits, Sought, Source};
-use asmway_core::types::Types;
+use asmway_core::types::{Types, is_field, seek_field};
 
 use crate::args::Args;
 use crate::files::{Build, not_found, read, unread, which, with_legend};
@@ -41,14 +41,36 @@ impl<'a> Asked<'a> {
         Ok(Self { paths, name: renamed(&builds, name), builds, args })
     }
 
+    fn sources(&self) -> Vec<Source<'_>> {
+        self.paths
+            .iter()
+            .zip(&self.builds)
+            .map(|(name, build)| Source { name, image: &build.image, lines: &build.lines })
+            .collect()
+    }
+
     fn index(&self) -> Index<'_> {
-        Index::new(
-            self.paths
-                .iter()
-                .zip(&self.builds)
-                .map(|(name, build)| Source { name, image: &build.image, lines: &build.lines })
-                .collect(),
-        )
+        Index::new(self.sources())
+    }
+
+    /// The uses of a field, where the name is one and nothing else has it.
+    fn field(&self) -> Result<Option<String>, String> {
+        if !is_field(&self.name) {
+            return Ok(None);
+        }
+        let index = Index::of_names(self.sources());
+        if index.seek(&self.name).is_ok() {
+            return Ok(None);
+        }
+        let types: Vec<Types> = self.builds.iter().map(Build::types).collect();
+        let Some(found) = seek_field(&types, &self.name) else { return Ok(None) };
+        let (name, wanted) = found?;
+        let uses = index.field_uses(name, &types, &wanted);
+        Ok(Some(if self.args.has("--json") {
+            index::field_references_json(&index, &uses)
+        } else {
+            self.legend(index::field_references(&index, &uses, self.limit()))
+        }))
     }
 
     fn seek(&self, index: &Index<'_>, name: &str) -> Result<Sought, String> {
@@ -129,6 +151,9 @@ pub(crate) fn def(args: &Args) -> Result<String, String> {
 
 pub(crate) fn refs(args: &Args) -> Result<String, String> {
     let asked = Asked::read(args)?;
+    if let Some(answer) = asked.field()? {
+        return Ok(answer);
+    }
     let index = asked.index();
     let sought = asked.seek(&index, &asked.name)?;
     let types = asked.types(&index, &sought.symbols);
