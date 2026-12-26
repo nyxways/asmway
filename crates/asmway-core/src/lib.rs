@@ -1,6 +1,7 @@
 //! Reads the machine code of builds. Pure: bytes in, findings and text out.
 
 mod a64;
+pub mod carry;
 pub mod cfg;
 pub mod chart;
 pub mod describe;

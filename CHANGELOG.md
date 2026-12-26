@@ -8,7 +8,7 @@ All notable changes to this project are written here. The format follows [Keep a
 
 - `find`, `def`, `refs` and `calls`, which go from a name or an address to where it is defined, called, read and written, over several files at once, as text or JSON, and as a flowchart for `calls`.
 - `calls.txt` in the folder of `export`.
-- `name`, which gives functions, data, loops, instructions and stack slots a name and a note that the other commands show.
+- `name`, which gives functions, data, loops, instructions and stack slots a name and a note that the other commands show. `--from` carries them to a new build.
 - Types and variables from debug information: `types.txt` and `globals.txt` in the folder of `export`, the parameters and variables of a function in its file and in `show --full`, and the type of a variable in `def`.
 - The field that an instruction uses, such as `store.items.len`, in `show`, `why` and `export`, and that of a variable in `refs`, where debug information gives the type.
 - `show`, `why` and `cache` take the address of a function that has no name.

@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::discriminant;
 
-use crate::model::{Function, FunctionPair, Image, Mem, PairedBy};
+use crate::index::target;
+use crate::model::{Facts, Flow, Function, FunctionPair, Image, Insn, Mem, PairedBy, Sum};
 use crate::{isa, names, parallel};
 
 /// Shorter functions are alike by chance.
@@ -84,11 +85,41 @@ fn code_key(image: &Image, function: &Function) -> Option<u64> {
     }
     let mut hasher = DefaultHasher::new();
     for insn in insns {
-        let mut facts = insn.facts;
-        facts.mem = facts.mem.map(|m| if m.base.is_none() { Mem { disp: 0, ..m } } else { m });
-        (insn.len, discriminant(&insn.flow), facts).hash(&mut hasher);
+        (insn.len, discriminant(&insn.flow), at_rest(image, function, &insn)).hash(&mut hasher);
     }
     Some(hasher.finish())
+}
+
+/// The facts without what moves when code or data moves.
+fn at_rest(image: &Image, function: &Function, insn: &Insn) -> Facts {
+    let mut facts = insn.facts.clone();
+    let is_address = target(image, function, insn).is_some();
+    facts.mem = facts.mem.map(|mem| if is_address || mem.base.is_none() { Mem { disp: 0, ..mem } } else { mem });
+    facts.sets = facts.sets.map(|sum| if is_address { Sum { disp: 0, ..sum } } else { sum });
+    facts
+}
+
+/// Whether each instruction is where it was, so that an offset or a stack slot means the same in both. A constant or the
+/// target of a call can be another one.
+pub(crate) fn same_code((old, before): (&Image, &Function), (new, after): (&Image, &Function)) -> bool {
+    let (a, b) = (isa::decode(old, before), isa::decode(new, after));
+    let from = |start: &Function, to: u64| to.wrapping_sub(start.address);
+    a.len() == b.len()
+        && a.iter().zip(&b).all(|(a, b)| {
+            let same_flow = match (&a.flow, &b.flow) {
+                (Flow::Jump(x), Flow::Jump(y)) | (Flow::Branch(x), Flow::Branch(y)) => {
+                    from(before, *x) == from(after, *y)
+                }
+                (Flow::Switch(x), Flow::Switch(y)) => {
+                    x.iter().map(|x| from(before, *x)).eq(y.iter().map(|y| from(after, *y)))
+                }
+                (x, y) => discriminant(x) == discriminant(y),
+            };
+            same_flow
+                && a.len == b.len
+                && from(before, a.address) == from(after, b.address)
+                && at_rest(old, before, a) == at_rest(new, after, b)
+        })
 }
 
 #[cfg(test)]

@@ -108,7 +108,13 @@ asmway name app.exe "parse_header[rsp+0x28]" length
 asmway name app.exe
 ```
 
-The last one lists them, and `--remove` takes one away. They are in `app.notes` beside `app.exe`, a text file that you can edit; whatever empties the folder of the build deletes it too. After another build, the names of functions and variables stay, and those of addresses and offsets are left out.
+The last one lists them, and `--remove` takes one away. They are in `app.notes` beside `app.exe`, a text file that you can edit; whatever empties the folder of the build deletes it too. After another build, the names of functions and variables stay, and those of addresses and offsets are left out. With a copy of the older build and its `.notes`, they can be carried to the new one:
+
+```sh
+asmway name app.exe --from old/app.exe
+```
+
+What is not found again for sure is listed with the reason.
 
 An index and a file for each function, with its outline and assembly, and `calls.txt` with every call, into a folder that is new or empty:
 

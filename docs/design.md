@@ -97,6 +97,7 @@ app::parse_header[rsp+0x28]  -  the length
 
 - A line is a place, a name and a note, with two spaces or more between them, and `-` for no name.
 - A place that is a whole name is true for every build that has it. An address, an offset or a stack slot is something else in the next build, so it stands under the id of its build, a hash of the code, and is left out for any other, which is said on standard error.
+- `name --from` carries them to a new build (`carry.rs`) by the pairs of `diff`. A function keeps its name when its code changed, and a loop when `diff` pairs it with one loop. Any other instruction and a stack slot are carried only when each instruction of the function is where it was; a constant or the target of a call may differ. A wrong name is worse than a lost one: where several have the name of a function that changed, or of a variable, nothing is carried. Data without a name in the file is never found again.
 - The analysis and the pairs of `diff` go by the names of the file; the given ones are only put in the text at the end. So calling a function `panic` does not make it one. A profile that `--save` writes has the names of the file too.
 - Under a text stands which of its names come from the user, with their places. The JSON of the index has the given name as `name`, and the one of the file as `symbol`.
 

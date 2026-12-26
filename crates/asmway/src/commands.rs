@@ -98,8 +98,12 @@ pub(crate) const COMMANDS: [Command; 13] = [
         name: "name",
         group: READ,
         what: "give a place a name or a note, or list them",
-        forms: &["<file>", "<file> <place> [<name>] [options]"],
-        options: &[("--note <text>", "a note for the place"), ("--remove", "take the name and the note away")],
+        forms: &["<file>", "<file> <place> [<name>] [options]", "<new file> --from <old file>"],
+        options: &[
+            ("--note <text>", "a note for the place"),
+            ("--remove", "take the name and the note away"),
+            ("--from <old file>", "carry the names and notes of an older build to this one"),
+        ],
         more: Some((
             "places:",
             &[

@@ -388,6 +388,20 @@ pub fn is_name(text: &str) -> bool {
         && names::display(text) == text
 }
 
+/// Whether no other place of the first file has the name. Two places of one name could not be told apart.
+#[must_use]
+pub fn is_free(index: &Index<'_>, spot: &Spot, name: &str) -> bool {
+    let of_symbol = index.symbols.iter().any(|symbol| {
+        (symbol.name == name || symbol.plain.as_deref() == Some(name) || symbol.raw.as_deref() == Some(name))
+            && symbol.at.iter().all(|defined| defined.address != spot.address)
+    });
+    let of_place = |image: &Image| {
+        image.given.places.iter().any(|(at, label)| *at != spot.address && label.name.as_deref() == Some(name))
+            || image.names.iter().any(|(at, raw)| *at != spot.address && names::display(raw) == name)
+    };
+    !of_symbol && !index.files.first().is_some_and(|file| of_place(file.image))
+}
+
 /// The labels of functions and data that the text speaks of, a line for each, so that a reader knows which names are not
 /// from the file.
 #[must_use]

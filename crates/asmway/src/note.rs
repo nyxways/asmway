@@ -2,18 +2,26 @@
 
 use std::fs;
 use std::io::ErrorKind;
+use std::mem;
+use std::path::Path;
 
 use asmway_core::fields::Fields;
 use asmway_core::given::{self, Edit, Spot};
 use asmway_core::index::{Index, Source};
 use asmway_core::show::{self, Detail};
-use asmway_core::{diff, names};
+use asmway_core::{carry, diff};
 
 use crate::args::Args;
 use crate::files::{Build, not_found, open, unread};
 
 pub(crate) fn name(args: &Args) -> Result<String, String> {
     let wrong = || args.needs("a place, and a name, --note or --remove");
+    if let Some(old) = args.value("--from") {
+        return match args.plain.as_slice() {
+            [file] if !args.has("--note") && !args.has("--remove") => carry(old, file),
+            _ => Err("--from takes only the file of the new build beside it".to_owned()),
+        };
+    }
     let (file, place, name) = match args.plain.as_slice() {
         [file] if !args.has("--note") && !args.has("--remove") => return Ok(list(&open(file)?)),
         [file, place] => (file, place, None),
@@ -36,19 +44,55 @@ pub(crate) fn name(args: &Args) -> Result<String, String> {
         if !given::is_name(name) {
             return Err(format!("{name}: a name has letters, digits, _, $, . and ::"));
         }
-        if spot.slot.is_none() {
-            is_free(&build, &index, &spot, name)?;
+        if spot.slot.is_none() && !given::is_free(&index, &spot, name) {
+            return Err(format!("{name} is another place already"));
         }
     }
     let path = &build.notes;
-    let text = match fs::read_to_string(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-        other => other.map_err(|e| unread(path, &e))?,
-    };
+    let text = written(path)?;
     let text = given::edit(&text, &spot, &given::build_id(&build.image), &edit)
         .ok_or_else(|| format!("{} has no name and no note", spot.text))?;
     fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(format!("{}\n", spot.text))
+}
+
+/// What the file of notes has. It need not be there.
+fn written(path: &Path) -> Result<String, String> {
+    match fs::read_to_string(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
+        other => other.map_err(|e| unread(path, &e)),
+    }
+}
+
+fn carry(old: &str, new: &str) -> Result<String, String> {
+    let (mut before, after) = (open(old)?, open(new)?);
+    let mut text = written(&after.notes)?;
+    // A build is often written over the one before, with the notes of both in one file.
+    let own = mem::take(&mut before.image.given);
+    given::apply(&mut before.image, &text);
+    before.image.given.places.extend(own.places);
+    before.image.given.slots.extend(own.slots);
+    if before.image.given.places.is_empty() && before.image.given.slots.is_empty() {
+        return Err(format!("{old} has no names and no notes"));
+    }
+
+    let carried = carry::carry((&before.image, &before.lines), (&after.image, &after.lines));
+    let build = given::build_id(&after.image);
+    for (spot, label) in &carried.found {
+        let edit = Edit::Give { name: label.name.clone(), note: label.note.clone() };
+        text = given::edit(&text, spot, &build, &edit).unwrap_or(text);
+    }
+    if !carried.found.is_empty() {
+        fs::write(&after.notes, text).map_err(|e| format!("{}: {e}", after.notes.display()))?;
+    }
+    let mut answer = format!("carried: {}\n", carried.found.len());
+    if !carried.left.is_empty() {
+        answer.push_str(&format!("not carried: {}\n", carried.left.len()));
+    }
+    for (label, why) in &carried.left {
+        answer.push_str(&format!("  {}  {}  ({})\n", label.place, label.text(), why.text()));
+    }
+    Ok(answer)
 }
 
 fn edit(args: &Args, name: Option<&String>) -> Option<Edit> {
@@ -80,21 +124,6 @@ fn exists(build: &Build, spot: &Spot) -> Result<(), String> {
     } else {
         Err(format!("no instruction starts at @{:x}", spot.address - function.address))
     }
-}
-
-/// Two places of one name could not be told apart.
-fn is_free(build: &Build, index: &Index<'_>, spot: &Spot, name: &str) -> Result<(), String> {
-    let of_symbol = index.symbols.iter().find(|symbol| {
-        (symbol.name == name || symbol.plain.as_deref() == Some(name) || symbol.raw.as_deref() == Some(name))
-            && symbol.at.iter().all(|defined| defined.address != spot.address)
-    });
-    let places = &build.image.given.places;
-    let of_place = places.iter().find(|(at, label)| **at != spot.address && label.name.as_deref() == Some(name));
-    let of_file = build.image.names.iter().find(|(at, raw)| **at != spot.address && names::display(raw) == name);
-    if of_symbol.is_some() || of_place.is_some() || of_file.is_some() {
-        return Err(format!("{name} is another place already"));
-    }
-    Ok(())
 }
 
 fn list(build: &Build) -> String {
