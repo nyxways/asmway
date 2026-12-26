@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use object::read::pe::{ImageNtHeaders, ImageOptionalHeader, Import, PeFile64};
 use object::{Architecture, LittleEndian as LE, Object, pe};
 
-use super::{Known, LoadError, MAX_NAMES, a64_stubs, functions, name, pdb, u32_at};
+use super::{
+    Known, LoadError, MAX_NAMES, a64_stubs, fixed_pointers, functions, name, pdb, pdb_types, u32_at, variables,
+};
 use crate::model::{Arch, Image, Segment};
 
 /// The most memory that the sections of one image may ask for.
@@ -39,6 +41,12 @@ pub(super) fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError
     image.functions = functions(&image.segments, &lists);
 
     let [exports, ..] = lists;
+    let data = [exports.clone(), debug.map(|debug| pdb_types::variables(debug, base)).unwrap_or_default()];
+    image.variables = variables(&image.segments, &data);
+    image.pointers = match pointers(&parsed, file, base)? {
+        Some(places) => places,
+        None => fixed_pointers(&image.segments, &image.functions, &image.variables),
+    };
     let slots = imports(&parsed, base, &mut budget)?;
     let thunks = thunks(arch, &image.segments, &slots);
     let exported = exports.into_iter().filter_map(|k| Some((k.address, k.name?)));
@@ -47,6 +55,24 @@ pub(super) fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError
         image.names.entry(address).or_insert(name);
     }
     Ok(image)
+}
+
+/// The places that hold an address. `None`: the file does not list them.
+fn pointers(parsed: &PeFile64, file: &[u8], base: u64) -> Result<Option<Vec<u64>>, LoadError> {
+    let damaged = |_| LoadError::Damaged("relocations");
+    let Some(mut blocks) =
+        parsed.data_directories().relocation_blocks(file, &parsed.section_table()).map_err(damaged)?
+    else {
+        return Ok(None);
+    };
+    let mut places = Vec::new();
+    while let Some(block) = blocks.next().map_err(damaged)? {
+        let whole = block.filter(|relocation| relocation.typ == pe::IMAGE_REL_BASED_DIR64);
+        places.extend(whole.map(|relocation| base.wrapping_add(relocation.virtual_address.into())));
+    }
+    places.sort_unstable();
+    places.dedup();
+    Ok(Some(places))
 }
 
 /// The memory of a PE file for x86-64 loaded at 0, and its exception directory: start, end and unwind data of each part

@@ -28,11 +28,15 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
     };
 
     // One limit for all, as many headers can name the same bytes of the file.
-    let segments = segments(&object, file.len().saturating_add(ZERO_LIMIT))?;
+    let mut segments = segments(&object, file.len().saturating_add(ZERO_LIMIT))?;
 
     let mut budget = MAX_NAMES;
-    let symbols = functions_of(object.symbols(), &mut budget)?;
-    let dynamic = functions_of(object.dynamic_symbols(), &mut budget)?;
+    let symbols = known(object.symbols(), SymbolKind::Text, &mut budget)?;
+    let dynamic = known(object.dynamic_symbols(), SymbolKind::Text, &mut budget)?;
+    let data = [
+        known(object.symbols(), SymbolKind::Data, &mut budget)?,
+        known(object.dynamic_symbols(), SymbolKind::Data, &mut budget)?,
+    ];
     let mut names = BTreeMap::new();
     for known in symbols.iter().chain(&dynamic) {
         if let Some(name) = &known.name {
@@ -62,7 +66,66 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
     let entry = Some(object.entry()).filter(|&address| address != 0);
     let entry = entry.map(|address| Known { address, size: None, name: None }).into_iter().collect();
     let functions = super::functions(&segments, &[symbols, dynamic, entry]);
-    Ok(Image { arch, base: object.relative_address_base(), segments, functions, names, ..Image::default() })
+    let variables = super::variables(&segments, &data);
+    let mut pointers = relocate(&object, arch, &mut segments, file.len())?;
+    if object.kind() == ObjectKind::Executable {
+        pointers.extend(super::fixed_pointers(&segments, &functions, &variables));
+    }
+    pointers.sort_unstable();
+    pointers.dedup();
+    let base = object.relative_address_base();
+    Ok(Image { arch, base, segments, functions, names, variables, pointers, ..Image::default() })
+}
+
+/// Writes the addresses inside the file that the dynamic linker would, and gives their places.
+fn relocate(
+    object: &object::File<'_>,
+    arch: Arch,
+    segments: &mut [Segment],
+    limit: usize,
+) -> Result<Vec<u64>, LoadError> {
+    const DAMAGED: LoadError = LoadError::Damaged("relocations");
+    let (relative, absolute) = match arch {
+        Arch::Aarch64 => (elf::R_AARCH64_RELATIVE, elf::R_AARCH64_ABS64),
+        _ => (elf::R_X86_64_RELATIVE, elf::R_X86_64_64),
+    };
+    let mut places = Vec::new();
+    let table = object.dynamic_symbol_table();
+    for (count, (place, relocation)) in object.dynamic_relocations().into_iter().flatten().enumerate() {
+        if count >= limit {
+            return Err(DAMAGED);
+        }
+        let RelocationFlags::Elf { r_type } = relocation.flags() else { continue };
+        let value = if r_type == relative {
+            Some(relocation.addend().cast_unsigned())
+        } else if r_type == absolute
+            && let RelocationTarget::Symbol(index) = relocation.target()
+        {
+            let symbol = table.as_ref().and_then(|table| table.symbol_by_index(index).ok());
+            let defined = symbol.filter(|symbol| symbol.is_definition() && symbol.address() != 0);
+            defined.map(|symbol| symbol.address().wrapping_add_signed(relocation.addend()))
+        } else {
+            None
+        };
+        if value.is_some_and(|value| super::put(segments, place, value)) {
+            places.push(place);
+        }
+    }
+    // The packed form: a place, or a bit for each of the 63 words after the last one. The addresses are there already.
+    let packed = object.sections().find(|section| section.name_bytes() == Ok(b".relr.dyn"));
+    let packed = packed.map(|section| section.data()).transpose().map_err(|_| DAMAGED)?.unwrap_or_default();
+    let mut next = 0_u64;
+    for word in packed.as_chunks::<8>().0 {
+        let word = u64::from_le_bytes(*word);
+        if word & 1 == 0 {
+            places.push(word);
+            next = word.wrapping_add(8);
+        } else {
+            places.extend((0..63).filter(|bit| word >> (bit + 1) & 1 != 0).map(|bit| next.wrapping_add(bit * 8)));
+            next = next.wrapping_add(63 * 8);
+        }
+    }
+    Ok(places)
 }
 
 /// The allocated sections, not the program headers: those do not tell code from read-only data next to it.
@@ -107,12 +170,13 @@ fn name_of<'data>(symbol: &impl ObjectSymbol<'data>, budget: &mut usize) -> Resu
     name.map(|name| super::name(name, budget)).transpose()
 }
 
-fn functions_of<'data, S: ObjectSymbol<'data>>(
+fn known<'data, S: ObjectSymbol<'data>>(
     symbols: impl Iterator<Item = S>,
+    kind: SymbolKind,
     budget: &mut usize,
 ) -> Result<Vec<Known>, LoadError> {
     symbols
-        .filter(|symbol| symbol.kind() == SymbolKind::Text && symbol.is_definition() && symbol.address() != 0)
+        .filter(|symbol| symbol.kind() == kind && symbol.is_definition() && symbol.address() != 0)
         .map(|symbol| {
             Ok(Known {
                 address: symbol.address(),
@@ -183,7 +247,7 @@ fn name_stubs(address: u64, code: &[u8], slots: &BTreeMap<u64, String>, names: &
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::model::Function;
+    use crate::model::{Function, Variable};
 
     pub(crate) const PROGBITS: u32 = 1;
     pub(crate) const SYMTAB: u32 = 2;
@@ -322,6 +386,37 @@ pub(super) mod tests {
         assert_eq!(image.functions, [Function { address: 0x1000, size: 3, name: Some("main".into()) }]);
         let names: Vec<(u64, &str)> = image.names.iter().map(|(&a, n)| (a, n.as_str())).collect();
         assert_eq!(names, [(0x1000, "main"), (0x2000, "puts"), (0x2010, "free"), (0x3000, "puts"), (0x3008, "free")]);
+    }
+
+    #[test]
+    fn variables_and_the_addresses_in_data() {
+        let (dynsym, dynstr) = symbols(&[("shared", 0x11, 2, 0x3010, 8)]);
+        let (symtab, strtab) = symbols(&[("main", 0x12, 1, 0x1000, 3), ("table", 0x01, 2, 0x3000, 16)]);
+        // To main, to 4 bytes into `shared`, and one that lies in no section.
+        let relocations = rela(&[(0x3000, 8, 0, 0x1000), (0x3008, 1, 1, 4), (0x9000, 8, 0, 0x1000)]);
+        // The words at 0x3018, and with bits at 0x3020 and 0x3030.
+        let packed = [0x3018_u64, 0b1011].iter().flat_map(|word| word.to_le_bytes()).collect();
+        let image = load(&file(
+            3,
+            62,
+            0,
+            &[
+                section(".text", PROGBITS, 6, 0x1000, vec![0x31, 0xc0, 0xc3], 0),
+                section(".data", PROGBITS, 3, 0x3000, vec![0; 64], 0),
+                section(".dynsym", DYNSYM, 2, 0x5000, dynsym, 4),
+                section(".dynstr", STRTAB, 2, 0x6000, dynstr, 0),
+                section(".rela.dyn", RELA, 2, 0x7000, relocations, 3),
+                section(".symtab", SYMTAB, 0, 0, symtab, 7),
+                section(".strtab", STRTAB, 0, 0, strtab, 0),
+                section(".relr.dyn", PROGBITS, 2, 0x8000, packed, 0),
+            ],
+        ))
+        .unwrap();
+        let variable = |address, size, name: &str| Variable { address, size: Some(size), name: name.to_owned() };
+        assert_eq!(image.variables, [variable(0x3000, 16, "table"), variable(0x3010, 8, "shared")]);
+        assert_eq!(image.pointers, [0x3000, 0x3008, 0x3018, 0x3020, 0x3030]);
+        assert_eq!(image.read(0x3000, 8), Some(&0x1000_u64.to_le_bytes()[..]));
+        assert_eq!(image.read(0x3008, 8), Some(&0x3014_u64.to_le_bytes()[..]));
     }
 
     #[test]

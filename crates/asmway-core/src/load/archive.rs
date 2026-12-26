@@ -30,7 +30,7 @@ fn objects(file: &[u8]) -> Result<Vec<(&[u8], Image)>, LoadError> {
         base = after.checked_next_multiple_of(object_file::BASE).ok_or(LoadError::Damaged("archive"))?;
         objects.push((data, image));
     }
-    if objects.is_empty() { Err(LoadError::Format) } else { Ok(objects) }
+    if objects.is_empty() { Err(LoadError::NoCode) } else { Ok(objects) }
 }
 
 pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
@@ -41,6 +41,8 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
         all.functions.extend(image.functions);
         all.names.extend(image.names);
         all.thread_offsets.extend(image.thread_offsets);
+        all.variables.extend(image.variables);
+        all.pointers.extend(image.pointers);
     }
     Ok(all)
 }
@@ -114,7 +116,7 @@ mod tests {
 
     #[test]
     fn an_archive_without_objects_or_cut_off_is_refused() {
-        assert_eq!(load(&archive(&[("lib.rmeta/", b"rust")])), Err(LoadError::Format));
+        assert_eq!(load(&archive(&[("lib.rmeta/", b"rust")])), Err(LoadError::NoCode));
         assert_eq!(load(&archive(&[("a.wasm/", b"\0asm")])), Err(LoadError::Machine));
         let mut cut = archive(&[("a.o/", &elf_object())]);
         cut.truncate(100);

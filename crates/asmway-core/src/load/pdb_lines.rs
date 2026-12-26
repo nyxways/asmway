@@ -11,7 +11,7 @@ use pdb::{PDB, StreamIndex};
 use super::LoadError;
 use crate::model::{Frame, LineRange, Lines};
 
-type Container<'s> = PDB<'s, Cursor<&'s [u8]>>;
+pub(super) type Container<'s> = PDB<'s, Cursor<&'s [u8]>>;
 
 /// Inline sites nested deeper than this are left out, so that one range cannot have any number of frames.
 const MAX_DEPTH: usize = 128;
@@ -58,7 +58,7 @@ pub(super) fn lines(debug: &[u8], base: u64) -> Result<Lines, LoadError> {
 }
 
 /// A stream of at most `limit` bytes. A longer one than the file repeats pages.
-fn stream(pdb: &mut Container<'_>, number: u16, limit: usize) -> Option<Vec<u8>> {
+pub(super) fn stream(pdb: &mut Container<'_>, number: u16, limit: usize) -> Option<Vec<u8>> {
     let stream = pdb.raw_stream(StreamIndex(number)).ok()??;
     let bytes = stream.as_slice();
     (bytes.len() <= limit).then(|| bytes.to_vec())
@@ -101,7 +101,7 @@ fn string_buffer(stream: &[u8]) -> Option<&[u8]> {
 }
 
 /// The address of each section, relative to the image base.
-fn section_starts(pdb: &mut Container<'_>, dbi: &[u8], limit: usize) -> Result<Vec<u32>, LoadError> {
+pub(super) fn section_starts(pdb: &mut Container<'_>, dbi: &[u8], limit: usize) -> Result<Vec<u32>, LoadError> {
     const DAMAGED: LoadError = LoadError::Damaged("PDB section headers");
     let field = |at: usize| dbi.get(at..).and_then(|rest| Bytes(rest).u32());
     // The sizes of the parts between the 64 bytes of the header and the debug header, in the header's order.
@@ -122,14 +122,14 @@ fn section_starts(pdb: &mut Container<'_>, dbi: &[u8], limit: usize) -> Result<V
 }
 
 /// Where the parts of a module are.
-struct Module {
-    stream: u16,
-    symbols: usize,
+pub(super) struct Module {
+    pub(super) stream: u16,
+    pub(super) symbols: usize,
     old_lines: usize,
     lines: usize,
 }
 
-fn modules(dbi: &[u8]) -> Option<Vec<Module>> {
+pub(super) fn modules(dbi: &[u8]) -> Option<Vec<Module>> {
     let size = dbi.get(24..).and_then(|rest| Bytes(rest).size())?;
     let list = dbi.get(64..)?.get(..size)?;
     let mut bytes = Bytes(list);
@@ -149,10 +149,10 @@ fn modules(dbi: &[u8]) -> Option<Vec<Module>> {
 }
 
 /// Little-endian values from the front of a slice.
-struct Bytes<'a>(&'a [u8]);
+pub(super) struct Bytes<'a>(pub(super) &'a [u8]);
 
 impl<'a> Bytes<'a> {
-    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+    pub(super) fn take(&mut self, len: usize) -> Option<&'a [u8]> {
         let (front, rest) = self.0.split_at_checked(len)?;
         self.0 = rest;
         Some(front)
@@ -168,11 +168,11 @@ impl<'a> Bytes<'a> {
         self.array().map(u8::from_le_bytes)
     }
 
-    fn u16(&mut self) -> Option<u16> {
+    pub(super) fn u16(&mut self) -> Option<u16> {
         self.array().map(u16::from_le_bytes)
     }
 
-    fn u32(&mut self) -> Option<u32> {
+    pub(super) fn u32(&mut self) -> Option<u32> {
         self.array().map(u32::from_le_bytes)
     }
 
@@ -182,7 +182,7 @@ impl<'a> Bytes<'a> {
     }
 
     /// Up to the next zero byte, which is taken too.
-    fn cstr(&mut self) -> Option<&'a [u8]> {
+    pub(super) fn cstr(&mut self) -> Option<&'a [u8]> {
         let end = self.0.iter().position(|&b| b == 0)?;
         let text = self.take(end)?;
         self.take(1)?;
@@ -195,11 +195,11 @@ impl<'a> Bytes<'a> {
 pub(super) struct Records<'a> {
     first: u32,
     /// Each from its kind on.
-    items: Vec<&'a [u8]>,
+    pub(super) items: Vec<&'a [u8]>,
 }
 
 impl<'a> Records<'a> {
-    fn new(stream: &'a [u8]) -> Self {
+    pub(super) fn new(stream: &'a [u8]) -> Self {
         let mut records = Self::default();
         let mut head = Bytes(stream);
         let (Some(_version), Some(size), Some(first)) = (head.u32(), head.size(), head.u32()) else { return records };
@@ -222,13 +222,13 @@ impl<'a> Records<'a> {
         }
     }
 
-    fn get(&self, index: u32) -> Option<&'a [u8]> {
+    pub(super) fn get(&self, index: u32) -> Option<&'a [u8]> {
         self.items.get(usize::try_from(index.checked_sub(self.first)?).ok()?).copied()
     }
 }
 
 /// The name of a class, structure, union or enumeration.
-fn type_name(record: &[u8]) -> Option<&[u8]> {
+pub(super) fn type_name(record: &[u8]) -> Option<&[u8]> {
     let mut bytes = Bytes(record);
     let kind = bytes.u16()?;
     // Up to the size, which classes and unions have before the name.

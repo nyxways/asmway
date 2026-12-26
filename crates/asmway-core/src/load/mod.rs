@@ -7,17 +7,20 @@ mod elf;
 mod object_file;
 mod pdb;
 mod pdb_lines;
+mod pdb_types;
 pub(crate) mod pe;
 mod wasm;
 
 use std::collections::BTreeMap;
 
-use crate::model::{Function, Image, Lines, Segment};
+use crate::model::{Function, Image, Lines, Segment, Variable};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadError {
     /// Not a format that is read here.
     Format,
+    /// An archive without a function in it, such as the `.rlib` of a crate that only has generic ones.
+    NoCode,
     /// An instruction set that is not read here.
     Machine,
     /// Cut off or wrong inside. What was being read.
@@ -34,6 +37,8 @@ pub(crate) struct Known {
     pub name: Option<String>,
 }
 
+/// Programs that are only loaded where they want to be start here or higher, and numbers that are no address are mostly lower.
+pub(crate) const LOWEST_FIXED: u64 = 0x40_0000;
 /// The most bytes of symbol names. Many entries of a damaged table can name the same long string.
 const MAX_NAMES: usize = 1 << 26;
 
@@ -215,6 +220,61 @@ pub(crate) fn functions(segments: &[Segment], lists: &[Vec<Known>]) -> Vec<Funct
         .collect()
 }
 
+/// The data that any list knows, one for each address. An earlier list wins over a later one, for the name and for the size.
+fn variables(segments: &[Segment], lists: &[Vec<Known>]) -> Vec<Variable> {
+    let mut merged: BTreeMap<u64, (Option<u64>, Option<&str>)> = BTreeMap::new();
+    for known in lists.iter().flatten() {
+        let (size, name) = merged.entry(known.address).or_default();
+        *size = size.or(known.size.filter(|&size| size > 0));
+        *name = name.or(known.name.as_deref().filter(|name| !name.is_empty()));
+    }
+    let mut found = Vec::new();
+    for segment in segments.iter().filter(|segment| !segment.executable) {
+        let end = segment.address.saturating_add(segment.bytes.len() as u64);
+        let first = found.len();
+        for (&address, &(size, name)) in merged.range(segment.address..end) {
+            let Some(name) = name else { continue };
+            found.push(Variable { address, size: size.map(|size| size.min(end - address)), name: name.to_owned() });
+        }
+        // Compilers give each variable of an object file a section of its own.
+        if let Some([only]) = found.get_mut(first..)
+            && only.address == segment.address
+        {
+            only.size = only.size.or(Some(end - only.address));
+        }
+    }
+    found
+}
+
+/// Writes an address where the loader would. `false`: no segment has the 8 bytes.
+fn put(segments: &mut [Segment], place: u64, value: u64) -> bool {
+    let at = segments.partition_point(|s| s.address <= place).checked_sub(1);
+    let Some(segment) = at.and_then(|at| segments.get_mut(at)) else { return false };
+    let bytes = usize::try_from(place - segment.address).ok().and_then(|start| segment.bytes.get_mut(start..));
+    let Some(field) = bytes.and_then(<[u8]>::first_chunk_mut) else { return false };
+    *field = value.to_le_bytes();
+    true
+}
+
+/// The places in the data of a file that is only loaded where it wants to be, which has no list of them: each 8 bytes that
+/// are the address of a function or a variable.
+fn fixed_pointers(segments: &[Segment], functions: &[Function], variables: &[Variable]) -> Vec<u64> {
+    let known = |address: u64| {
+        functions.binary_search_by_key(&address, |f| f.address).is_ok()
+            || variables.binary_search_by_key(&address, |v| v.address).is_ok()
+    };
+    let mut places = Vec::new();
+    for segment in segments.iter().filter(|segment| !segment.executable && segment.address.is_multiple_of(8)) {
+        for (at, bytes) in segment.bytes.as_chunks::<8>().0.iter().enumerate() {
+            let value = u64::from_le_bytes(*bytes);
+            if value >= LOWEST_FIXED && known(value) {
+                places.push(segment.address.wrapping_add(at as u64 * 8));
+            }
+        }
+    }
+    places
+}
+
 /// The end of the executable segment that holds `address`.
 fn executable_end(segments: &[Segment], address: u64) -> Option<u64> {
     let at = segments.partition_point(|s| s.address <= address).checked_sub(1)?;
@@ -254,6 +314,39 @@ mod tests {
             functions(&segments, &[first, second]),
             [function(0x1000, 0x20, Some("a")), function(0x1040, 0xc0, Some("c")), function(0x3000, 0x10, None)]
         );
+    }
+
+    #[test]
+    fn variables_are_in_data_and_end_with_it() {
+        let segments = [segment(0x1000, 0x10, true), segment(0x2000, 0x20, false), segment(0x3000, 0x10, false)];
+        let list = vec![
+            known(0x1000, None, Some("code")),
+            known(0x2000, Some(8), Some("a")),
+            known(0x2008, None, Some("b")),
+            known(0x2018, Some(0x100), Some("c")),
+            known(0x201c, None, None),
+            known(0x3000, None, Some("alone")),
+        ];
+        let found: Vec<_> = variables(&segments, &[list]).into_iter().map(|v| (v.address, v.size, v.name)).collect();
+        let one = |address, size, name: &str| (address, size, name.to_owned());
+        assert_eq!(
+            found,
+            [
+                one(0x2000, Some(8), "a"),
+                one(0x2008, None, "b"),
+                one(0x2018, Some(8), "c"),
+                one(0x3000, Some(0x10), "alone")
+            ]
+        );
+    }
+
+    #[test]
+    fn pointers_of_a_program_at_a_fixed_address() {
+        let mut data = segment(0x40_2000, 0x20, false);
+        data.bytes[8..16].copy_from_slice(&0x40_1000_u64.to_le_bytes());
+        data.bytes[16..24].copy_from_slice(&0x40_1001_u64.to_le_bytes());
+        let functions = [function(0x40_1000, 4, None)];
+        assert_eq!(fixed_pointers(&[data], &functions, &[]), [0x40_2008]);
     }
 
     #[test]

@@ -21,8 +21,23 @@ pub struct Image {
     /// only the linker of the program knows: the raw name of the variable and the addend, by the address of the
     /// instruction. These are no addresses.
     pub thread_offsets: BTreeMap<u64, (String, i64)>,
+    /// Sorted by address, one for each address. Those of the program itself, none from outside.
+    pub variables: Vec<Variable>,
+    /// Where the loader or the linker puts an address: in data a whole one of 8 bytes, in code a part of an instruction.
+    /// Sorted.
+    pub pointers: Vec<u64>,
     /// What only a WebAssembly module has.
     pub wasm: Option<Wasm>,
+}
+
+/// Data with a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Variable {
+    pub address: u64,
+    /// `None`: the file does not say.
+    pub size: Option<u64>,
+    /// As in the file.
+    pub name: String,
 }
 
 /// The instruction set of the code.

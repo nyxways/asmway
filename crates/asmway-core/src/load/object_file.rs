@@ -1,7 +1,7 @@
 //! Object files before linking: COFF `.obj` and ELF `.o`.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 use object::{
     Architecture, FileKind, Object, ObjectKind, ObjectSection, ObjectSymbol, Relocation, RelocationFlags,
@@ -131,6 +131,8 @@ pub(super) fn load(file: &[u8], base: u64) -> Result<(Image, u64), LoadError> {
     let mut targets = BTreeMap::new();
     let mut names = BTreeMap::new();
     let mut functions = Vec::new();
+    let mut variables = Vec::new();
+    let mut slots = BTreeSet::new();
     let mut names_left = MAX_NAMES;
     for symbol in object.symbols() {
         let name = symbol.name_bytes().ok().filter(|name| !name.is_empty());
@@ -159,6 +161,13 @@ pub(super) fn load(file: &[u8], base: u64) -> Result<(Image, u64), LoadError> {
                 }
                 let size = Some(symbol.size()).filter(|&size| size != 0);
                 functions.push(Known { address, size, name });
+            } else if name.as_deref().is_some_and(|name| name.starts_with("__imp_")) {
+                // rustc makes the slots that the linker would, for crates that import from this one.
+                names.extend(name.clone().map(|name| (address, name)));
+                slots.insert(address);
+            } else if symbol.kind() == SymbolKind::Data && !code {
+                let size = Some(symbol.size()).filter(|&size| size != 0);
+                variables.push(Known { address, size, name });
             }
             address
         } else if section == SymbolSection::Absolute {
@@ -172,6 +181,7 @@ pub(super) fn load(file: &[u8], base: u64) -> Result<(Image, u64), LoadError> {
     // Past everything else, so that the sections stay the first segments, in the order of the file.
     let mut got = Got { address: outside, slots: BTreeMap::new(), descriptors: BTreeMap::new(), bytes: Vec::new() };
     let mut thread_offsets = BTreeMap::new();
+    let mut pointers = Vec::new();
     // Any number of headers can name the same relocations.
     let mut relocations_left = file.len();
     for section in object.sections() {
@@ -215,6 +225,10 @@ pub(super) fn load(file: &[u8], base: u64) -> Result<(Image, u64), LoadError> {
                 continue;
             };
             let Some(fix) = fix else {
+                let whole = relocation.size() == 64 || (relocation.size() == 32 && segment.executable);
+                if relocation.kind() == RelocationKind::Absolute && whole {
+                    pointers.push(segment.address.wrapping_add(offset));
+                }
                 apply(segment, offset, &relocation, target);
                 continue;
             };
@@ -253,7 +267,11 @@ pub(super) fn load(file: &[u8], base: u64) -> Result<(Image, u64), LoadError> {
     }
 
     let functions = super::functions(&segments, &[functions]);
-    Ok((Image { arch, segments, functions, names, thread_offsets, ..Image::default() }, after))
+    let variables = super::variables(&segments, &[variables]);
+    pointers.retain(|place| !slots.contains(place));
+    pointers.sort_unstable();
+    pointers.dedup();
+    Ok((Image { arch, segments, functions, names, thread_offsets, variables, pointers, ..Image::default() }, after))
 }
 
 /// (executable, writable) of a section that is in memory when the program runs. `None` for the others.
@@ -487,6 +505,7 @@ pub(super) mod tests {
         assert_eq!(image.read(0x1_0000, 12), Some(&code[..]));
         assert_eq!(image.read(0x1_0040, 8), Some(&0x1_0020u64.to_le_bytes()[..]));
         assert_eq!(names(&image), [(0x1_0000, "a"), (0x1_0020, "b"), (0x1000_0000, "helper")]);
+        assert_eq!(image.pointers, [0x1_0040]);
         assert_eq!(starts(&image), [(0x1_0000, Some("a")), (0x1_0020, Some("b"))]);
     }
 
