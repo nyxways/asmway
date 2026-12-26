@@ -3,6 +3,8 @@ title: Find the functions that no table of a file names
 priority: 3
 kind: bug
 area: load
+owner: Ore U
+branch: feature/hidden-functions
 ---
 
 ## Why
