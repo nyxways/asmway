@@ -3,6 +3,8 @@ title: show and diff mark where the time goes, from a saved profile
 priority: 2
 kind: feature
 area: run
+owner: Ore U
+branch: feature/profile-in-show
 ---
 
 ## Why
