@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 addr2line = { version = "0.27.1", default-features = false, features = ["std"] }
+cpp_demangle = "0.5.1"
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
 object = { version = "0.41", default-features = false, features = ["std", "read"] }
 pdb = "0.8"

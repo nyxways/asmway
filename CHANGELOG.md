@@ -25,6 +25,7 @@ All notable changes to this project are written here. The format follows [Keep a
 - Many more fields are named in builds without optimization.
 - `show`, `find` and `export` of a program with a large PDB take much less time.
 - `cycles` compares the two runs of each turn, and the build that runs first alternates, so a busy machine hides less of a change.
+- C++ names of the Itanium form, such as `_ZN3foo3barEv`, are shown demangled, and found by the shown name.
 
 ## [0.1.0] - 2026-12-26
 

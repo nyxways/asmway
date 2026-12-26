@@ -613,7 +613,8 @@ mod tests {
     fn names_in_messages_are_demangled() {
         let message = "at _RNvCs1F21stXub8a_6kernel3mix:1:0 in `_RNvCs1F21stXub8a_6kernel3mix.llvm.123`.";
         assert_eq!(readable(message), "at kernel::mix:1:0 in `kernel::mix`.");
-        for kept in ["_ZN3foo3barEv was not inlined.", "?fYAXXZ", "_R", "", "é…"] {
+        assert_eq!(readable("_ZN3foo3barEv was not inlined."), "foo::bar() was not inlined.");
+        for kept in ["_Z was not inlined.", "?fYAXXZ", "_R", "", "é…"] {
             assert_eq!(readable(kept), kept);
         }
     }

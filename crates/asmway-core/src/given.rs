@@ -279,12 +279,14 @@ pub fn apply(image: &mut Image, text: &str) -> Left {
             }
         }
     }
+    // Functions that show the same (C++ constructors C1 and C2) cannot be told apart by name: only by address.
+    let mut shown: BTreeMap<String, Option<String>> = BTreeMap::new();
     for function in &image.functions {
+        let Some(raw) = &function.name else { continue };
         let name = given.places.get(&function.address).and_then(|label| label.name.clone());
-        if let (Some(raw), Some(name)) = (&function.name, name) {
-            given.by_name.insert(names::display(raw), name);
-        }
+        shown.entry(names::display(raw)).and_modify(|named| *named = None).or_insert(name);
     }
+    given.by_name.extend(shown.into_iter().filter_map(|(text, name)| name.map(|name| (text, name))));
     image.given = given;
     left
 }

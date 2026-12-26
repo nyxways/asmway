@@ -8,6 +8,10 @@ use rustc_demangle::try_demangle;
 /// Generic arguments nest a few deep in real names. A damaged one must not make rewriting it quadratic.
 const MAX_DEPTH: usize = 64;
 
+/// Longer names stay as they are: demangling takes time and memory in proportion to the text it writes, and a damaged
+/// name can write much more than it is long.
+const MAX_ITANIUM: usize = 4096;
+
 const GLOBAL: &str = "alloc::alloc::Global";
 
 /// Up to three of the names that `text` could be meant as, the closest first. Only the last part of a path counts.
@@ -58,6 +62,7 @@ fn distance(one: &[char], other: &[char]) -> usize {
 }
 
 /// For people: demangled, without hashes. Rust names from a PDB are shown as Rust writes them.
+/// C++ names are shown as C++ writes them.
 #[must_use]
 pub fn display(raw: &str) -> String {
     // LLVM adds it to a private name that another unit of the same crate uses.
@@ -73,12 +78,44 @@ pub fn display(raw: &str) -> String {
             let _ = write!(text, "{name:#}{}", raw.get(name.as_str().len()..).unwrap_or_default());
         }
         Err(_) => {
+            if let Some(shown) = itanium(raw) {
+                return shown;
+            }
             let style = Style { display: true, demangled: false, fold: false };
             let rewritten = if has_rust_forms(raw) { rewrite(raw, style) } else { None };
             text.push_str(rewritten.as_deref().unwrap_or(raw));
         }
     }
     text
+}
+
+/// A C++ name of the Itanium form (`_Z`), as C++ writes it. What follows the name stays: a compiler suffix such as
+/// `.cold` and an ELF version such as `@GLIBC_2.2.5`. `None` for any other name, and for one too long to read.
+fn itanium(raw: &str) -> Option<String> {
+    // Checked before any parsing: display is called for every name of a file.
+    if !raw.starts_with("_Z") || raw.len() > MAX_ITANIUM {
+        return None;
+    }
+    let versioned = raw.split_once('@').map_or(raw, |(head, _)| head);
+    let mangled = without_suffixes(versioned);
+    let symbol = cpp_demangle::Symbol::new(mangled).ok()?;
+    let mut shown = Bounded(String::new());
+    symbol.structured_demangle(&mut shown, &cpp_demangle::DemangleOptions::new()).ok()?;
+    let rest = raw.get(mangled.len()..)?;
+    Some(format!("{}{rest}", shown.0))
+}
+
+/// Stops the demangler once its text passes `MAX_ITANIUM`: a damaged name can make it write one part again and again.
+struct Bounded(String);
+
+impl std::fmt::Write for Bounded {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        if self.0.len() + text.len() > MAX_ITANIUM {
+            return Err(std::fmt::Error);
+        }
+        self.0.push_str(text);
+        Ok(())
+    }
 }
 
 /// The same for the same function in two builds.
@@ -656,8 +693,16 @@ mod tests {
     }
 
     #[test]
+    fn shows_itanium_names_as_cpp_writes_them() {
+        assert_eq!(display("_ZN3foo3barEv"), "foo::bar()");
+        assert_eq!(display("_Z3fooi"), "foo(int)");
+        assert_eq!(display("_ZN3foo3barEv.part.0"), "foo::bar().part.0");
+        assert_eq!(display("_ZN3foo3barEv@@GLIBCXX_3.4"), "foo::bar()@@GLIBCXX_3.4");
+    }
+
+    #[test]
     fn leaves_other_names_alone() {
-        for name in ["memcpy", "?f@@YAXXZ", "_ZN3foo3barEv", "_R", ""] {
+        for name in ["memcpy", "?f@@YAXXZ", "_Z", "_R", ""] {
             assert_eq!(display(name), name);
             assert_eq!(key(name), name);
         }
@@ -745,6 +790,7 @@ mod tests {
         assert_eq!(key("a::f<u32>"), "a::f<u32>");
         assert_ne!(key("a::T<u32>::f<u32>"), key("a::T<u32>::f<u64>"));
         assert_ne!(key("a::f<alloc::alloc::Global,u8>"), key("a::f<u8,alloc::alloc::Global>"));
+        assert_ne!(key("_ZN5GuardC1Ev"), key("_ZN5GuardC2Ev"));
         // C++ keeps its arguments where they are.
         assert_eq!(key("ns::T<int>::f<int>"), "ns::T<int>::f<int>");
         assert_eq!(key("std::vector<int,std::allocator<int> >::f"), "std::vector<int,std::allocator<int>>::f");
@@ -773,6 +819,15 @@ mod tests {
     #[test]
     fn damaged_names_stay_as_they_are() {
         let deep = "ref$<".repeat(10_000);
+        let long = format!("_Z3f{}", "i".repeat(MAX_ITANIUM));
+        assert_eq!(display(&long), long);
+        assert_eq!(key(&long), long);
+        // Each argument is twice the one before it, so the whole would be 2^30 names long.
+        let doubled: String = ('0'..='9').chain('A'..='Z').take(30).map(|k| format!("S_IS{k}_S{k}_E")).collect();
+        let doubled = format!("_Z1f1AIiiE{doubled}");
+        assert_eq!(display(&doubled), doubled);
+        let nested = format!("_Z1f{}i", "P".repeat(4000));
+        assert_eq!(display(&nested), nested);
         for name in ["enum2$<a", "ref$<str$> >", "a::operator<<<u8>", "tuple$<u8]", "str$,str$", deep.as_str()] {
             assert_eq!(display(name), name);
             assert_eq!(key(name), name);

@@ -210,7 +210,7 @@ impl Named {
 }
 
 fn is_mangled(raw: &str) -> bool {
-    ["_R", "_ZN", "?"].iter().any(|prefix| raw.starts_with(prefix))
+    ["_R", "_Z", "?"].iter().any(|prefix| raw.starts_with(prefix))
 }
 
 #[cfg(test)]
