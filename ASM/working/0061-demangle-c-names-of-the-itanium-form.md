@@ -3,6 +3,8 @@ title: Demangle C++ names of the Itanium form
 priority: 3
 kind: feature
 area: read
+owner: Ore U
+branch: feature/itanium-names
 ---
 
 ## Why
