@@ -215,7 +215,7 @@ fn inlined(index: &mut Index<'_>, named: &mut Named, file: usize, source: Source
     // By `Lines::functions`.
     let mut symbols: Vec<Option<usize>> = vec![None; lines.functions.len()];
     let mut seen = std::collections::HashSet::new();
-    for range in &lines.ranges {
+    for range in lines.ranges.iter() {
         let Some((from, _)) = index.at(file, range.address) else { continue };
         for (inner, outer) in range.frames.iter().zip(range.frames.iter().skip(1)) {
             let Some(function) = inner.function else { continue };

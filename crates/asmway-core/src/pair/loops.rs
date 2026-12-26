@@ -985,7 +985,7 @@ fn join_split(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Block, Cfg, Facts, Flow, Frame, Insn, LineRange, Mem, Reg};
+    use crate::model::{Block, Cfg, Facts, Flow, Frame, Insn, LineRange, Mem, Ranges, Reg};
 
     /// Parent, stride, packed, and the number of multiplies.
     type Spec = (Option<usize>, u64, u8, u32);
@@ -1036,7 +1036,7 @@ mod tests {
                 let address = u64::try_from(side.cfg.insns.len()).unwrap();
                 let facts = Facts::nothing(Class::Other);
                 side.cfg.insns.push(Insn { address, len: 1, flow: Flow::Next, facts });
-                let frames = vec![Frame { file: Some(0), line, function: None }];
+                let frames = &[Frame { file: Some(0), line, function: None }];
                 lines.ranges.push(LineRange { address, end: address + 1, frames });
             }
             block.end = side.cfg.insns.len();
@@ -1078,9 +1078,10 @@ mod tests {
         assert_eq!(alone(&with_lines(&[&[1, 2], &[1, 2]], false, "/rustc/0/library/core/src/iter.rs")), two());
         // The same line, called from two places.
         let mut side = with_lines(&[&[1], &[1]], false, USERS);
-        for (range, line) in side.1.ranges.iter_mut().zip([7, 8]) {
-            range.frames.push(Frame { file: Some(0), line, function: None });
-        }
+        let frame = |line| Frame { file: Some(0), line, function: None };
+        let first = side.1.ranges.get(0).unwrap().address;
+        let called = |(address, line)| (address, address + 1, vec![frame(1), frame(line)]);
+        side.1.ranges = Ranges::of((first..).zip([7, 8]).map(called));
         assert_eq!(alone(&side), two());
     }
 

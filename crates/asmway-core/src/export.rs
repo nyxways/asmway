@@ -144,10 +144,9 @@ fn by_folder<'a, T>(items: impl Iterator<Item = (&'a str, T)>) -> Vec<InFolder<'
 /// The user's files that the code of the function comes from, each with its first and last line: `src/lib.rs:12-40`.
 fn user_source(lines: &Lines, users: &[bool], function: &Function) -> Vec<String> {
     let end = function.address.saturating_add(function.size.max(1));
-    let from = lines.ranges.partition_point(|r| r.end <= function.address);
-    let ranges = lines.ranges.iter().skip(from).take_while(|r| r.address < end);
+    let ranges = lines.ranges.after(function.address).take_while(|r| r.address < end);
     let mut spans: BTreeMap<usize, Option<(u32, u32)>> = BTreeMap::new();
-    for frame in ranges.flat_map(|r| &r.frames) {
+    for frame in ranges.flat_map(|r| r.frames) {
         let Some(file) = frame.file.filter(|&file| users.get(file) == Some(&true)) else { continue };
         let span = spans.entry(file).or_default();
         if frame.line > 0 {
@@ -491,8 +490,8 @@ fn folder(part: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Frame, LineRange, Segment, Variable};
-    use crate::types::{Field, Global, Local, Type, TypeKind};
+    use crate::model::{Frame, Ranges, Segment, Variable};
+    use crate::types::{Field, Global, Local, Locals, Type, TypeKind};
 
     fn image(names: &[Option<&str>]) -> Image {
         let functions = (0u64..)
@@ -529,9 +528,9 @@ mod tests {
         }
     }
 
-    fn range(address: u64, end: u64, frames: &[(usize, u32)]) -> LineRange {
+    fn range(address: u64, end: u64, frames: &[(usize, u32)]) -> (u64, u64, Vec<Frame>) {
         let frames = frames.iter().map(|&(file, line)| Frame { file: Some(file), line, function: None }).collect();
-        LineRange { address, end, frames }
+        (address, end, frames)
     }
 
     fn paths(names: &[Option<&str>]) -> Vec<String> {
@@ -551,7 +550,7 @@ mod tests {
         assert_eq!(one("<[u8]>::len"), "[u8].len.md");
         assert_eq!(one("a::operator<<"), "a/operator__.md");
         assert_eq!(one("memcpy"), "memcpy.md");
-        assert_eq!(one("?f@@YAXXZ"), "_f@@YAXXZ.md");
+        assert_eq!(one("?fYAXXZ"), "_fYAXXZ.md");
     }
 
     #[test]
@@ -639,13 +638,13 @@ mod tests {
         let image = image_of(&[("kernel", code), ("core::f", code), ("core::g", code), ("memcpy", code)]);
         let lines = Lines {
             files: vec!["src\\lib.rs".to_owned(), "/rustc/abc\\library\\core\\src\\a.rs".to_owned()],
-            ranges: vec![
+            ranges: Ranges::of([
                 range(0x1000, 0x1001, &[(1, 900), (0, 40)]),
                 range(0x1001, 0x1003, &[(0, 12)]),
                 range(0x1003, 0x1006, &[(1, 5)]),
                 // A file that is not in the list, and nothing at all for `memcpy`.
                 range(0x1006, 0x1009, &[(7, 5)]),
-            ],
+            ]),
             functions: Vec::new(),
         };
         let files = export(&image, &lines, &Types::default(), false);
@@ -689,14 +688,11 @@ mod tests {
             Type { kind: fields(0), ..kind("app::Used") },
             Type { kind: fields(0), ..kind("app::Unused") },
         ];
-        let local = Local { name: "n".to_owned(), of: Some(1), parameter: true, spans: Vec::new() };
+        let mut locals = Locals::default();
+        locals.push(0x1000, Local { name: "n", of: Some(1), parameter: true, spans: &[] });
         let global = Global { of: Some(0), source: None };
-        let types = Types {
-            list,
-            locals: [(0x1000, vec![local])].into(),
-            globals: [(0x2000, global.clone()), (0x2008, global)].into(),
-            ..Types::default()
-        };
+        let types =
+            Types { list, locals, globals: [(0x2000, global.clone()), (0x2008, global)].into(), ..Types::default() };
         let mut image = image(&[Some("f")]);
         let variable = |address, name: &str| Variable { address, size: Some(8), name: name.to_owned() };
         image.variables = vec![variable(0x2000, "app::COUNT"), variable(0x2008, "core::COUNT")];

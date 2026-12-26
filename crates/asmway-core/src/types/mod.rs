@@ -1,5 +1,6 @@
 //! The types and the variables that debug information describes.
 
+mod locals;
 mod name;
 mod path;
 mod text;
@@ -7,6 +8,7 @@ mod text;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
+pub use locals::{Local, Locals};
 pub use name::Name;
 pub(crate) use path::{Inside, Pointee};
 pub(crate) use text::own_globals;
@@ -21,8 +23,8 @@ pub type TypeId = usize;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Types {
     pub list: Vec<Type>,
-    /// By the address of the function. Those of functions that were inlined into it are left out.
-    pub locals: BTreeMap<u64, Vec<Local>>,
+    /// Those of functions that were inlined into another are left out.
+    pub locals: Locals,
     /// By address.
     pub globals: BTreeMap<u64, Global>,
     /// Where the type with a name is in `list`. Made at the first question.
@@ -77,17 +79,8 @@ impl Field {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Local {
-    pub name: String,
-    pub of: Option<TypeId>,
-    pub parameter: bool,
-    /// Empty: the compiler kept it nowhere, or does not say where.
-    pub spans: Vec<Span>,
-}
-
 /// Where a variable, or a part of it, is while the code from `from` to `to` runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
     pub from: u64,
     pub to: u64,
@@ -172,10 +165,7 @@ impl Types {
             }
             one
         }));
-        for (address, mut locals) in more.locals {
-            locals.iter_mut().for_each(|local| moved(&mut local.of));
-            self.locals.insert(address, locals);
-        }
+        self.locals.add(&more.locals, first);
         for (address, mut global) in more.globals {
             moved(&mut global.of);
             self.globals.insert(address, global);

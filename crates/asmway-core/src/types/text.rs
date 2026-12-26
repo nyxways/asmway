@@ -68,7 +68,7 @@ impl Types {
 /// The types that the variables of the functions and the global ones have, with all that those are made of.
 #[must_use]
 pub fn used(types: &Types, functions: &BTreeSet<u64>, globals: &BTreeSet<u64>) -> BTreeSet<TypeId> {
-    let locals = types.locals.iter().filter(|(at, _)| functions.contains(at)).flat_map(|(_, locals)| locals);
+    let locals = types.locals.iter().filter(|(at, _)| functions.contains(at)).map(|(_, local)| local);
     let globals = types.globals.iter().filter(|(at, _)| globals.contains(at));
     let mut left: Vec<TypeId> =
         locals.filter_map(|local| local.of).chain(globals.filter_map(|(_, global)| global.of)).collect();
@@ -182,12 +182,12 @@ pub fn globals(image: &Image, types: &Types, only: Option<&BTreeSet<u64>>) -> St
 /// The parameters and the variables of the function, each with its type and where it is, from which offset to which.
 #[must_use]
 pub fn locals(types: &Types, function: &Function, arch: Arch) -> String {
-    let locals = types.locals.get(&function.address).map(Vec::as_slice).unwrap_or_default();
-    let rows: Vec<[String; 4]> = locals
-        .iter()
+    let rows: Vec<[String; 4]> = types
+        .locals
+        .at(function.address)
         .map(|local| {
             let word = if local.parameter { "parameter" } else { "variable" };
-            [word.to_owned(), local.name.clone(), types.name(local.of), places(local, function, arch)]
+            [word.to_owned(), local.name.to_owned(), types.name(local.of), places(&local, function, arch)]
         })
         .collect();
     // Beyond this, one long type would push every place far to the right.
@@ -202,12 +202,12 @@ pub fn locals(types: &Types, function: &Function, arch: Arch) -> String {
     rows.iter().map(line).collect()
 }
 
-fn places(local: &Local, function: &Function, arch: Arch) -> String {
+fn places(local: &Local<'_>, function: &Function, arch: Arch) -> String {
     if local.spans.is_empty() {
         return "not kept".to_owned();
     }
     let mut groups: Vec<(String, Vec<(u64, u64)>)> = Vec::new();
-    for span in &local.spans {
+    for span in local.spans {
         let place = place(span.at, arch);
         let place = match (span.part, span.at) {
             (Some(part), At::Number(_) | At::Sometimes(_)) => format!("+0x{part:x} {place}"),

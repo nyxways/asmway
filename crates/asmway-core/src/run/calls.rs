@@ -326,7 +326,7 @@ fn caller(before: &[Step], cut: bool) -> Option<CallerIndex> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Frame, LineRange};
+    use crate::model::{Frame, Ranges};
     use crate::run::profile::tests::image;
     use crate::run::unwind::At;
 
@@ -383,11 +383,7 @@ mod tests {
         // At 0x1010, `insert` of a library is inlined into `open`, and that into `other`.
         let frame = |file, function| Frame { file: Some(file), line: 1, function: Some(function) };
         let lines = Lines {
-            ranges: vec![LineRange {
-                address: 0x1010,
-                end: 0x1011,
-                frames: vec![frame(1, 1), frame(0, 0), frame(0, 2)],
-            }],
+            ranges: Ranges::of([(0x1010, 0x1011, vec![frame(1, 1), frame(0, 0), frame(0, 2)])]),
             files: vec!["src/main.rs".to_owned(), "/rustc/1/library/core/src/map.rs".to_owned()],
             functions: vec!["open".to_owned(), "insert".to_owned(), "other".to_owned()],
         };
@@ -397,8 +393,7 @@ mod tests {
         assert!(!times.functions.contains_key("insert"));
 
         // A library function that is not inlined is what the call goes through.
-        let library =
-            Lines { ranges: vec![LineRange { address: 0x1010, end: 0x1011, frames: vec![frame(1, 1)] }], ..lines };
+        let library = Lines { ranges: Ranges::of([(0x1010, 0x1011, vec![frame(1, 1)])]), ..lines };
         let mut image = image();
         image.functions[1].name = Some("insert".to_owned());
         image.functions.push(crate::model::Function { address: 0x100e, size: 1, name: Some("start".to_owned()) });

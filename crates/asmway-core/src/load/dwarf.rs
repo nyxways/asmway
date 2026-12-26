@@ -11,7 +11,7 @@ use object::{
 };
 
 use super::LoadError;
-use crate::model::{Frame, Function, Image, LineRange, Lines};
+use crate::model::{Frame, Function, Image, LineRange, Lines, Ranges};
 
 /// addr2line reads inlined functions by recursion, so their nesting is limited before it sees them.
 const MAX_INLINE_DEPTH: usize = 256;
@@ -334,8 +334,8 @@ fn ranges(
     functions: &[Function],
     cuts: &BTreeSet<u64>,
     mut frames_at: impl FnMut(u64) -> Result<Vec<Frame>, LoadError>,
-) -> Result<Vec<LineRange>, LoadError> {
-    let mut ranges: Vec<LineRange> = Vec::new();
+) -> Result<Ranges, LoadError> {
+    let mut ranges = Ranges::default();
     // Functions can overlap, and no address is looked at twice.
     let mut done = 0;
     for function in functions {
@@ -350,10 +350,7 @@ fn ranges(
         for end in inner.chain([high]) {
             let frames = frames_at(start)?;
             if !frames.is_empty() {
-                match ranges.last_mut() {
-                    Some(last) if last.end == start && last.frames == frames => last.end = end,
-                    _ => ranges.push(LineRange { address: start, end, frames }),
-                }
+                ranges.push(LineRange { address: start, end, frames: &frames });
             }
             start = end;
         }
@@ -374,8 +371,8 @@ mod tests {
         Function { address, size, name: None }
     }
 
-    fn range(address: u64, end: u64, line: u32) -> LineRange {
-        LineRange { address, end, frames: vec![frame(line)] }
+    fn range(address: u64, end: u64, line: u32) -> (u64, u64, Vec<Frame>) {
+        (address, end, vec![frame(line)])
     }
 
     #[test]
@@ -394,7 +391,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             found,
-            [range(0x10, 0x18, 1), range(0x18, 0x1c, 2), range(0x20, 0x28, 3), range(u64::MAX - 1, u64::MAX, 4)]
+            Ranges::of([
+                range(0x10, 0x18, 1),
+                range(0x18, 0x1c, 2),
+                range(0x20, 0x28, 3),
+                range(u64::MAX - 1, u64::MAX, 4)
+            ])
         );
     }
 
@@ -488,14 +490,14 @@ mod tests {
         assert_eq!(found.files, ["a.rs"]);
         assert_eq!(found.functions, ["outer", "inner"]);
         let at = |line, function| Frame { file: Some(0), line, function: Some(function) };
-        let piece = |address, end, frames| LineRange { address, end, frames };
+        let piece = |address, end, frames| (address, end, frames);
         assert_eq!(
             found.ranges,
-            [
+            Ranges::of([
                 piece(0x1_0000, 0x1_0004, vec![at(10, 0)]),
                 piece(0x1_0004, 0x1_000c, vec![at(20, 1), at(7, 0)]),
                 piece(0x1_000c, 0x1_0010, vec![at(11, 0)]),
-            ]
+            ])
         );
     }
 
@@ -588,10 +590,14 @@ mod tests {
         assert_eq!(found.files, ["a.rs"]);
         assert_eq!(found.functions, ["outer", "inner"]);
         let at = |line, function| Frame { file: Some(0), line, function: Some(function) };
-        let piece = |address, end, frames| LineRange { address, end, frames };
+        let piece = |address, end, frames| (address, end, frames);
         assert_eq!(
             found.ranges,
-            [piece(23, 27, vec![at(10, 0)]), piece(27, 35, vec![at(20, 1), at(7, 0)]), piece(35, 39, vec![at(11, 0)]),]
+            Ranges::of([
+                piece(23, 27, vec![at(10, 0)]),
+                piece(27, 35, vec![at(20, 1), at(7, 0)]),
+                piece(35, 39, vec![at(11, 0)]),
+            ])
         );
         assert_eq!(wasm_lines(&bytes[..bytes.len() - 1], &image), Err(LoadError::Damaged("debug information")));
     }
@@ -620,14 +626,14 @@ mod tests {
         let found = lines(&bytes, &image).unwrap();
         assert_eq!(found.functions, ["outer", "inner"]);
         let at = |line, function| Frame { file: Some(0), line, function: Some(function) };
-        let piece = |address, end, frames| LineRange { address, end, frames };
+        let piece = |address, end, frames| (address, end, frames);
         assert_eq!(
             found.ranges,
-            [
+            Ranges::of([
                 piece(0x1000, 0x1004, vec![at(10, 0)]),
                 piece(0x1004, 0x100c, vec![at(20, 1), at(7, 0)]),
                 piece(0x100c, 0x1010, vec![at(11, 0)]),
-            ]
+            ])
         );
     }
 

@@ -2,7 +2,7 @@ use iced_x86::IcedError;
 use iced_x86::code_asm::{CodeAssembler, dword_ptr, eax, ecx, edi, qword_ptr, r8, rax, rbx, rcx, rdx};
 
 use super::*;
-use crate::model::{Frame, Function, LineRange, Segment, Variable};
+use crate::model::{Frame, Function, Ranges, Segment, Variable};
 use crate::types::{Global, Type, TypeKind, Types};
 
 const CODE: u64 = 0x40_1000;
@@ -290,11 +290,11 @@ fn with_lines() -> (Image, Lines) {
         a.ret()
     })]);
     let frame = |file, line, function| Frame { file: Some(file), line, function: Some(function) };
-    let ranges = vec![
-        LineRange { address: CODE, end: CODE + 10, frames: vec![frame(1, 90, 2), frame(0, 3, 1), frame(0, 7, 0)] },
-        LineRange { address: CODE + 10, end: CODE + 15, frames: vec![frame(0, 4, 1), frame(0, 7, 0)] },
-        LineRange { address: CODE + 15, end: CODE + 16, frames: vec![frame(0, 8, 0)] },
-    ];
+    let ranges = Ranges::of([
+        (CODE, CODE + 10, vec![frame(1, 90, 2), frame(0, 3, 1), frame(0, 7, 0)]),
+        (CODE + 10, CODE + 15, vec![frame(0, 4, 1), frame(0, 7, 0)]),
+        (CODE + 15, CODE + 16, vec![frame(0, 8, 0)]),
+    ]);
     let files = vec!["src\\main.rs".to_owned(), "/rustc/0123/library/alloc/src/vec.rs".to_owned()];
     let functions = ["app::main", "app::parse", "alloc::push"].map(str::to_owned).to_vec();
     (image, Lines { ranges, files, functions })

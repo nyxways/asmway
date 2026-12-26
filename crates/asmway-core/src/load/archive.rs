@@ -3,7 +3,7 @@
 use object::read::archive::ArchiveFile;
 
 use super::{Kind, LoadError, kind, object_file, object_lines, object_types};
-use crate::model::{Image, LineRange, Lines};
+use crate::model::{Image, Lines};
 use crate::types::Types;
 
 /// The objects of the archive that have functions, each at addresses of its own. What is no object is left out, such as
@@ -70,13 +70,12 @@ fn add(all: &mut Lines, more: Lines) {
     let files = numbers(&mut all.files, more.files);
     let functions = numbers(&mut all.functions, more.functions);
     let moved = |numbers: &[usize], at: Option<usize>| at.and_then(|at| numbers.get(at).copied());
-    all.ranges.extend(more.ranges.into_iter().map(|mut range: LineRange| {
-        for frame in &mut range.frames {
-            frame.file = moved(&files, frame.file);
-            frame.function = moved(&functions, frame.function);
-        }
-        range
-    }));
+    let mut ranges = more.ranges;
+    for frame in ranges.frames_mut() {
+        frame.file = moved(&files, frame.file);
+        frame.function = moved(&functions, frame.function);
+    }
+    ranges.iter().for_each(|range| all.ranges.push(range));
 }
 
 /// Where each of the names is in `all`, which gets those it does not have.
@@ -98,7 +97,7 @@ fn numbers(all: &mut Vec<String>, names: Vec<String>) -> Vec<usize> {
 mod tests {
     use super::super::object_file::tests::elf_object;
     use super::*;
-    use crate::model::Frame;
+    use crate::model::{Frame, Ranges};
 
     fn archive(members: &[(&str, &[u8])]) -> Vec<u8> {
         let mut file = b"!<arch>\n".to_vec();
@@ -136,11 +135,7 @@ mod tests {
     #[test]
     fn lines_of_two_objects_share_their_names() {
         let lines = |address, file: &str| Lines {
-            ranges: vec![LineRange {
-                address,
-                end: address + 1,
-                frames: vec![Frame { file: Some(1), line: 3, function: Some(0) }],
-            }],
+            ranges: Ranges::of([(address, address + 1, vec![Frame { file: Some(1), line: 3, function: Some(0) }])]),
             files: vec!["x.rs".to_owned(), file.to_owned()],
             functions: vec!["f".to_owned()],
         };
@@ -151,6 +146,6 @@ mod tests {
             (all.files.as_slice(), all.functions.len()),
             (["x.rs", "a.rs", "b.rs"].map(String::from).as_slice(), 1)
         );
-        assert_eq!(all.ranges[1].frames, [Frame { file: Some(2), line: 3, function: Some(0) }]);
+        assert_eq!(all.ranges.get(1).unwrap().frames, [Frame { file: Some(2), line: 3, function: Some(0) }]);
     }
 }

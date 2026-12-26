@@ -57,8 +57,9 @@ pub fn of(image: &Image, function: &Function, cfg: &Cfg, types: &Types) -> Field
     if types.list.is_empty() {
         return Fields::new();
     }
-    let locals = types.locals.get(&function.address).map(Vec::as_slice).unwrap_or_default();
-    let walk = Walk { image, function, cfg, types, locals, held: held(cfg, locals), frames: stack::frames(cfg) };
+    let locals: Vec<Local<'_>> = types.locals.at(function.address).collect();
+    let held = held(cfg, &locals);
+    let walk = Walk { image, function, cfg, types, locals, held, frames: stack::frames(cfg) };
     let mut states: Vec<Option<State>> = vec![None; cfg.blocks.len()];
     if let Some(first) = states.first_mut() {
         *first = Some(vec![None; REGS]);
@@ -99,7 +100,7 @@ pub fn of(image: &Image, function: &Function, cfg: &Cfg, types: &Types) -> Field
 }
 
 /// For each instruction, the variables that have a place before it: their number and the number of the place.
-fn held(cfg: &Cfg, locals: &[Local]) -> Vec<Vec<(usize, usize)>> {
+fn held(cfg: &Cfg, locals: &[Local<'_>]) -> Vec<Vec<(usize, usize)>> {
     let mut held = vec![Vec::new(); cfg.insns.len()];
     for (number, local) in locals.iter().enumerate() {
         for (span_number, span) in local.spans.iter().enumerate() {
@@ -118,7 +119,7 @@ struct Walk<'a> {
     function: &'a Function,
     cfg: &'a Cfg,
     types: &'a Types,
-    locals: &'a [Local],
+    locals: Vec<Local<'a>>,
     held: Vec<Vec<(usize, usize)>>,
     frames: Vec<[Option<i64>; 2]>,
 }
@@ -136,7 +137,7 @@ impl Walk<'_> {
     }
 
     /// The variables that have a place before the instruction.
-    fn places(&self, at: usize) -> impl Iterator<Item = (&Local, At, Option<u64>)> {
+    fn places(&self, at: usize) -> impl Iterator<Item = (&Local<'_>, At, Option<u64>)> {
         self.held.get(at).into_iter().flatten().filter_map(|&(local, span)| {
             let local = self.locals.get(local)?;
             let span = local.spans.get(span)?;
@@ -229,7 +230,7 @@ impl Walk<'_> {
                 };
                 let Some(inside) = inside else { return };
                 let Some(pointee) = self.types.pointee(&inside) else { return };
-                let name = Some(local.name.clone() + &inside.path);
+                let name = Some(local.name.to_owned() + &inside.path);
                 // One of the variables that the pointer is can say more of what comes after it.
                 let before = state.get(usize::from(reg.0)).and_then(Option::as_ref);
                 let array = matches!(before, Some(Place::To(known)) if known.of == pointee.of && known.array);
@@ -335,7 +336,7 @@ impl Walk<'_> {
         if found.any(|(other, ..)| other.name != local.name) {
             return None;
         }
-        let name = Some(local.name.clone());
+        let name = Some(local.name.to_owned());
         Some(Place::To(Pointer { of, offset, name, is_object: true, array: false, any: false }))
     }
 
@@ -592,20 +593,21 @@ mod tests {
         }
     }
 
-    fn local(name: &str, of: TypeId, at: At) -> Local {
-        let spans = vec![Span { from: CODE, to: CODE + 0x1000, at, part: None }];
-        Local { name: name.to_owned(), of: Some(of), parameter: true, spans }
+    type Parameter = (&'static str, TypeId, Vec<Span>);
+
+    fn local(name: &'static str, of: TypeId, at: At) -> Parameter {
+        (name, of, vec![Span { from: CODE, to: CODE + 0x1000, at, part: None }])
     }
 
     /// A parameter that is only known where the function starts.
-    fn first(name: &str, of: TypeId, reg: u8) -> Local {
+    fn first(name: &'static str, of: TypeId, reg: u8) -> Parameter {
         let mut local = local(name, of, At::Register(Holder::General(Reg(reg))));
-        local.spans[0].to = CODE + 1;
+        local.2[0].to = CODE + 1;
         local
     }
 
     /// The names in the order of the code.
-    fn names(locals: Vec<Local>, code: impl Fn(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<String> {
+    fn names(locals: Vec<Parameter>, code: impl Fn(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<String> {
         let mut assembler = CodeAssembler::new(64).unwrap();
         code(&mut assembler).unwrap();
         let bytes = assembler.assemble(CODE).unwrap();
@@ -620,7 +622,9 @@ mod tests {
             ..Image::default()
         };
         let mut types = types();
-        types.locals.insert(CODE, locals);
+        for (name, of, spans) in &locals {
+            types.locals.push(CODE, Local { name, of: Some(*of), parameter: true, spans });
+        }
         of(&image, &function, &body(&image, &function).cfg, &types).into_values().collect()
     }
 
@@ -643,7 +647,7 @@ mod tests {
 
     #[test]
     fn what_differs_between_two_ways_is_not_named() {
-        let either = |second: Local| {
+        let either = |second: Parameter| {
             names(vec![first("n", TO_NODE, 7), second], |a| {
                 let mut end = a.create_label();
                 a.test(r8d, r8d)?;

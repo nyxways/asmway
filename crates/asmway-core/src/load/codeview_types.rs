@@ -1,6 +1,6 @@
 //! Types and variables in the records of CodeView, which a PDB and a COFF object file have.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::pdb_lines::{Bytes, PROCEDURES, Records, procedure, type_key, type_name};
 use super::pdb_types::{FORWARD, S_GDATA32, S_LDATA32};
@@ -52,6 +52,8 @@ pub(super) struct Reader<'a> {
     basic: BTreeMap<u32, TypeId>,
     /// The first ones are the records, in their order.
     types: Types,
+    /// The functions whose variables are read.
+    seen: HashSet<u64>,
 }
 
 impl<'a> Reader<'a> {
@@ -68,7 +70,7 @@ impl<'a> Reader<'a> {
         }
         let mut types = Types::default();
         types.list.resize(records.items.len(), Type::default());
-        let mut reader = Self { arch, records, whole, basic: BTreeMap::new(), types };
+        let mut reader = Self { arch, records, whole, basic: BTreeMap::new(), types, seen: HashSet::new() };
         for at in 0..reader.records.items.len() {
             let one = reader.record(at).unwrap_or_default();
             if let Some(slot) = reader.types.list.get_mut(at) {
@@ -81,6 +83,7 @@ impl<'a> Reader<'a> {
 
     pub(super) fn finish(mut self) -> Types {
         self.types.name_unnamed();
+        self.types.locals.sort();
         self.types
     }
 
@@ -361,6 +364,7 @@ impl<'a> Reader<'a> {
                     && let Some(start) = address(found.section, found.offset)
                 {
                     scope.function = Some((start, start.saturating_add(found.len.into())));
+                    scope.first = self.types.locals.len();
                 }
             } else {
                 // What is damaged is left out.
@@ -371,12 +375,13 @@ impl<'a> Reader<'a> {
     }
 
     fn close(&mut self, scope: &mut Scope) {
-        let scope = std::mem::take(scope);
-        if let Some((start, _)) = scope.function
-            && !scope.locals.is_empty()
-        {
+        let Scope { function, first, .. } = std::mem::take(scope);
+        if let Some((start, _)) = function
+            && self.types.locals.len() > first
             // Folded functions share an address, and the first is taken, as for the lines.
-            self.types.locals.entry(start).or_insert(scope.locals);
+            && !self.seen.insert(start)
+        {
+            self.types.locals.truncate(first);
         }
     }
 
@@ -419,17 +424,17 @@ impl<'a> Reader<'a> {
                 scope.open = false;
                 let before = if kind == S_REGREL32 { bytes.u32()?.cast_signed() } else { 0 };
                 let index = bytes.u32()?;
-                let mut spans = Vec::new();
+                let mut span = None;
                 let mut parameter = false;
                 match kind {
                     S_LOCAL => parameter = bytes.u16()? & 1 != 0,
-                    S_CONSTANT => spans.push(whole((start, end), At::Sometimes(number(&mut bytes)?))),
+                    S_CONSTANT => span = Some(whole((start, end), At::Sometimes(number(&mut bytes)?))),
                     _ => {
                         let base = general(self.arch, bytes.u16()?)?;
-                        spans.push(whole((start, end), At::Memory(base, before.into())));
+                        span = Some(whole((start, end), At::Memory(base, before.into())));
                     }
                 }
-                let name = String::from_utf8_lossy(bytes.cstr()?).into_owned();
+                let name = String::from_utf8_lossy(bytes.cstr()?);
                 // A structure without a size is a constant 0 to the compiler, which says nothing.
                 let of = self.id(index);
                 if kind == S_CONSTANT
@@ -439,24 +444,25 @@ impl<'a> Reader<'a> {
                 {
                     return None;
                 }
-                scope.locals.push(Local { name, of, parameter, spans });
+                self.types.locals.push(start, Local { name: &name, of, parameter, spans: span.as_slice() });
                 scope.open = kind == S_LOCAL;
             }
             S_DEFRANGE_REGISTER | S_DEFRANGE_SUBFIELD_REGISTER => {
                 let holder = register(self.arch, bytes.u16()?)?;
                 bytes.u16()?;
                 let part = if kind == S_DEFRANGE_REGISTER { None } else { Some(u64::from(bytes.u32()? & 0xfff)) };
-                scope.add(At::Register(holder), part, bytes, address)?;
+                self.add_span(scope, At::Register(holder), part, bytes, address)?;
             }
             S_DEFRANGE_FRAMEPOINTER_REL | S_DEFRANGE_FRAMEPOINTER_REL_FULL_SCOPE => {
                 let offset = i64::from(bytes.u32()?.cast_signed());
                 let [local, parameter] = scope.bases;
-                let base = if scope.locals.last()?.parameter { parameter } else { local }?;
+                let last = self.types.locals.last().filter(|_| self.types.locals.len() > scope.first)?;
+                let base = if last.parameter { parameter } else { local }?;
                 let at = At::Memory(base, offset);
                 if kind == S_DEFRANGE_FRAMEPOINTER_REL {
-                    scope.add(at, None, bytes, address)?;
+                    self.add_span(scope, at, None, bytes, address)?;
                 } else if scope.open {
-                    scope.locals.last_mut()?.spans.push(whole((start, end), at));
+                    self.types.locals.push_span(whole((start, end), at));
                 }
             }
             S_DEFRANGE_REGISTER_REL => {
@@ -464,7 +470,7 @@ impl<'a> Reader<'a> {
                 // The offset in the variable, where only a part of it is there.
                 let part = Some(u64::from(bytes.u16()? >> 4)).filter(|&part| part > 0);
                 let offset = i64::from(bytes.u32()?.cast_signed());
-                scope.add(At::Memory(base, offset), part, bytes, address)?;
+                self.add_span(scope, At::Memory(base, offset), part, bytes, address)?;
             }
             _ => {}
         }
@@ -485,15 +491,17 @@ struct Scope {
     inlined: u32,
     /// The registers that its variables and its parameters are counted from.
     bases: [Option<Reg>; 2],
-    locals: Vec<Local>,
-    /// The ranges that come are of the last of `locals`.
+    /// How many variables there were before its own.
+    first: usize,
+    /// The ranges that come are of its last variable.
     open: bool,
 }
 
-impl Scope {
+impl Reader<'_> {
     /// Adds a range of addresses, which has a list of gaps after it.
-    fn add(
+    fn add_span(
         &mut self,
+        scope: &Scope,
         at: At,
         part: Option<u64>,
         mut bytes: Bytes<'_>,
@@ -502,17 +510,17 @@ impl Scope {
         let (offset, section, len) = (bytes.u32()?, bytes.u16()?, bytes.u16()?);
         let start = address(section, offset)?;
         let end = start.checked_add(len.into())?;
-        let local = self.locals.last_mut().filter(|_| self.open)?;
+        scope.open.then_some(())?;
         let mut from = start;
         while let (Some(gap), Some(len)) = (bytes.u16(), bytes.u16()) {
             let to = start.saturating_add(gap.into());
             if from < to {
-                local.spans.push(Span { from, to: to.min(end), at, part });
+                self.types.locals.push_span(Span { from, to: to.min(end), at, part });
             }
             from = from.max(to.saturating_add(len.into()));
         }
         if from < end {
-            local.spans.push(Span { from, to: end, at, part });
+            self.types.locals.push_span(Span { from, to: end, at, part });
         }
         Some(())
     }
@@ -785,7 +793,7 @@ variable   five    i32            is 5 at times
         let (records, symbols) = (records(), symbols());
         let use_all = |found: &Types| {
             let _ = types::list(found, None);
-            for &address in found.locals.keys() {
+            for (address, _) in found.locals.iter() {
                 let _ = types::locals(found, &Function { address, size: 1, name: None }, Arch::X86_64);
             }
         };

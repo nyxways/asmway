@@ -590,20 +590,31 @@ pub struct FunctionDiff {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Lines {
     /// Sorted by address, without overlap.
-    pub ranges: Vec<LineRange>,
+    pub ranges: Ranges,
     /// Each once. As the debug information writes it.
     pub files: Vec<String>,
     /// Names of functions, inlined ones too. Each once.
     pub functions: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LineRange {
+/// WHY: columns with one list of frames for all. A large build has hundreds of thousands of ranges, and a list for each
+/// was most of the allocations of reading it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ranges {
+    starts: Vec<u64>,
+    ends: Vec<u64>,
+    /// One past the last frame of each range.
+    stops: Vec<usize>,
+    frames: Vec<Frame>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineRange<'a> {
     pub address: u64,
     /// One past the last byte.
     pub end: u64,
     /// The innermost inlined function first, the function that has the code last. Never empty.
-    pub frames: Vec<Frame>,
+    pub frames: &'a [Frame],
 }
 
 /// Indexes into `Lines`.
@@ -615,15 +626,83 @@ pub struct Frame {
     pub function: Option<usize>,
 }
 
+impl Ranges {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.starts.is_empty()
+    }
+
+    #[must_use]
+    pub fn get(&self, at: usize) -> Option<LineRange<'_>> {
+        let first = at.checked_sub(1).and_then(|before| self.stops.get(before)).copied().unwrap_or(0);
+        let frames = self.frames.get(first..*self.stops.get(at)?)?;
+        Some(LineRange { address: *self.starts.get(at)?, end: *self.ends.get(at)?, frames })
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = LineRange<'_>> {
+        (0..self.starts.len()).filter_map(|at| self.get(at))
+    }
+
+    /// Those that end after the address.
+    pub fn after(&self, address: u64) -> impl Iterator<Item = LineRange<'_>> {
+        (self.ends.partition_point(|&end| end <= address)..self.ends.len()).filter_map(|at| self.get(at))
+    }
+
+    /// One that goes on where the last one ends, with the same frames, becomes a part of that.
+    pub(crate) fn push(&mut self, range: LineRange<'_>) {
+        let last = self.starts.len().checked_sub(1).and_then(|last| self.get(last));
+        if last.is_some_and(|last| last.end == range.address && last.frames == range.frames) {
+            if let Some(end) = self.ends.last_mut() {
+                *end = range.end;
+            }
+            return;
+        }
+        self.starts.push(range.address);
+        self.ends.push(range.end);
+        self.frames.extend_from_slice(range.frames);
+        self.stops.push(self.frames.len());
+    }
+
+    /// Sorted and without overlap: where two claim an address, the one that starts first keeps it.
+    pub(crate) fn flat(self) -> Self {
+        let is_flat =
+            self.starts.is_sorted() && self.ends.iter().zip(self.starts.iter().skip(1)).all(|(end, next)| end <= next);
+        if is_flat {
+            return self;
+        }
+        let mut order: Vec<usize> = (0..self.starts.len()).collect();
+        order.sort_by_key(|&at| self.starts.get(at));
+        let mut flat = Self::default();
+        flat.frames.reserve(self.frames.len());
+        for range in order.into_iter().filter_map(|at| self.get(at)) {
+            let address = range.address.max(flat.ends.last().copied().unwrap_or(0));
+            if address < range.end {
+                flat.push(LineRange { address, ..range });
+            }
+        }
+        flat
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of(ranges: impl IntoIterator<Item = (u64, u64, Vec<Frame>)>) -> Self {
+        let mut all = Self::default();
+        for (address, end, frames) in ranges {
+            all.push(LineRange { address, end, frames: &frames });
+        }
+        all
+    }
+
+    pub(crate) fn frames_mut(&mut self) -> &mut [Frame] {
+        &mut self.frames
+    }
+}
+
 impl Lines {
     /// Empty when nothing is known of the address.
     #[must_use]
     pub fn at(&self, address: u64) -> &[Frame] {
-        let at = self.ranges.partition_point(|r| r.address <= address).checked_sub(1);
-        at.and_then(|at| self.ranges.get(at))
-            .filter(|r| address < r.end)
-            .map(|r| r.frames.as_slice())
-            .unwrap_or_default()
+        let at = self.ranges.starts.partition_point(|&start| start <= address).checked_sub(1);
+        at.and_then(|at| self.ranges.get(at)).filter(|range| address < range.end).map_or(&[], |range| range.frames)
     }
 }
 

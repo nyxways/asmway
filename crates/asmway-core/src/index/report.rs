@@ -308,7 +308,7 @@ pub fn calls(index: &Index<'_>) -> String {
     for (number, file) in index.files.iter().enumerate() {
         any_lines |= !file.lines.ranges.is_empty();
         let own: Vec<bool> = file.lines.files.iter().map(|file| is_users(&normal(file))).collect();
-        for range in &file.lines.ranges {
+        for range in file.lines.ranges.iter() {
             let is_own = |at: usize| own.get(at).copied().unwrap_or(false);
             if range.frames.iter().filter_map(|frame| frame.file).any(is_own) {
                 users.extend(index.at(number, range.address).map(|(symbol, _)| symbol));

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::LoadError;
 use super::msf::Container;
-use crate::model::{Frame, LineRange, Lines};
+use crate::model::{Frame, LineRange, Lines, Ranges};
 
 /// Inline sites nested deeper than this are left out, so that one range cannot have any number of frames.
 const MAX_DEPTH: usize = 128;
@@ -172,11 +172,29 @@ impl<'a> Bytes<'a> {
 
     /// Up to the next zero byte, which is taken too.
     pub(super) fn cstr(&mut self) -> Option<&'a [u8]> {
-        let end = self.0.iter().position(|&b| b == 0)?;
+        let end = zero(self.0)?;
         let text = self.take(end)?;
         self.take(1)?;
         Some(text)
     }
+}
+
+/// Where the first zero byte is.
+///
+/// WHY: most names are longer than 32 bytes. A chunk is looked at as a whole, without a way out in the middle, so that LLVM
+/// makes vectors of it.
+fn zero(bytes: &[u8]) -> Option<usize> {
+    const LEN: u8 = 32;
+    let first = |chunk: &[u8]| {
+        let place = |(at, &byte): (u8, &u8)| if byte == 0 { at } else { LEN };
+        usize::from((0..LEN).zip(chunk).map(place).fold(LEN, u8::min))
+    };
+    let (chunks, rest) = bytes.as_chunks::<{ LEN as usize }>();
+    let found = |(at, chunk): (usize, &[u8; LEN as usize])| {
+        Some(at * chunk.len() + Some(first(chunk)).filter(|&at| at < chunk.len())?)
+    };
+    let after = bytes.len() - rest.len();
+    chunks.iter().enumerate().find_map(found).or_else(|| Some(after + rest.iter().position(|&byte| byte == 0)?))
 }
 
 /// The records of the type or the ID stream, by their index.
@@ -550,13 +568,25 @@ fn annotated(annotations: &[u8], file: u32, line: u32, len: u32) -> Vec<Piece> {
     pieces
 }
 
+/// What the work on one procedure needs, kept for the next one.
+#[derive(Default)]
+struct Lists {
+    rows: Vec<Row>,
+    cuts: Vec<u32>,
+    frames: Vec<Frame>,
+}
+
 /// Cuts the code of a procedure at `address` where any site starts or ends, and gives each part the frames of the
-/// innermost site that has it.
-fn nest(address: u64, sites: &[Site], mut rows: Vec<Row>, budget: &mut usize, out: &mut Vec<LineRange>) {
+/// innermost site that has it. The rows are those of `lists`.
+fn nest(address: u64, sites: &[Site], lists: &mut Lists, budget: &mut usize, out: &mut Ranges) {
+    let Lists { rows, cuts, frames } = lists;
     rows.retain(|row| row.start < row.end);
     rows.sort_by_key(|row| row.start);
-    let cuts: BTreeSet<u32> = rows.iter().flat_map(|row| [row.start, row.end]).collect();
-    let mut rows = rows.into_iter().peekable();
+    cuts.clear();
+    cuts.extend(rows.iter().flat_map(|row| [row.start, row.end]));
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut rows = rows.iter().copied().peekable();
     // By depth and site: the row that is running.
     let mut running: BTreeMap<(usize, usize), Row> = BTreeMap::new();
     let mut ends: BTreeSet<(u32, usize, usize)> = BTreeSet::new();
@@ -575,7 +605,7 @@ fn nest(address: u64, sites: &[Site], mut rows: Vec<Row>, budget: &mut usize, ou
             running.insert((site.depth, row.site), row);
         }
         let Some((&(_, innermost), _)) = running.last_key_value() else { continue };
-        let mut frames = Vec::new();
+        frames.clear();
         let mut at = innermost;
         while let Some(site) = sites.get(at) {
             let row = running.get(&(site.depth, at));
@@ -595,28 +625,8 @@ fn nest(address: u64, sites: &[Site], mut rows: Vec<Row>, budget: &mut usize, ou
         else {
             return;
         };
-        append(out, LineRange { address: start, end, frames });
+        out.push(LineRange { address: start, end, frames });
     }
-}
-
-fn append(ranges: &mut Vec<LineRange>, range: LineRange) {
-    match ranges.last_mut() {
-        Some(last) if last.end == range.address && last.frames == range.frames => last.end = range.end,
-        _ => ranges.push(range),
-    }
-}
-
-/// Sorted and without overlap: where two procedures claim an address, the one that starts first keeps it.
-fn flatten(mut ranges: Vec<LineRange>) -> Vec<LineRange> {
-    ranges.sort_by_key(|range| range.address);
-    let mut flat: Vec<LineRange> = Vec::new();
-    for mut range in ranges {
-        range.address = range.address.max(flat.last().map_or(0, |last| last.end));
-        if range.address < range.end {
-            append(&mut flat, range);
-        }
-    }
-    flat
 }
 
 /// What the line subsections of one module or object file say.
@@ -654,7 +664,7 @@ pub(super) struct Reader<'a> {
     /// Addresses of the procedures read. Folded functions share one, and the first is taken.
     seen: BTreeSet<u64>,
     budget: usize,
-    ranges: Vec<LineRange>,
+    ranges: Ranges,
 }
 
 impl<'a> Reader<'a> {
@@ -671,12 +681,12 @@ impl<'a> Reader<'a> {
             seen: BTreeSet::new(),
             // Procedures that overlap, or name one stream many times, would otherwise multiply the work.
             budget: len.saturating_mul(4),
-            ranges: Vec::new(),
+            ranges: Ranges::default(),
         }
     }
 
     pub(super) fn finish(self) -> Lines {
-        Lines { ranges: flatten(self.ranges), files: self.files.list(), functions: self.functions.list() }
+        Lines { ranges: self.ranges.flat(), files: self.files.list(), functions: self.functions.list() }
     }
 
     /// `checksums` is the subsection that a file number of the module is an offset into.
@@ -725,6 +735,8 @@ impl<'a> Reader<'a> {
     ) {
         let C13 { mut table, checksums, inlinees } = c13;
         table.sort_by_key(|row| (row.section, row.start));
+        let mut lists = Lists::default();
+        let mut sites = Vec::new();
 
         for procedure in procedures {
             let Some(at) = address(procedure.section, procedure.offset) else { continue };
@@ -734,8 +746,10 @@ impl<'a> Reader<'a> {
             let end = procedure.offset.saturating_add(procedure.len);
             let name =
                 (!procedure.name.is_empty()).then(|| self.functions.add(String::from_utf8_lossy(procedure.name)));
-            let mut sites = vec![Site { parent: 0, depth: 0, function: name }];
-            let mut rows = Vec::new();
+            sites.clear();
+            sites.push(Site { parent: 0, depth: 0, function: name });
+            let rows = &mut lists.rows;
+            rows.clear();
 
             // From the row that may have started before the procedure.
             let first = table
@@ -773,7 +787,7 @@ impl<'a> Reader<'a> {
                 }
             }
 
-            nest(at, &sites, rows, &mut self.budget, &mut self.ranges);
+            nest(at, &sites, &mut lists, &mut self.budget, &mut self.ranges);
         }
     }
 }
@@ -887,8 +901,8 @@ mod tests {
         Frame { file: Some(file), line, function: Some(function) }
     }
 
-    fn range(address: u64, end: u64, frames: &[Frame]) -> LineRange {
-        LineRange { address, end, frames: frames.to_vec() }
+    fn range(address: u64, end: u64, frames: &[Frame]) -> (u64, u64, Vec<Frame>) {
+        (address, end, frames.to_vec())
     }
 
     #[test]
@@ -898,14 +912,14 @@ mod tests {
         assert_eq!(found.functions, ["kernel::run", "kernel::inner", "Pair::get"]);
         assert_eq!(
             found.ranges,
-            [
+            Ranges::of([
                 range(0x2010, 0x2018, &[frame(0, 10, 0)]),
                 range(0x2018, 0x201c, &[frame(1, 101, 1), frame(0, 11, 0)]),
                 range(0x201c, 0x2020, &[frame(1, 200, 2), frame(1, 101, 1), frame(0, 11, 0)]),
                 range(0x2020, 0x2028, &[frame(1, 101, 1), frame(0, 11, 0)]),
                 range(0x2028, 0x2030, &[frame(0, 11, 0)]),
                 range(0x2030, 0x2040, &[frame(0, 12, 0)]),
-            ]
+            ])
         );
     }
 
@@ -961,12 +975,30 @@ mod tests {
         let sites = [Site { parent: 0, depth: 0, function: Some(0) }];
         let row = |start, end| Row { start, end, site: 0, file: Some(0), line: 1 };
         let mut budget = 100;
-        let mut out = Vec::new();
-        nest(0x100, &sites, vec![row(4, 8), row(0, 4), row(12, 12)], &mut budget, &mut out);
-        assert_eq!(out, [range(0x100, 0x108, &[frame(0, 1, 0)])]);
+        let mut out = Ranges::default();
+        let mut lists = Lists { rows: vec![row(4, 8), row(0, 4), row(12, 12)], ..Lists::default() };
+        nest(0x100, &sites, &mut lists, &mut budget, &mut out);
+        assert_eq!(out, Ranges::of([range(0x100, 0x108, &[frame(0, 1, 0)])]));
 
-        out.push(range(0x104, 0x106, &[frame(0, 2, 0)]));
-        out.push(range(0x106, 0x10c, &[frame(0, 3, 0)]));
-        assert_eq!(flatten(out), [range(0x100, 0x108, &[frame(0, 1, 0)]), range(0x108, 0x10c, &[frame(0, 3, 0)])]);
+        let first = range(0x100, 0x108, &[frame(0, 1, 0)]);
+        let others = [range(0x106, 0x10c, &[frame(0, 3, 0)]), range(0x104, 0x106, &[frame(0, 2, 0)])];
+        let out = Ranges::of([first].into_iter().chain(others));
+        assert_eq!(
+            out.flat(),
+            Ranges::of([range(0x100, 0x108, &[frame(0, 1, 0)]), range(0x108, 0x10c, &[frame(0, 3, 0)])])
+        );
+    }
+
+    #[test]
+    fn the_first_zero_of_any_length() {
+        for len in 0..100 {
+            for at in 0..len {
+                let mut bytes = vec![b'a'; len];
+                bytes[at] = 0;
+                bytes[len - 1] = 0;
+                assert_eq!(zero(&bytes), Some(at), "of {len}");
+            }
+            assert_eq!(zero(&vec![b'a'; len]), None);
+        }
     }
 }

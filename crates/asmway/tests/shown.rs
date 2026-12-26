@@ -36,7 +36,7 @@ fn a_build_has_its_names() {
         let body = diff::body(&image, function);
         let named = fields::of(&image, function, &body.cfg, &found);
         writeln!(text, "{name}").unwrap();
-        for local in found.locals.get(&function.address).into_iter().flatten() {
+        for local in found.locals.at(function.address) {
             writeln!(text, "  {}: {}", local.name, found.name(local.of)).unwrap();
         }
         let code = show::show(&image, function, &body, &lines, &named, Detail::Full);

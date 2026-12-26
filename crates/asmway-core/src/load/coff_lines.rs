@@ -124,7 +124,7 @@ fn relocate(object: &object::File<'_>, data: &mut [u8], offset: u64, relocation:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Frame, LineRange};
+    use crate::model::{Frame, Ranges};
 
     fn words(values: &[u32]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -219,8 +219,8 @@ mod tests {
         Frame { file: Some(0), line, function: Some(function) }
     }
 
-    fn range(address: u64, end: u64, frames: &[Frame]) -> LineRange {
-        LineRange { address, end, frames: frames.to_vec() }
+    fn range(address: u64, end: u64, frames: &[Frame]) -> (u64, u64, Vec<Frame>) {
+        (address, end, frames.to_vec())
     }
 
     #[test]
@@ -232,11 +232,11 @@ mod tests {
         assert_eq!(found.functions, ["kernel", "kernel::inner"]);
         assert_eq!(
             found.ranges,
-            [
+            Ranges::of([
                 range(0x1_0010, 0x1_0018, &[frame(10, 0)]),
                 range(0x1_0018, 0x1_0028, &[frame(101, 1), frame(11, 0)]),
                 range(0x1_0028, 0x1_0030, &[frame(12, 0)]),
-            ]
+            ])
         );
     }
 

@@ -1,6 +1,6 @@
 //! Types and variables from the DWARF of an ELF file, an object file or a WebAssembly module.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use addr2line::gimli::{self, AttributeValue as Value, Operation};
 
@@ -20,7 +20,14 @@ const MAX_ORIGINS: usize = 4;
 /// `code` is what the addresses of the DWARF count from.
 pub(super) fn types(sections: &Sections<'_>, image: &Image, code: u64) -> Result<Types, LoadError> {
     let dwarf = sections.borrow(|(_, data)| gimli::EndianSlice::new(data, gimli::LittleEndian));
-    let mut collected = Collected { image, code, types: Types::default(), at: HashMap::new(), whole: HashMap::new() };
+    let mut collected = Collected {
+        image,
+        code,
+        types: Types::default(),
+        seen: HashSet::new(),
+        at: HashMap::new(),
+        whole: HashMap::new(),
+    };
     let mut units = dwarf.units();
     while let Some(header) = units.next().map_err(damaged)? {
         // The lines leave out a unit that cannot be read, too.
@@ -34,6 +41,8 @@ struct Collected<'i> {
     image: &'i Image,
     code: u64,
     types: Types,
+    /// The functions that have variables.
+    seen: HashSet<u64>,
     /// The type of each entry, by its offset in `.debug_info`. An entry can point to one that comes later.
     at: HashMap<usize, TypeId>,
     /// The type in full by its path, for those that are only declared. C++ has them.
@@ -281,7 +290,7 @@ impl Collected<'_> {
         let function = functions.get(functions.partition_point(|f| f.address <= inside).checked_sub(1)?)?;
         if start > function.address
             || inside - function.address >= function.size
-            || self.types.locals.contains_key(&function.address)
+            || self.seen.contains(&function.address)
         {
             return None;
         }
@@ -334,8 +343,9 @@ impl Collected<'_> {
         let frame = frame?;
         let name = from.name(entry)?;
         let parameter = entry.tag() == gimli::DW_TAG_formal_parameter;
-        let local = Local { name, of: self.of(from, entry), parameter, spans };
-        self.types.locals.entry(frame.start).or_default().push(local);
+        let of = self.of(from, entry);
+        self.types.locals.push(frame.start, Local { name: &name, of, parameter, spans: &spans });
+        self.seen.insert(frame.start);
         Some(())
     }
 
@@ -410,6 +420,7 @@ impl Collected<'_> {
             }
         }
         self.types.name_unnamed();
+        self.types.locals.sort();
         self.types
     }
 }

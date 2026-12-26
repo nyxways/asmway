@@ -463,7 +463,7 @@ impl<'a> Side<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Basis, CheckKind, Function, FunctionPair, LineRange, Lines, PairedBy, Place, Segment};
+    use crate::model::{Basis, CheckKind, Function, FunctionPair, Lines, PairedBy, Place, Ranges, Segment};
 
     const LIBRARY: &str = "/rustc/abc\\library\\core\\src\\slice\\iter\\macros.rs";
     const USER: &str = "E:\\work\\kernel\\before.rs";
@@ -472,10 +472,10 @@ mod tests {
     fn lines() -> Lines {
         let frame = |file, line| Frame { file: Some(file), line, function: Some(0) };
         Lines {
-            ranges: vec![
-                LineRange { address: 0x10, end: 0x14, frames: vec![frame(0, 180), frame(1, 5)] },
-                LineRange { address: 0x20, end: 0x24, frames: vec![frame(0, 7), frame(0, 9)] },
-            ],
+            ranges: Ranges::of([
+                (0x10, 0x14, vec![frame(0, 180), frame(1, 5)]),
+                (0x20, 0x24, vec![frame(0, 7), frame(0, 9)]),
+            ]),
             files: vec![LIBRARY.to_owned(), USER.to_owned()],
             functions: vec!["kernel".to_owned()],
         }
@@ -566,12 +566,8 @@ mod tests {
             ..Image::default()
         };
         let mut lines = lines();
-        let at = |address, end, line| LineRange {
-            address,
-            end,
-            frames: vec![Frame { file: Some(0), line, function: Some(0) }],
-        };
-        lines.ranges = vec![at(0x1002, 0x1004, 180), at(0x1008, 0x100b, 284)];
+        let at = |address, end, line| (address, end, vec![Frame { file: Some(0), line, function: Some(0) }]);
+        lines.ranges = Ranges::of([at(0x1002, 0x1004, 180), at(0x1008, 0x100b, 284)]);
         let done = remark("loop-vectorize", RemarkKind::Passed, LIBRARY, 284, "vectorized loop");
         let evidence = Evidence { lines, remarks: vec![done.clone()] };
         let mut diffs = [diff(Change::Vector, 0, 32, vec![0x1002], vec![0x1002])];
@@ -617,7 +613,7 @@ mod tests {
     fn names_in_messages_are_demangled() {
         let message = "at _RNvCs1F21stXub8a_6kernel3mix:1:0 in `_RNvCs1F21stXub8a_6kernel3mix.llvm.123`.";
         assert_eq!(readable(message), "at kernel::mix:1:0 in `kernel::mix`.");
-        for kept in ["_ZN3foo3barEv was not inlined.", "?f@@YAXXZ", "_R", "", "é…"] {
+        for kept in ["_ZN3foo3barEv was not inlined.", "?fYAXXZ", "_R", "", "é…"] {
             assert_eq!(readable(kept), kept);
         }
     }
@@ -625,16 +621,16 @@ mod tests {
     #[test]
     fn frames_that_point_nowhere_are_passed_over() {
         let mut broken = lines();
-        broken.ranges = vec![LineRange {
-            address: 0x10,
-            end: 0x14,
-            frames: vec![
+        broken.ranges = Ranges::of([(
+            0x10,
+            0x14,
+            vec![
                 Frame { file: Some(9), line: 1, function: None },
                 Frame { file: None, line: 1, function: None },
                 Frame { file: Some(1), line: 0, function: None },
                 Frame { file: Some(1), line: 3, function: Some(9) },
             ],
-        }];
+        )]);
         let old = Evidence { lines: broken, remarks: vec![remark("licm", RemarkKind::Missed, "", 0, "")] };
         let reason = attached(diff(Change::FixedStore, 1, 0, vec![0x10], vec![]), &old, &Evidence::default());
         assert_eq!(reason.old_source, [Source { file: USER.to_owned(), line: 3, function: None }]);

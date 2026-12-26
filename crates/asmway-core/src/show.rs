@@ -1024,7 +1024,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::model::{Frame, LineRange, Loop, Segment};
+    use crate::model::{Frame, Loop, Ranges, Segment};
 
     #[test]
     fn repeated_checks_are_said_once() {
@@ -1207,7 +1207,7 @@ mod tests {
     fn source_is_the_outermost_frame_of_the_user() {
         let frame = |file, line| Frame { file: Some(file), line, function: None };
         let lines = Lines {
-            ranges: vec![LineRange { address: 0x10, end: 0x20, frames: vec![frame(0, 3), frame(1, 7), frame(0, 9)] }],
+            ranges: Ranges::of([(0x10, 0x20, vec![frame(0, 3), frame(1, 7), frame(0, 9)])]),
             files: vec!["/rustc/abc/library/core/src/iter.rs".to_owned(), "C:\\work\\sum.rs".to_owned()],
             functions: Vec::new(),
         };
