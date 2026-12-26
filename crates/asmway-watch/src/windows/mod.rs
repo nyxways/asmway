@@ -1,8 +1,13 @@
 //! Windows.
 
-pub(crate) mod caches;
-pub(crate) mod cycles;
+mod caches;
+mod cycles;
 mod etw;
 mod process;
-pub(crate) mod sample;
-pub(crate) mod trace;
+mod sample;
+mod trace;
+
+pub(crate) use caches::caches;
+pub(crate) use cycles::cycles;
+pub(crate) use sample::{sample, sample_counted};
+pub(crate) use trace::trace;

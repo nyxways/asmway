@@ -1,7 +1,17 @@
 //! Starts a program and watches it. Only the hardware counters need more rights than the program itself.
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "linux/mod.rs"]
+mod system;
 #[cfg(windows)]
-mod windows;
+#[path = "windows/mod.rs"]
+mod system;
+#[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
+#[path = "other.rs"]
+mod system;
+
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+mod x64;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -11,8 +21,8 @@ use std::time::Duration;
 pub struct Program {
     pub path: PathBuf,
     pub args: Vec<OsString>,
-    /// The logical processors that it may use, bit N for number N. `None`: the fastest kind of core, and with counters not
-    /// the first core.
+    /// The logical processors that it may use, bit N for number N. `None`: the fastest kind of core, and on
+    /// Windows with counters not the first core.
     pub cores: Option<u64>,
 }
 
@@ -26,7 +36,7 @@ pub enum WatchError {
     NoCore(u32),
     /// The program ended before the call that was asked for.
     NotReached,
-    /// The account lacks the right to profile the system.
+    /// The account lacks the right to profile the system or to count.
     NotAllowed,
     /// The machine offers none of the events, as in many virtual machines.
     NoCounters,
@@ -128,13 +138,7 @@ pub struct Traced {
 /// # Errors
 /// When the program cannot be started or watched.
 pub fn sample(program: &Program, interval: Duration, seen: &mut dyn FnMut(Seen<'_>)) -> Result<Sampled, WatchError> {
-    #[cfg(windows)]
-    return windows::sample::sample(program, interval, seen);
-    #[cfg(not(windows))]
-    {
-        let _ = (program, interval, seen);
-        Err(WatchError::System)
-    }
+    system::sample(program, interval, seen)
 }
 
 /// Runs the program to its end once, sampled as `sample` does, and counts cache misses and branch misses on the way.
@@ -147,13 +151,7 @@ pub fn sample_counted(
     interval: Duration,
     seen: &mut dyn FnMut(Seen<'_>),
 ) -> Result<(Sampled, Result<Counts, WatchError>), WatchError> {
-    #[cfg(windows)]
-    return windows::sample::sample_counted(program, interval, seen);
-    #[cfg(not(windows))]
-    {
-        let _ = (program, interval, seen);
-        Err(WatchError::System)
-    }
+    system::sample_counted(program, interval, seen)
 }
 
 /// Runs the program to its end and gives the cycles that its threads took.
@@ -161,13 +159,7 @@ pub fn sample_counted(
 /// # Errors
 /// When the program cannot be started or watched.
 pub fn cycles(program: &Program) -> Result<u64, WatchError> {
-    #[cfg(windows)]
-    return windows::cycles::cycles(program);
-    #[cfg(not(windows))]
-    {
-        let _ = program;
-        Err(WatchError::System)
-    }
+    system::cycles(program)
 }
 
 /// The data and unified caches of the fastest kind of core, one for each level, the nearest first.
@@ -175,12 +167,7 @@ pub fn cycles(program: &Program) -> Result<u64, WatchError> {
 /// # Errors
 /// When the system does not say.
 pub fn caches() -> Result<Vec<CacheLevel>, WatchError> {
-    #[cfg(windows)]
-    return windows::caches::caches();
-    #[cfg(not(windows))]
-    {
-        Err(WatchError::System)
-    }
+    system::caches()
 }
 
 /// Records one call of the function at `offset` from the start of the module with the file name `module`: the one
@@ -190,11 +177,5 @@ pub fn caches() -> Result<Vec<CacheLevel>, WatchError> {
 /// # Errors
 /// When the program cannot be started or watched, or ends before that call.
 pub fn trace(program: &Program, module: &str, offset: u64, call: u64, limit: usize) -> Result<Traced, WatchError> {
-    #[cfg(windows)]
-    return windows::trace::trace(program, module, offset, call, limit);
-    #[cfg(not(windows))]
-    {
-        let _ = (program, module, offset, call, limit);
-        Err(WatchError::System)
-    }
+    system::trace(program, module, offset, call, limit)
 }

@@ -31,11 +31,11 @@ Measured and simulated are never mixed in one number. A cache model does not kno
 
 - No command needs administrator rights or opens an elevation prompt.
 - asmway starts the program it looks at, and collects by itself. No other tool has to be installed.
-- Programs can be watched on Windows only. A trace needs x86-64.
+- Programs can be watched on x86-64 Windows and Linux. On Linux asmway is the tracer (`ptrace`) of the program that it starts, which needs no root; where a container or `kernel.yama.ptrace_scope` 3 forbids that, `cycles` still works.
 - The standard output of a watched program is discarded.
-- `profile --counters` reads hardware cache misses and branch mispredictions through ETW. It needs the right to profile the system, and virtual machines often give none; without either, only the time is shown. A hit lands some instructions after the one that missed (skid).
-- With `--counters` the program stays off the first core. On an i9-13900K with Windows 11 the counters of that core stopped 9 to 520 ms after the start, without a word from the system, so that a third of the events was counted. Off it, a loop that has to mispredict 200 million times in the mean gave 200.5 to 202.0 million in three runs.
-- The counters of another core can stop too, so `--counters` says when less than 95 % of the run was counted. `TotalCycles` is counted beside the events, and its hits on the threads of the program, times the median time between two hits on one processor, are compared with the processor time that Windows gives. Runs left to themselves gave 100 %; runs held on the first core gave 0 to 25 %, with as few mispredictions. Windows accepts the sources whose names end in `Fixed`, but on that machine the two that were tried sent nothing. Nothing is said for a run under 100 ms, or where the clock does not go.
+- `profile --counters` reads hardware cache misses and branch mispredictions, on Windows through ETW and on Linux with `perf_event_open`. It needs the right to profile the system, on Linux a `kernel.perf_event_paranoid` of 2 or less, and virtual machines often give none; without either, only the time is shown. A hit lands some instructions after the one that missed (skid).
+- On Windows, with `--counters`, the program stays off the first core. On an i9-13900K with Windows 11 the counters of that core stopped 9 to 520 ms after the start, without a word from the system, so that a third of the events was counted. Off it, a loop that has to mispredict 200 million times in the mean gave 200.5 to 202.0 million in three runs.
+- The counters of another core can stop too, so `--counters` says when less than 95 % of the run was counted. On Linux the system says for how long it counted; this was tried with its software clocks only, as the machine at hand had no counters under Linux. On Windows, `TotalCycles` is counted beside the events, and its hits on the threads of the program, times the median time between two hits on one processor, are compared with the processor time that Windows gives. Runs left to themselves gave 100 %; runs held on the first core gave 0 to 25 %, with as few mispredictions. Windows accepts the sources whose names end in `Fixed`, but on that machine the two that were tried sent nothing. Nothing is said for a run under 100 ms, or where the clock does not go.
 - Cache misses are what the processor asked memory for, also ahead of the program: 10 million loads at random places in 256 MB gave 25 million.
 
 | Need | How | Limit |
@@ -51,17 +51,21 @@ Measured and simulated are never mixed in one number. A cache model does not kno
 - A thread counts only when it ran for at least one part in 20 of the time since the last tick, by its cycle count. Stopping costs a thread some cycles, so a waiting one would otherwise look as if it ran.
 - A thread that waits in a call of the system is not stopped. To be stopped it would have to run first, and where the program is busy on all the processors it may use, that took 100 ms and more.
 - A thread is stopped, read and let go with nothing allocated or locked in between.
-- Threads are listed with `NtGetNextThread`: the documented way reads those of the whole system, which can take longer than many ticks. New ones are asked for at every tick, so that a thread that lives shortly is seen.
+- On Linux a thread is asked to stop and stops when its turn comes, while the others go on. Four busy threads on one core gave 1,624 samples in 1,650 ms there; on Windows such a program gives far fewer.
+- On Linux a program is told that it ended before its last stretch is in its processor time, so asmway waits a millisecond. Without that, 768 of 1,000 short runs read too little.
+- On Windows, threads are listed with `NtGetNextThread`: the documented way reads those of the whole system, which can take longer than many ticks. New ones are asked for at every tick, so that a thread that lives shortly is seen.
 - Modules are listed while the program runs, again when an address is in none of them: once it has ended they cannot be listed.
 
 ### Calls
 
-- While a thread is stopped, its registers and up to 1 MB of its stack are copied. Another thread of asmway then follows the calls, with the unwind data (`.pdata`) that every x64 program for Windows has (`unwind.rs`). The program needs no special build.
+- While a thread is stopped, its registers and up to 1 MB of its stack are copied. Another thread of asmway then follows the calls, with the unwind data that x86-64 programs have: `.pdata` on Windows (`unwind.rs`), `.eh_frame` on Linux (`frames.rs`). The program needs no special build. The C library musl is built without that data, so the paths of a static Linux program end where they reach it.
 - With a limit of 64 KB, the calls of way's compiler were cut in 9 of 10 samples and those of rustc in 2 of 10; with 1 MB in almost none, and the processor time that was measured did not change. A path that is cut is said to be so, and never guessed.
 - Inlined functions come from the debug information. A caller is the nearest function of the user; one of a library in between is named with `through`. A call in tail position leaves no trace, and functions that the linker folded into one have one name.
 - Two saved profiles are compared by the median of the runs. A change counts when a 99 % range from resampling leaves out zero, and it is 1 % of the time of the program and 3 % of that of the function or more: the clock of the processor differs from one series of runs to the next. Between series of the same program, 1 of 28 pairs with 5 runs and 2 of 28 with 10 showed a change of one function.
 
 ### Cycles
+
+Cycles are those of the clock of the processor that goes at one pace: Windows counts them for each process, and on Linux they are the processor time at the pace of that clock.
 
 The two builds run in turn, 15 times each unless `--runs` says otherwise, so that a machine that gets warmer or busier favours neither. The result is the change of the median and a 95 % range from resampling. Below 5 runs there is no comparison. Where the processor has kinds of cores, the program stays on the fastest; so it does in `profile` and `cache`. `--cores` replaces every choice that asmway makes itself, also that of leaving the first core.
 

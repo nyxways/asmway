@@ -61,13 +61,22 @@ fn program(path: &str, args: &Args) -> Result<Program, String> {
 
 fn explain(error: &WatchError) -> String {
     match error {
-        WatchError::System => "programs can only be watched on Windows so far".to_owned(),
+        WatchError::System => "programs can only be watched on x86-64 Windows and Linux so far".to_owned(),
         WatchError::Failed(what, code) => format!("could not {what}: error {code}"),
         WatchError::NoCore(core) => format!("this machine has no core {core}"),
         WatchError::NotReached => "the program ended without calling the function".to_owned(),
+        WatchError::NotAllowed if cfg!(target_os = "linux") => {
+            "the system does not allow it; kernel.perf_event_paranoid has to be 2 or less".to_owned()
+        }
         WatchError::NotAllowed => "this account may not profile the system".to_owned(),
         WatchError::NoCounters => "this machine does not count them".to_owned(),
     }
+}
+
+/// The name under which the running program is listed. Linux lists the file that a link leads to.
+fn own_name(path: &str) -> String {
+    let real = if cfg!(windows) { None } else { fs::canonicalize(path).ok() };
+    file_name(real.as_deref().unwrap_or(Path::new(path)))
 }
 
 fn file_name(path: &Path) -> String {
@@ -174,7 +183,7 @@ pub(crate) fn profile(args: &[String]) -> Result<Answer, String> {
     }
     let Build { image, lines, .. } = open(path)?;
     let program = program(path, &args)?;
-    let own = file_name(Path::new(path));
+    let own = own_name(path);
     let (mut samples, mut each, mut time, mut counted) = (Samples::default(), Vec::new(), Duration::ZERO, None);
     let mut all = Paths::default();
     for _ in 0..runs {
@@ -272,7 +281,7 @@ pub(crate) fn cache(args: &[String]) -> Result<String, String> {
         return Err(format!("{path}: asmway cache runs x86-64 programs only"));
     }
     let function = function(&build, name)?;
-    let module = file_name(Path::new(path));
+    let module = own_name(path);
     let offset = function.address.wrapping_sub(image.base);
     let run =
         asmway_watch::trace(&program(path, &args)?, &module, offset, call, STEPS).map_err(|e| not_traced(&e, call))?;
@@ -326,10 +335,8 @@ mod tests {
 
     #[test]
     fn why_the_counters_are_left_out() {
-        assert_eq!(
-            counters_left_out(&WatchError::NotAllowed),
-            "cache and branch misses left out: this account may not profile the system\n"
-        );
+        let refused = counters_left_out(&WatchError::NotAllowed);
+        assert_eq!(refused.contains("perf_event_paranoid"), cfg!(target_os = "linux"), "{refused}");
         assert_eq!(
             counters_left_out(&WatchError::NoCounters),
             "cache and branch misses left out: this machine does not count them\n"

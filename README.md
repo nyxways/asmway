@@ -34,7 +34,7 @@ With Rust:
 cargo install --git https://github.com/NyxWays/asmway --locked asmway
 ```
 
-`profile`, `cycles` and `cache` run a program and work on x64 Windows only. The other commands work on every system.
+`profile`, `cycles` and `cache` run a program and work on x86-64 Windows and Linux. The other commands work on every system.
 
 ## Commands
 
@@ -88,7 +88,7 @@ asmway passes kernel -- opt -O3 -mcpu=x86-64-v3 -o target/kernel.bc kernel.ll
 asmway passes kernel -- llc -O3 -mcpu=x86-64-v3 -filetype=obj -o target/kernel.o target/kernel.bc
 ```
 
-The next three run a program, on Windows. `app.exe` stands for yours; arguments go after `--`.
+The next three run a program, on x86-64 Windows or Linux. `app.exe` stands for yours; arguments go after `--`.
 
 Where the time of a run goes, and who called the functions that took it:
 
@@ -141,7 +141,7 @@ asmway cycles old/app.exe new/app.exe --runs 30 -- input.bin
 measured: 1,000 -> 900 cycles, 10.0 % fewer (10.0 to 10.0 %)
 ```
 
-`--cores 4-7,12` keeps the program of `profile` or `cycles` on these logical processors, with the numbers of the Task Manager. Without it the program stays on the fastest kind of core.
+`--cores 4-7,12` keeps the program of `profile` or `cycles` on these logical processors, with the numbers that the system gives them. Without it the program stays on the fastest kind of core.
 
 The path of one call of a function and its simulated cache misses:
 

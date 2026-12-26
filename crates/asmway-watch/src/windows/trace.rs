@@ -46,6 +46,7 @@ mod x64 {
         SuspendThread, TerminateProcess,
     };
 
+    use crate::x64::is_call;
     use crate::{Program, Step, Traced, WatchError};
 
     /// The longest silence of the program before it is taken to hang.
@@ -565,12 +566,6 @@ mod x64 {
         if done == 0 { Err(failed("read the registers")) } else { Ok(context) }
     }
 
-    /// Whether the instruction at \`from\`, after which rsp is 8 lower, was a call: the new top of the stack is the
-    /// address behind it, and it did not go on there.
-    pub(super) fn is_call(from: u64, rip: u64, top: u64) -> bool {
-        (2..=15).contains(&top.wrapping_sub(from)) && rip != top
-    }
-
     pub(super) fn same_file_name(path: &[u16], name: &str) -> bool {
         let path = String::from_utf16_lossy(path);
         path.rsplit(['\\', '/']).next().is_some_and(|file| file.to_lowercase() == name.to_lowercase())
@@ -619,7 +614,7 @@ mod x64 {
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
-    use super::x64::{command_line, is_call, same_file_name};
+    use super::x64::{command_line, same_file_name};
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()
@@ -644,15 +639,5 @@ mod tests {
         assert!(!same_file_name(&wide("\\\\?\\C:\\Build\\mykernel.dll"), "kernel.dll"));
         assert!(!same_file_name(&[], "kernel.dll"));
         assert!(!same_file_name(&[0xd800], "kernel.dll"));
-    }
-
-    #[test]
-    fn tells_a_call_from_a_push() {
-        assert!(is_call(0x1000, 0x2000, 0x1005));
-        assert!(is_call(0x1000, 0x2000, 0x1002));
-        // A push goes on to the next instruction.
-        assert!(!is_call(0x1000, 0x1002, 0x1002));
-        assert!(!is_call(0x1000, 0x1001, 0x7fff_0000));
-        assert!(!is_call(0x1000, 0x2000, 0x0fff));
     }
 }
