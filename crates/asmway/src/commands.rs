@@ -47,6 +47,7 @@ pub(crate) const COMMANDS: [Command; 13] = [
             ("--full", "with the instructions"),
             ("--chart", "as a Mermaid flowchart"),
             ("--profile <file>", "the share of the time, from a file of profile --save"),
+            ("--hot", "with --profile, only the loops and branches that take the time"),
         ],
         more: None,
         example: "show app.exe parse_header --full",

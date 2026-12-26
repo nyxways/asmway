@@ -12,7 +12,7 @@ use crate::run::cycles::grouped;
 use crate::{describe, diff, names};
 
 /// With fewer samples, a difference between two shares is mostly chance.
-pub(super) const FEW: u128 = 100;
+pub(crate) const FEW: u128 = 100;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Samples {

@@ -7,6 +7,7 @@ All notable changes to this project are written here. The format follows [Keep a
 ### Added
 
 - `--profile <file>` for `show` and `diff`, which puts the share of the time of a saved profile beside loops, branches and findings. `diff` then has the findings with the most time first.
+- `show --hot`, which leaves out the loops and branches that take less than 5 % of the time of the function.
 - `find`, `def`, `refs` and `calls`, which go from a name or an address to where it is defined, called, read and written, over several files at once, as text or JSON, and as a flowchart for `calls`.
 - `calls.txt` in the folder of `export`.
 - `name`, which gives functions, data, loops, instructions and stack slots a name and a note that the other commands show. `--from` carries them to a new build.

@@ -90,6 +90,12 @@ pub(crate) fn show(args: &Args) -> Result<String, String> {
     if args.has("--chart") && args.has("--profile") {
         return Err("--profile goes without --chart".to_owned());
     }
+    if args.has("--hot") && !args.has("--profile") {
+        return Err(format!(
+            "--hot needs a profile:\n  asmway profile {file} --save times.json\n  asmway show {file} {} --hot --profile times.json",
+            quoted(name)
+        ));
+    }
     if args.has("--chart") {
         let build = open(file)?;
         let image = &build.image;
@@ -106,13 +112,14 @@ pub(crate) fn show(args: &Args) -> Result<String, String> {
     let fields = fields::of(image, function, &body.cfg, &types);
     let profile = args.value("--profile").map(|path| profile_of(path, image)).transpose()?;
     let head = profile.as_ref().map(Profile::head).unwrap_or_default();
+    let time = profile.as_ref().map(|profile| view::Time { profile, hot: args.has("--hot") });
     if !args.has("--full") {
-        let text = view::with_profile(image, function, &body, lines, &fields, Detail::Outline, profile.as_ref());
+        let text = view::with_profile(image, function, &body, lines, &fields, Detail::Outline, time);
         return Ok(with_legend(format!("{head}{text}"), [&build]));
     }
     let locals = types::locals(&types, function, image.arch);
     let between = if locals.is_empty() { "" } else { "\n" };
-    let code = view::with_profile(image, function, &body, lines, &fields, Detail::Full, profile.as_ref());
+    let code = view::with_profile(image, function, &body, lines, &fields, Detail::Full, time);
     Ok(with_legend(format!("{head}{locals}{between}{code}"), [&build]))
 }
 

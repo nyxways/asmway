@@ -7,6 +7,7 @@ use crate::fields::{Fields, beside};
 use crate::given::Label;
 use crate::model::{Arch, Body, Check, CheckKind, Class, Flow, Function, Image, Insn, Lines, Mem, Reg, Shape};
 use crate::reasons::{file_line, innermost_user, located, named_frames};
+use crate::run::profile::FEW;
 use crate::run::shares::Profile;
 use crate::structure::{self, Node};
 use crate::values::{self, Carried, Holder, LoopValues, Turn};
@@ -20,6 +21,8 @@ const OFFSET_COLUMN: usize = 56;
 const FLAG_BLOCKS: usize = 4;
 /// How far `why` follows a value back.
 const WHY_LEVELS: usize = 3;
+/// Loops and arms with less than one part in this many of the time of the function are cold.
+const COLD: u128 = 20;
 /// The longest run of lines that is said once when it repeats.
 const REPEATED_LINES: usize = 6;
 /// How many memory operands of a loop are named.
@@ -41,7 +44,15 @@ pub fn show(image: &Image, function: &Function, body: &Body, lines: &Lines, fiel
     with_profile(image, function, body, lines, fields, detail, None)
 }
 
-/// `show`, with the share of the samples of a profile beside loops, branches and, in full detail, instructions.
+/// What `show` takes from a profile.
+#[derive(Debug, Clone, Copy)]
+pub struct Time<'a> {
+    pub profile: &'a Profile,
+    /// Leaves out the loops and arms that take less than one part in `COLD` of the time of the function.
+    pub hot: bool,
+}
+
+/// `show`, with the share of the time beside loops, the arms of branches and, in full detail, instructions.
 #[must_use]
 pub fn with_profile(
     image: &Image,
@@ -50,13 +61,19 @@ pub fn with_profile(
     lines: &Lines,
     fields: &Fields,
     detail: Detail,
-    profile: Option<&Profile>,
+    time: Option<Time<'_>>,
 ) -> String {
     let nodes = structure::of(&body.cfg, &body.loops);
     let values = values::of_loops(&body.cfg, &body.loops);
     let mut printer = Printer::new(image, function, body, lines, fields, detail);
-    printer.profile = profile;
-    printer.print(&nodes, &values)
+    printer.profile = time.map(|time| time.profile);
+    printer.cold_below = time.filter(|time| time.hot).and_then(|time| {
+        let all = time.profile.samples_of_blocks(&body.cfg, 0..body.cfg.blocks.len())?;
+        (all >= FEW).then_some(all / COLD)
+    });
+    let few = time.is_some_and(|time| time.hot && time.profile.same_build) && printer.cold_below.is_none();
+    let note = if few { "Too few samples in this function to leave anything out.\n" } else { "" };
+    format!("{note}{}", printer.print(&nodes, &values))
 }
 
 /// Where the values come from that the instruction at `address` reads. `None`: no instruction starts there.
@@ -123,6 +140,8 @@ struct Printer<'a> {
     detail: Detail,
     /// The samples that the shares are of.
     profile: Option<&'a Profile>,
+    /// A part with fewer samples is left out.
+    cold_below: Option<u128>,
     /// Of the blocks that a `goto` goes to.
     labels: BTreeMap<usize, String>,
     /// The same by the address of the first instruction.
@@ -160,6 +179,7 @@ impl<'a> Printer<'a> {
             fields,
             detail,
             profile: None,
+            cold_below: None,
             labels: BTreeMap::new(),
             addresses: BTreeMap::new(),
             checks,
@@ -198,6 +218,11 @@ impl<'a> Printer<'a> {
                 }
                 Task::Node(node, depth) => match node {
                     Node::Block(block) => self.block(*block, depth),
+                    Node::Loop { index, .. } if let Some(left) = self.left_out([node]) => {
+                        let line =
+                            with_share(self.loop_share(*index).as_deref(), &format!("loop L{}: {left}", index + 1));
+                        self.out.push(indented(depth, &line));
+                    }
                     Node::Loop { index, body } => {
                         self.loop_head(*index, main == Some(*index), values.get(*index), depth);
                         tasks.extend(body.iter().rev().map(|node| Task::Node(node, depth + 1)));
@@ -211,15 +236,19 @@ impl<'a> Printer<'a> {
                         } else if let Some(word) = self.way_out(other) {
                             self.push_at(depth, &format!("{word} if {no}"), offset);
                             tasks.extend(taken.iter().rev().map(|node| Task::Node(node, depth)));
+                        } else if let Some(left) = self.left_out(taken.iter().chain(other)) {
+                            let share = self.share_of(taken.iter().chain(other));
+                            let when = if self.blocks_of(taken).is_empty() { no } else { yes };
+                            self.push_shared(depth, &format!("if {when}: {left}"), offset, share.as_deref());
                         } else {
                             let shares = [self.share_of(taken), self.share_of(other)];
                             let head = self.out.len();
                             self.push_shared(depth, &format!("if {yes}"), offset, shares[0].as_deref());
                             let silent = [self.silent_insns(taken), self.silent_insns(other)];
                             tasks.push(Task::EndIf { depth, negated: no, silent });
-                            tasks.extend(other.iter().rev().map(|node| Task::Node(node, depth + 1)));
+                            self.arm(other, depth + 1, &mut tasks);
                             tasks.push(Task::Else(depth, shares[1].clone()));
-                            tasks.extend(taken.iter().rev().map(|node| Task::Node(node, depth + 1)));
+                            self.arm(taken, depth + 1, &mut tasks);
                             open.push(OpenIf { head, other: None, shares });
                         }
                     }
@@ -228,7 +257,7 @@ impl<'a> Printer<'a> {
                         let offset = self.last(*block).map(|insn| insn.address);
                         self.push_at(depth, &format!("switch, {}", count(arms.len(), "arm")), offset);
                         for (number, arm) in arms.iter().enumerate().rev() {
-                            tasks.extend(arm.iter().rev().map(|node| Task::Node(node, depth + 2)));
+                            self.arm(arm, depth + 2, &mut tasks);
                             let line = with_share(self.share_of(arm).as_deref(), &format!("arm {}", number + 1));
                             tasks.push(Task::Line(indented(depth + 1, &line)));
                         }
@@ -255,6 +284,28 @@ impl<'a> Printer<'a> {
         }
         out.splice(1..1, notes);
         joined(&out)
+    }
+
+    fn arm<'n>(&self, nodes: &'n [Node], depth: usize, tasks: &mut Vec<Task<'n>>) {
+        match self.left_out(nodes) {
+            Some(left) => tasks.push(Task::Line(indented(depth, &left))),
+            None => tasks.extend(nodes.iter().rev().map(|node| Task::Node(node, depth))),
+        }
+    }
+
+    /// What is said in place of nodes that take little time. `None`: they are shown.
+    fn left_out<'n>(&self, nodes: impl IntoIterator<Item = &'n Node>) -> Option<String> {
+        let (profile, below) = (self.profile?, self.cold_below?);
+        let blocks = self.blocks_of(nodes);
+        let samples = profile.samples_of_blocks(&self.body.cfg, blocks.iter().copied())?;
+        let size: usize = blocks.iter().map(|&block| self.body.cfg.insns_of(block).len()).sum();
+        if samples >= below || size == 0 {
+            return None;
+        }
+        // A `goto` that is shown can go there.
+        let labels: Vec<&str> = blocks.iter().filter_map(|block| self.labels.get(block)).map(String::as_str).collect();
+        let with = if labels.is_empty() { String::new() } else { format!(" with {}", labels.join(", ")) };
+        Some(format!("{}{with} left out", count(size, "instruction")))
     }
 
     /// Takes away what an `if` does not need: an empty arm, or all of it.
@@ -422,11 +473,10 @@ impl<'a> Printer<'a> {
         profile.share(address, address.saturating_add(u64::from(insn.len)))
     }
 
-    /// The share of the samples in the blocks of some nodes and of those under them.
-    fn share_of(&self, nodes: &[Node]) -> Option<String> {
-        let profile = self.profile?;
+    /// The blocks of some nodes and of those under them.
+    fn blocks_of<'n>(&self, nodes: impl IntoIterator<Item = &'n Node>) -> BTreeSet<usize> {
         let mut blocks = BTreeSet::new();
-        let mut left: Vec<&Node> = nodes.iter().collect();
+        let mut left: Vec<&Node> = nodes.into_iter().collect();
         while let Some(node) = left.pop() {
             match node {
                 Node::Block(block) | Node::Check { block } => {
@@ -446,7 +496,11 @@ impl<'a> Printer<'a> {
                 Node::Goto(_) | Node::Leave | Node::Again | Node::Return => {}
             }
         }
-        profile.share_of_blocks(&self.body.cfg, blocks)
+        blocks
+    }
+
+    fn share_of<'n>(&self, nodes: impl IntoIterator<Item = &'n Node>) -> Option<String> {
+        self.profile?.share_of_blocks(&self.body.cfg, self.blocks_of(nodes))
     }
 
     /// The share of the samples in the loop at `index`, the loops in it included.
@@ -1394,11 +1448,66 @@ mod tests {
         };
         let profile = Profile::new(&samples, image.base, Duration::from_secs(1), true);
         let (lines, fields) = (Lines::default(), Fields::new());
-        let shown = with_profile(&image, &function, &body, &lines, &fields, Detail::Outline, Some(&profile));
+        let shown = with_profile(
+            &image,
+            &function,
+            &body,
+            &lines,
+            &fields,
+            Detail::Outline,
+            Some(Time { profile: &profile, hot: false }),
+        );
         assert!(shown.contains(" 20.0 %  if ") && shown.contains(" 70.0 %  else"), "{shown}");
-        let full = with_profile(&image, &function, &body, &lines, &fields, Detail::Full, Some(&profile));
+        let full = with_profile(
+            &image,
+            &function,
+            &body,
+            &lines,
+            &fields,
+            Detail::Full,
+            Some(Time { profile: &profile, hot: false }),
+        );
         assert!(full.contains(" 20.0 %  if ") && full.contains(" 70.0 %  else"), "{full}");
         assert!(full.contains(" 70.0 %  mov ") && !full.contains(" 0.0 %"), "{full}");
         assert!(!show(&image, &function, &body, &lines, &fields, Detail::Outline).contains('%'));
+    }
+
+    #[test]
+    fn hot_leaves_out_what_takes_little_time() {
+        use crate::run::profile::Samples;
+        use std::time::Duration;
+
+        let (image, function, body) = built(|a| {
+            let (mut other, mut end, mut top) = (a.create_label(), a.create_label(), a.create_label());
+            a.test(rdi, rdi).unwrap();
+            a.je(other).unwrap();
+            a.set_label(&mut top).unwrap();
+            a.mov(qword_ptr(rsi), rax).unwrap();
+            a.dec(rdi).unwrap();
+            a.jne(top).unwrap();
+            a.jmp(end).unwrap();
+            a.set_label(&mut other).unwrap();
+            a.mov(qword_ptr(rdx), rax).unwrap();
+            a.set_label(&mut end).unwrap();
+            a.ret().unwrap();
+        });
+        let (lines, fields) = (Lines::default(), Fields::new());
+        let [_, _, in_loop, _, _, _, other, _] = body.cfg.insns.as_slice() else { panic!("other instructions") };
+        let hot = |in_loop_count, other_count| {
+            let at = [(in_loop.address, in_loop_count), (other.address, other_count)].into();
+            let samples = Samples { at, elsewhere: BTreeMap::new() };
+            let profile = Profile::new(&samples, image.base, Duration::from_secs(1), true);
+            let time = Some(Time { profile: &profile, hot: true });
+            with_profile(&image, &function, &body, &lines, &fields, Detail::Outline, time)
+        };
+        let text = hot(98, 2);
+        assert!(
+            text.contains("98.0 %  loop main") && text.contains("2.0 %  if rdi == 0: 1 instruction left out"),
+            "{text}"
+        );
+        let text = hot(2, 98);
+        assert!(!text.contains("loop main") && text.contains("instructions left out"), "{text}");
+        // With so few samples nothing is known to be cold.
+        assert!(hot(9, 0).starts_with("Too few samples in this function to leave anything out.\nkernel"));
     }
 }

@@ -232,10 +232,10 @@ With what they call:
 
 The files are JSON, with the times of each run in microseconds.
 
-`show` and `diff` take such a file of the (old) build. `show` writes the share of the time beside loops and branches, and `diff` puts the findings in the loops with the most time first:
+`show` and `diff` take such a file of the (old) build. `show` writes the share of the time beside loops and branches, and leaves out the cold ones with `--hot`. `diff` puts the findings in the loops with the most time first:
 
 ```sh
-asmway show old/app.exe parse_header --profile old.json
+asmway show old/app.exe parse_header --profile old.json --hot
 asmway diff old/app.exe new/app.exe --profile old.json
 ```
 

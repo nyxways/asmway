@@ -80,14 +80,17 @@ impl Profile {
         self.within(start, end).filter(|&count| count > 0).map(|count| self.percent_of(count))
     }
 
-    /// The share of the samples in some blocks of the build.
+    /// The share of the samples in some blocks of the build. `None` for another build.
     #[must_use]
     pub fn share_of_blocks(&self, cfg: &Cfg, blocks: impl IntoIterator<Item = usize>) -> Option<String> {
-        let mut count: u128 = 0;
-        for (start, end) in blocks.into_iter().filter_map(|block| range(cfg, block)) {
-            count = count.saturating_add(self.within(start, end)?);
-        }
-        Some(self.percent_of(count))
+        self.samples_of_blocks(cfg, blocks).map(|count| self.percent_of(count))
+    }
+
+    /// The samples in some blocks of the build. `None` for another build.
+    #[must_use]
+    pub fn samples_of_blocks(&self, cfg: &Cfg, blocks: impl IntoIterator<Item = usize>) -> Option<u128> {
+        let mut ranges = blocks.into_iter().filter_map(|block| range(cfg, block));
+        ranges.try_fold(0, |sum: u128, (start, end)| Some(sum.saturating_add(self.within(start, end)?)))
     }
 
     /// Finds the code around the findings, whose old build is `image`.
