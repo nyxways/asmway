@@ -11,6 +11,8 @@ use crate::values::Holder;
 
 /// How many instructions back the `adrp` of a low part is looked for. A hoisted one lies before the whole loop.
 const PAGE_REACH: usize = 256;
+/// How many additions after an `adrp` are followed.
+const MOST_ADDITIONS: u32 = 4;
 
 /// See `isa::text`.
 pub fn text(image: &Image, function: &Function, insn: &Insn, labels: &BTreeMap<u64, String>) -> String {
@@ -131,6 +133,32 @@ fn with_low_part(
     })
 }
 
+/// The address that the instruction makes, loads from or stores to, where it is the same in every run.
+pub(crate) fn address_of(image: &Image, function: &Function, address: u64) -> Option<u64> {
+    if image.thread_offsets.contains_key(&address) {
+        return None;
+    }
+    let instruction = decoded(image, address)?;
+    let [_, second, third, _] = instruction.operands;
+    let on_page = |base: u16, offset: u64| Some(known_in(image, function, address, base, 0)?.wrapping_add(offset));
+    match instruction.opcode {
+        // Half of an address.
+        Opcode::ADRP => None,
+        Opcode::ADD => match (second, third) {
+            (Operand::RegisterOrSP(_, base), Operand::Immediate(offset)) => on_page(base, offset.into()),
+            _ => None,
+        },
+        Opcode::ADR | Opcode::LDR | Opcode::LDRSW if matches!(second, Operand::PCOffset(_)) => {
+            let Operand::PCOffset(offset) = second else { return None };
+            Some(address.wrapping_add_signed(offset))
+        }
+        _ => instruction.operands.into_iter().find_map(|operand| {
+            let Operand::RegPreIndex(base, offset, false) = operand else { return None };
+            on_page(base, u64::try_from(offset).ok()?)
+        }),
+    }
+}
+
 /// The page that an `adrp` before the instruction put into the register, when nothing wrote the register since. It is
 /// looked for past the start of the block, because compilers move an `adrp` out of a loop and leave the low part in it.
 fn page_in(image: &Image, function: &Function, address: u64, register: u16) -> Option<u64> {
@@ -152,6 +180,34 @@ fn page_in(image: &Image, function: &Function, address: u64, register: u16) -> O
         // A call writes what a callee may overwrite, which leaves x19 to x28.
         if does_not_go_on(before.opcode) || super::facts::facts(&before, at).writes.has(wanted) {
             return None;
+        }
+    }
+    None
+}
+
+/// The address in the register, from an `adrp` and the additions after it: compilers also reach one variable from the address
+/// of another.
+fn known_in(image: &Image, function: &Function, address: u64, register: u16, depth: u32) -> Option<u64> {
+    if let Some(page) = page_in(image, function, address, register) {
+        return Some(page);
+    }
+    if register == 31 || depth == MOST_ADDITIONS {
+        return None;
+    }
+    let wanted = u8::try_from(register).ok().and_then(|number| super::facts::register(number, false))?;
+    let mut at = address;
+    for _ in 0..PAGE_REACH {
+        at = at.checked_sub(4).filter(|&at| at >= function.address)?;
+        let before = decoded(image, at)?;
+        if does_not_go_on(before.opcode) {
+            return None;
+        }
+        if super::facts::facts(&before, at).writes.has(wanted) {
+            let [_, Operand::RegisterOrSP(_, base), Operand::Immediate(offset), _] = before.operands else {
+                return None;
+            };
+            let is_add = before.opcode == Opcode::ADD;
+            return is_add.then(|| known_in(image, function, at, base, depth + 1))??.checked_add(offset.into());
         }
     }
     None
@@ -274,6 +330,29 @@ mod tests {
         assert_eq!(line(&[adrp, 0x1400_0001, 0xF940_0509], &[], &[]), "ldr x9, [x8, #8]");
         // A callee may overwrite x8.
         assert_eq!(line(&[adrp, 0x9400_0400, 0xF940_0509], &[], &[]), "ldr x9, [x8, #8]");
+    }
+
+    #[test]
+    fn addresses_from_a_page_and_additions() {
+        let of = |words: &[u32]| {
+            let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let size = bytes.len() as u64;
+            let segments = vec![Segment { address: 0x1000, bytes, executable: true, writable: false }];
+            let function = Function { address: 0x1000, size, name: None };
+            address_of(&Image { segments, ..Image::default() }, &function, 0x1000 + size - 4)
+        };
+        // adrp x8, 0x2000; add x8, x8, #0x10; ldr x9, [x8, #8]
+        let (adrp, add, ldr) = (0xB000_0008, 0x9100_4108, 0xF940_0509);
+        assert_eq!(of(&[adrp]), None);
+        assert_eq!(of(&[adrp, ldr]), Some(0x2008));
+        assert_eq!(of(&[adrp, add]), Some(0x2010));
+        assert_eq!(of(&[adrp, add, ldr]), Some(0x2018));
+        assert_eq!(of(&[adrp, add, add]), Some(0x2020));
+        // mov x8, x9 in between.
+        assert_eq!(of(&[adrp, 0xAA09_03E8, ldr]), None);
+        assert_eq!(of(&[add, ldr]), None);
+        // ldr x0, 0x1008
+        assert_eq!(of(&[0x5800_0040]), Some(0x1008));
     }
 
     #[test]

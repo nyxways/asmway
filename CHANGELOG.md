@@ -4,6 +4,11 @@ All notable changes to this project are written here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+
+- `find`, `def`, `refs` and `calls`, which go from a name or an address to where it is defined, called, read and written, over several files at once, as text or JSON, and as a flowchart for `calls`.
+- `calls.txt` in the folder of `export`.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

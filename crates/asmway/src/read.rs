@@ -4,6 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::thread;
 
+use asmway_core::index::{self, Index, Source};
 use asmway_core::model::{Evidence, Image};
 use asmway_core::show::Detail;
 use asmway_core::{chart, diff as stages, export as tree, names, rank, reasons, remarks, report, show as view};
@@ -108,7 +109,9 @@ pub(crate) fn export(args: &[String]) -> Result<String, String> {
         return Err(format!("{folder}: is not empty"));
     }
     let Build { image, lines, .. } = open(file)?;
-    let files = tree::export(&image, &lines);
+    let mut files = tree::export(&image, &lines);
+    let text = index::calls(&Index::new(vec![Source { name: file, image: &image, lines: &lines }]));
+    files.push(tree::TextFile { path: "calls.txt".to_owned(), text });
     for file in &files {
         let path = root.join(&file.path);
         let written = path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(&path, &file.text));

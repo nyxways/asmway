@@ -15,10 +15,16 @@ pub(crate) struct Build {
 }
 
 pub(crate) fn open(path: &str) -> Result<Build, String> {
+    read(path)?.ok_or_else(|| format!("{path}: has no functions"))
+}
+
+/// `None`: an archive without functions.
+pub(crate) fn read(path: &str) -> Result<Option<Build>, String> {
     let path = Path::new(path);
     let shown = path.display();
     let explain = |e| match e {
         LoadError::Format => format!("{shown}: not a PE, COFF, ELF or WebAssembly file, nor an archive of objects"),
+        LoadError::NoCode => format!("{shown}: has no functions"),
         LoadError::Machine => format!("{shown}: not x86-64 or AArch64"),
         LoadError::Damaged(what) => format!("{shown}: damaged {what}"),
         LoadError::OtherBuild => format!("{shown}: is of another build"),
@@ -32,6 +38,7 @@ pub(crate) fn open(path: &str) -> Result<Build, String> {
             debug = None;
             load(&file, None)
         }
+        Err(LoadError::NoCode) => return Ok(None),
         other => other,
     }
     .map_err(explain)?;
@@ -43,7 +50,14 @@ pub(crate) fn open(path: &str) -> Result<Build, String> {
     let renames = fs::read(path.with_extension("names")).ok();
     let renames = renames.map(|text| Renames::parse(&String::from_utf8_lossy(&text))).unwrap_or_default();
     renames.apply(&mut image, &mut lines);
-    Ok(Build { image, lines, renames })
+    Ok(Some(Build { image, lines, renames }))
+}
+
+impl Build {
+    /// The name that the user gave a function of this name.
+    pub(crate) fn renamed(&self, text: &str) -> Option<String> {
+        self.renames.name(text)
+    }
 }
 
 /// The one function that `text` names: its whole name, raw or for people, or else a part of only one name.

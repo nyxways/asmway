@@ -420,7 +420,7 @@ fn indent(depth: usize) -> String {
 }
 
 /// For a quoted label. A backquote would start Markdown.
-fn escape(label: &str) -> String {
+pub(crate) fn escape(label: &str) -> String {
     let mut out = String::with_capacity(label.len());
     for c in label.chars() {
         match c {

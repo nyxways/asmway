@@ -4,6 +4,7 @@ mod args;
 mod compile;
 mod files;
 mod read;
+mod refer;
 mod watch;
 
 use std::io::{self, Write as _};
@@ -14,6 +15,10 @@ usage:
   asmway diff <old> <new> [--function <text>] [--old-remarks <file>] [--new-remarks <file>] [--all] [--json]
   asmway show <file> <function> [--full | --chart]
   asmway why <file> <function> <offset>
+  asmway find <file>... <text> [--all] [--json]
+  asmway def <file>... <name> [--json]
+  asmway refs <file>... <name> [--all] [--json]
+  asmway calls <file>... <function> [--up <steps>] [--down <steps>] [--to <function>] [--chart | --json]
   asmway export <file> <folder>
   asmway passes <symbol> [--save <file>] [--old <file>] -- <compile command>
   asmway profile <program> [--runs <number>] [--save <file>] [--counters] [--cores <list>] [-- <arguments>]
@@ -47,6 +52,10 @@ fn main() -> ExitCode {
         "diff" => read::diff(rest),
         "show" => read::show(rest).map(Answer::from),
         "why" => read::why(rest).map(Answer::from),
+        "find" => refer::find(rest).map(Answer::from),
+        "def" => refer::def(rest).map(Answer::from),
+        "refs" => refer::refs(rest).map(Answer::from),
+        "calls" => refer::calls(rest).map(Answer::from),
         "export" => read::export(rest).map(Answer::from),
         "passes" => compile::passes(rest).map(Answer::from),
         "profile" => watch::profile(rest),

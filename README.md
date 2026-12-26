@@ -67,7 +67,26 @@ Where the values that an instruction reads come from. The offset is one that `sh
 asmway why target/cases/spill/after/kernel.dll kernel @0
 ```
 
-An index and a file for each function, with its outline and assembly, into a folder that is new or empty. With debug information, a function with no line in your own source is only counted:
+From a name to where it is defined and used, across functions and files. `refs` lists the calls, the inlined copies, the reads and the writes; `calls` shows callers and callees, `--up 3` or `--down 3` more steps of them, and `--to` a way from one function to another. With `--chart` they are a Mermaid flowchart:
+
+```sh
+asmway find app.exe "parse*"
+asmway def app.exe parse_header
+asmway refs app.exe token_count
+asmway calls app.exe parse_header --up 3
+asmway calls app.exe main --to memcpy
+asmway refs target/release/deps/*.rlib parse_header
+```
+
+```text
+app::token_count: 2 references
+read         app::parse_header+0x33  src/parse.rs:12
+write +0x18  app::read_token+0x19    src/token.rs:5
+```
+
+A name can be an address such as `0x140001320`, or have an offset: `token_count+0x18`. A call through a pointer has no known target, so `refs` says how many there are when one of them may be to the function.
+
+An index and a file for each function, with its outline and assembly, and `calls.txt` with every call, into a folder that is new or empty. With debug information, a function with no line in your own source is only counted:
 
 ```sh
 asmway export target/cases/spill/after/kernel.dll target/export

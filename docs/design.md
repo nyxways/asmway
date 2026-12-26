@@ -69,6 +69,18 @@ Cycles are those of the clock of the processor that goes at one pace: Windows co
 
 The two builds run in turn, 15 times each unless `--runs` says otherwise, so that a machine that gets warmer or busier favours neither. The result is the change of the median and a 95 % range from resampling. Below 5 runs there is no comparison. Where the processor has kinds of cores, the program stays on the fastest; so it does in `profile` and `cache`. `--cores` replaces every choice that asmway makes itself, also that of leaving the first core.
 
+## Definitions, references and calls
+
+`find`, `def`, `refs` and `calls` ask one index (`index/`), which is made again for each command: 10,000 functions take 0.2 s.
+
+- A symbol is a function, a variable, a name from outside, or a function that only has inlined copies. The files of one command are linked by raw name. Two symbols are one where the compiler made the name; a plain name of C can be a `static` of each file.
+- Uses come from the instructions, from the places in data that hold an address, and from the inlined frames of the debug information. Those places are read from the relocations of the file. A program that is only loaded at a fixed address has none, so there each 8 bytes that are the address of a symbol count.
+- The code that only the unwinder jumps to is read too. Between it can be tables that look like code, so only its calls to the start of a function count.
+- A read of a slot that the linker or the loader fills is shown as `address`: it gets the address of what the slot names.
+- What is not known is said: the calls through a pointer, in `calls` for each function, and in `refs` when the address of the function is taken.
+- Compared with `llvm-objdump` on asmway itself, the calls of the 100 most called functions were 25,125; 36 were missing, in functions that no table of the file names, and none was wrong.
+- In WebAssembly only calls are followed: an address there is a number like any other.
+
 ## How a function is shown
 
 | View | What it gives |
