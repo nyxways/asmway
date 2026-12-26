@@ -3,6 +3,8 @@ title: Spend less time on allocations when a large build is read
 priority: 2
 kind: perf
 area: load
+owner: Ore U
+branch: perf/read
 ---
 
 ## Why
