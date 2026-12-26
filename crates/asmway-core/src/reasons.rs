@@ -493,6 +493,7 @@ mod tests {
     fn diff(change: Change, old: u32, new: u32, old_at: Vec<u64>, new_at: Vec<u64>) -> FunctionDiff {
         let finding = Finding { change, place: Place::Main, old, new, old_at, new_at, basis: Basis::Read };
         FunctionDiff {
+            given: None,
             pair: FunctionPair { old: Some(0), new: Some(0), by: PairedBy::Name },
             old_name: None,
             new_name: None,

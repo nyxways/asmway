@@ -32,6 +32,7 @@ pub fn diff((old, old_lines): (&Image, &Lines), (new, new_lines): (&Image, &Line
                 pair,
                 old_name: old_function.and_then(|f| f.name.clone()),
                 new_name: new_function.and_then(|f| f.name.clone()),
+                given: None,
                 findings: findings.unwrap_or_default(),
                 reasons: Vec::new(),
             }

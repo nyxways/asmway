@@ -7,7 +7,6 @@ use iced_x86::{
 };
 
 use crate::model::{Function, Image, Insn};
-use crate::names::display;
 use crate::values::Holder;
 
 /// Below this, a displacement without a base register is taken to be a number, also where a segment starts at 0.
@@ -91,7 +90,7 @@ fn name_of(image: &Image, function: &Function, labels: &BTreeMap<u64, String>, a
     if offset > 0 && offset < function.size {
         return None;
     }
-    image.name_at(address).map(display)
+    image.label(address)
 }
 
 /// `code` or `data`, after the segment that the address is in.
@@ -111,7 +110,7 @@ fn memory_address(image: &Image, instruction: &Instruction) -> Option<u64> {
         && !instruction.is_vsib()
         && !matches!(instruction.memory_segment(), Register::FS | Register::GS);
     let address = instruction.memory_displacement64();
-    let known = image.name_at(address).is_some() || segment_kind(image, address).is_some();
+    let known = image.label(address).is_some() || segment_kind(image, address).is_some();
     (fixed && address >= LOWEST_ADDRESS && known).then_some(address)
 }
 

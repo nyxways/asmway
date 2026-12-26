@@ -7,6 +7,7 @@ pub mod describe;
 pub mod diff;
 pub mod export;
 pub mod find;
+pub mod given;
 pub mod index;
 pub mod isa;
 pub mod load;

@@ -3,9 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::model::{Image, Lines};
-use crate::names;
 use crate::reasons::{is_users, normal};
-use crate::run::profile::function_of;
+use crate::run::profile::{function_of, shown};
 use crate::run::unwind::Path;
 
 pub(super) const NO_FUNCTION: &str = "(no function)";
@@ -182,16 +181,13 @@ impl Finder<'_> {
 
     fn find(&mut self, address: u64) -> Vec<Step> {
         let function = function_of(self.image, address).and_then(|index| self.image.functions.get(index));
-        let name = function.map_or_else(
-            || NO_FUNCTION.to_owned(),
-            |f| f.name.as_deref().map_or_else(|| format!("{:#x}", f.address), names::display),
-        );
+        let name = function.map_or_else(|| NO_FUNCTION.to_owned(), |function| shown(self.image, function));
         let mut frames = self.lines.at(address).iter().rev();
         let users = self.of_user(frames.next().and_then(|frame| frame.file), &name);
         let mut steps = vec![Step { name: self.names.of(name), users, inlined: false }];
         for frame in frames {
             let Some(name) = frame.function.and_then(|function| self.lines.functions.get(function)) else { continue };
-            let name = names::display(name);
+            let name = self.image.renamed(name);
             let users = self.of_user(frame.file, &name);
             steps.push(Step { name: self.names.of(name), users, inlined: true });
         }

@@ -42,6 +42,8 @@ pub struct Symbol {
     pub raw: Option<String>,
     /// For people. The address of a function without a name.
     pub name: String,
+    /// What it is called without the name that the user gave it.
+    pub plain: Option<String>,
     /// The compiler can write one function into several objects. Empty for what is outside or inlined.
     pub at: Vec<Defined>,
 }
@@ -99,20 +101,32 @@ pub struct Index<'a> {
 impl<'a> Index<'a> {
     #[must_use]
     pub fn new(files: Vec<Source<'a>>) -> Self {
+        let (mut index, mut named) = Self::defined(files);
+        uses::collect(&mut index, &mut named);
+        index.unknown.resize(index.symbols.len(), 0);
+        index
+    }
+
+    /// Without the uses, which take the most time.
+    #[must_use]
+    pub fn of_names(files: Vec<Source<'a>>) -> Self {
+        Self::defined(files).0
+    }
+
+    fn defined(files: Vec<Source<'a>>) -> (Self, Named) {
         let mut index = Self { files, symbols: Vec::new(), uses: Vec::new(), unknown: Vec::new(), places: Vec::new() };
         let mut named = Named::default();
         for file in 0..index.files.len() {
             index.define(file, &mut named);
         }
-        uses::collect(&mut index, &mut named);
-        index.unknown.resize(index.symbols.len(), 0);
-        index
+        (index, named)
     }
 
     fn define(&mut self, file: usize, named: &mut Named) {
         let Some(Source { image, .. }) = self.files.get(file).copied() else { return };
         let functions = image.functions.iter().map(|f| (Kind::Function, f.address, Some(f.size), f.name.as_deref()));
         let variables = image.variables.iter().map(|v| (Kind::Variable, v.address, v.size, Some(v.name.as_str())));
+        let given = |address: u64| image.given.places.get(&address)?.name.as_ref();
         let mut places = Vec::new();
         for (kind, address, size, raw) in functions.chain(variables) {
             let defined = Defined { file, address, size };
@@ -123,15 +137,36 @@ impl<'a> Index<'a> {
                 && same.kind == kind
             {
                 same.at.push(defined);
+                if let (None, Some(name)) = (&same.plain, given(address)) {
+                    same.plain = Some(std::mem::replace(&mut same.name, name.clone()));
+                }
                 at
             } else {
-                let name = raw.map_or_else(|| format!("0x{address:x}"), names::display);
-                self.add(named, Symbol { kind, raw: raw.map(str::to_owned), name, at: vec![defined] })
+                let own = raw.map_or_else(|| format!("0x{address:x}"), names::display);
+                let (name, plain) = match given(address) {
+                    Some(name) => (name.clone(), Some(own)),
+                    None => (own, None),
+                };
+                self.add(named, Symbol { kind, raw: raw.map(str::to_owned), name, plain, at: vec![defined] })
             };
             places.push((address, address.saturating_add(size.unwrap_or(0)), symbol));
         }
         places.sort_unstable();
         self.places.push(places);
+        // Data that has a name from the user only.
+        let mut own = Vec::new();
+        for (&address, label) in &image.given.places {
+            if let Some(name) = label.name.clone().filter(|_| self.at(file, address).is_none()) {
+                let plain = Some(format!("0x{address:x}"));
+                let at = vec![Defined { file, address, size: None }];
+                let symbol = Symbol { kind: Kind::Variable, raw: None, name, plain, at };
+                own.push((address, address, self.add(named, symbol)));
+            }
+        }
+        if let Some(places) = self.places.last_mut() {
+            places.extend(own);
+            places.sort_unstable();
+        }
     }
 
     fn add(&mut self, named: &mut Named, symbol: Symbol) -> usize {
@@ -139,7 +174,7 @@ impl<'a> Index<'a> {
         if let Some(raw) = &symbol.raw {
             named.raw.entry(raw.clone()).or_default().push(at);
         }
-        named.shown.entry(symbol.name.clone()).or_insert(at);
+        named.shown.entry(symbol.plain.as_ref().unwrap_or(&symbol.name).clone()).or_insert(at);
         self.symbols.push(symbol);
         at
     }
@@ -172,4 +207,4 @@ fn is_mangled(raw: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

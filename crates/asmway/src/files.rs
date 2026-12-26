@@ -1,8 +1,10 @@
 //! Built files, with what stands beside them.
 
 use std::fs;
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
+use asmway_core::given::{self, Left};
 use asmway_core::load::{LoadError, lines, load};
 use asmway_core::model::{Function, Image, Lines};
 use asmway_core::names;
@@ -12,6 +14,8 @@ pub(crate) struct Build {
     pub(crate) image: Image,
     pub(crate) lines: Lines,
     renames: Renames,
+    /// The file with what the user gave the places of the build.
+    pub(crate) notes: PathBuf,
 }
 
 pub(crate) fn open(path: &str) -> Result<Build, String> {
@@ -50,7 +54,49 @@ pub(crate) fn read(path: &str) -> Result<Option<Build>, String> {
     let renames = fs::read(path.with_extension("names")).ok();
     let renames = renames.map(|text| Renames::parse(&String::from_utf8_lossy(&text))).unwrap_or_default();
     renames.apply(&mut image, &mut lines);
-    Ok(Some(Build { image, lines, renames }))
+    let notes = notes_path(path);
+    match fs::read_to_string(&notes) {
+        Ok(text) => {
+            let left = given::apply(&mut image, &text);
+            left_out(&notes, &left);
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => eprintln!("{}: {e}", notes.display()),
+    }
+    Ok(Some(Build { image, lines, renames, notes }))
+}
+
+fn notes_path(path: &Path) -> PathBuf {
+    path.with_extension("notes")
+}
+
+fn left_out(notes: &Path, left: &Left) {
+    let notes = notes.display();
+    match left.other_build {
+        0 => {}
+        1 => eprintln!("{notes}: 1 line is of another build and left out"),
+        count => eprintln!("{notes}: {count} lines are of another build and left out"),
+    }
+    if let Some(first) = left.unknown.first() {
+        let more = left.unknown.len() - 1;
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        eprintln!("{notes}: nothing in the build is called {first}{more}");
+    }
+}
+
+/// The text of a command, and under it which names in it are the user's.
+pub(crate) fn with_legend<'a>(mut text: String, builds: impl IntoIterator<Item = &'a Build>) -> String {
+    for build in builds {
+        let lines = given::legend(&build.image, &text);
+        if !lines.is_empty() {
+            let name = build.notes.file_name().unwrap_or_default().to_string_lossy();
+            // Mermaid reads a line with `%%` as a comment.
+            let (before, mark) = if text.starts_with("flowchart ") { ("", "%% ") } else { ("\n", "") };
+            text.push_str(&format!("{before}{mark}from {name}:\n"));
+            lines.iter().for_each(|line| text.push_str(&format!("{mark}  {line}\n")));
+        }
+    }
+    text
 }
 
 impl Build {
@@ -60,9 +106,20 @@ impl Build {
     }
 }
 
-/// The one function that `text` names: its whole name, raw or for people, or else a part of only one name.
+/// The one function that `text` names: its address, its whole name, raw or for people, or else a part of only one name.
 pub(crate) fn function<'a>(build: &'a Build, text: &str) -> Result<&'a Function, String> {
     let image = &build.image;
+    if let Some(address) = text.strip_prefix("0x").and_then(|digits| u64::from_str_radix(digits, 16).ok()) {
+        let at = image.functions.binary_search_by_key(&address, |f| f.address).ok();
+        return at.and_then(|at| image.functions.get(at)).ok_or_else(|| format!("no function starts at {text}"));
+    }
+    if let Some(function) = image
+        .functions
+        .iter()
+        .find(|f| image.given.places.get(&f.address).is_some_and(|label| label.name.as_deref() == Some(text)))
+    {
+        return Ok(function);
+    }
     let renamed = build.renames.name(text);
     let text = renamed.as_deref().unwrap_or(text);
     let named: Vec<(&Function, String)> =

@@ -22,7 +22,7 @@ pub fn text(diffs: &[FunctionDiff], limit: Option<usize>) -> String {
     let most_functions = limit.unwrap_or(usize::MAX);
     let most_findings = if limit.is_some() { FINDINGS_SHOWN } else { usize::MAX };
     for diff in changed().take(most_functions) {
-        let _ = writeln!(out, "{}", shown(diff.new_name.as_ref().or(diff.old_name.as_ref())));
+        let _ = writeln!(out, "{}", title(diff));
         let groups = merged(diff);
         for group in groups.iter().take(most_findings) {
             let times = if group.count > 1 { format!(", {} times", group.count) } else { String::new() };
@@ -219,6 +219,10 @@ fn check(kind: CheckKind) -> &'static str {
     }
 }
 
+fn title(diff: &FunctionDiff) -> String {
+    diff.given.clone().unwrap_or_else(|| shown(diff.new_name.as_ref().or(diff.old_name.as_ref())))
+}
+
 fn shown(name: Option<&String>) -> String {
     name.map_or_else(|| "a function without a name".to_owned(), |n| names::display(n))
 }
@@ -413,7 +417,7 @@ pub fn json(diffs: &[FunctionDiff]) -> String {
             .iter()
             .filter(|d| !d.findings.is_empty())
             .map(|d| Changed {
-                name: shown(d.new_name.as_ref().or(d.old_name.as_ref())),
+                name: title(d),
                 old_symbol: d.old_name.clone(),
                 new_symbol: d.new_name.clone(),
                 paired_by: match d.pair.by {
@@ -471,6 +475,7 @@ mod tests {
     #[test]
     fn a_build_without_names_is_not_called_the_same() {
         let one = |old, new, name: Option<&str>| FunctionDiff {
+            given: None,
             pair: FunctionPair { old, new, by: PairedBy::Nothing },
             old_name: name.map(str::to_owned),
             new_name: name.map(str::to_owned),
@@ -492,6 +497,7 @@ mod tests {
         let pair = |old, new, by| FunctionPair { old, new, by };
         let diffs = [
             FunctionDiff {
+                given: None,
                 pair: pair(Some(0), Some(0), PairedBy::Name),
                 old_name: Some("kernel".into()),
                 new_name: Some("kernel".into()),
@@ -499,6 +505,7 @@ mod tests {
                 reasons: vec![],
             },
             FunctionDiff {
+                given: None,
                 pair: pair(Some(1), None, PairedBy::Nothing),
                 old_name: Some("gone".into()),
                 new_name: None,
@@ -506,6 +513,7 @@ mod tests {
                 reasons: vec![],
             },
             FunctionDiff {
+                given: None,
                 pair: pair(None, Some(1), PairedBy::Nothing),
                 old_name: None,
                 new_name: None,
@@ -529,6 +537,7 @@ mod tests {
 
     fn diff(findings: Vec<Finding>, reasons: Vec<Reason>) -> FunctionDiff {
         FunctionDiff {
+            given: None,
             pair: FunctionPair { old: Some(0), new: Some(0), by: PairedBy::Name },
             old_name: Some("kernel".into()),
             new_name: Some("kernel".into()),

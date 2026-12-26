@@ -45,7 +45,7 @@ fn function(at: u64) -> u64 {
 
 /// `main` calls `parse` twice and `free` through the import table, `parse` ends in a jump to `read`, and `table` holds the
 /// addresses of `read` and of `count`.
-fn program() -> Image {
+pub(crate) fn program() -> Image {
     let mut image = image(&[
         ("app::main", &|a| {
             a.call(function(1))?;

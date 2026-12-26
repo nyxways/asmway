@@ -119,7 +119,7 @@ pub fn chart(image: &Image, function: &Function, body: &Body) -> String {
 fn graph(image: &Image, function: &Function, body: &Body) -> Graph {
     let cfg = &body.cfg;
     let mut graph = Graph::default();
-    let title = function.name.as_deref().map_or_else(|| "entry".to_owned(), names::display);
+    let title = image.title(function).unwrap_or_else(|| "entry".to_owned());
     let entry = graph.add(Node::new(title, Form::Start));
 
     let home = innermost(cfg.blocks.len(), &body.loops);
@@ -187,8 +187,8 @@ fn graph(image: &Image, function: &Function, body: &Body) -> Graph {
         Flow::LastCall(target) => Some(target),
         _ => None,
     }) {
-        let name = target.and_then(|at| image.name_at(at));
-        let panic = graph.panic(name.map_or_else(|| "panic".to_owned(), names::display));
+        let name = target.and_then(|at| image.label(at));
+        let panic = graph.panic(name.unwrap_or_else(|| "panic".to_owned()));
         graph.edge(entry, panic);
     }
 
@@ -234,7 +234,7 @@ fn parts(image: &Image, body: &Body) -> Vec<Option<Part>> {
     let checks: BTreeMap<u64, &Check> =
         body.shapes.iter().chain([&body.outside]).flat_map(|s| &s.checks).map(|c| (c.address, c)).collect();
     let headers: BTreeSet<usize> = body.loops.iter().map(|one| one.header).collect();
-    let name = |target: Option<u64>| target.and_then(|at| image.name_at(at)).map(names::display);
+    let name = |target: Option<u64>| target.and_then(|at| image.label(at));
     let tail = |target| match name(target) {
         Some(name) => format!("tail call {name}"),
         None => "tail call".to_owned(),

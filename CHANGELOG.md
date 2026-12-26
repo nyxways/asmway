@@ -8,6 +8,12 @@ All notable changes to this project are written here. The format follows [Keep a
 
 - `find`, `def`, `refs` and `calls`, which go from a name or an address to where it is defined, called, read and written, over several files at once, as text or JSON, and as a flowchart for `calls`.
 - `calls.txt` in the folder of `export`.
+- `name`, which gives functions, data, loops, instructions and stack slots a name and a note that the other commands show.
+- `show`, `why` and `cache` take the address of a function that has no name.
+
+### Changed
+
+- `show` and `why` name the variables that only the debug information names.
 
 ## [0.1.0] - 2026-12-26
 

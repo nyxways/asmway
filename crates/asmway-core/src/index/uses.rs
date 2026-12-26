@@ -206,7 +206,7 @@ fn outside(index: &mut Index<'_>, named: &mut Named, raw: &str) -> usize {
         return known;
     }
     let name = names::display(plain);
-    index.add(named, Symbol { kind: Kind::Outside, raw: Some(plain.to_owned()), name, at: Vec::new() })
+    index.add(named, Symbol { kind: Kind::Outside, raw: Some(plain.to_owned()), name, plain: None, at: Vec::new() })
 }
 
 /// The copies of inlined functions, from the debug information. One for each place of the source that calls them.
@@ -228,7 +228,10 @@ fn inlined(index: &mut Index<'_>, named: &mut Named, file: usize, source: Source
             let to = known.unwrap_or_else(|| {
                 let name = names::display(raw);
                 named.first(raw).or_else(|| named.shown.get(&name).copied()).unwrap_or_else(|| {
-                    index.add(named, Symbol { kind: Kind::Inlined, raw: Some(raw.clone()), name, at: Vec::new() })
+                    index.add(
+                        named,
+                        Symbol { kind: Kind::Inlined, raw: Some(raw.clone()), name, plain: None, at: Vec::new() },
+                    )
                 })
             });
             if let Some(symbol) = symbols.get_mut(function) {

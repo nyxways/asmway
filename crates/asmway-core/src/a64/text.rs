@@ -243,7 +243,7 @@ fn name_of(image: &Image, function: &Function, labels: &BTreeMap<u64, String>, a
     if offset > 0 && offset < function.size {
         return None;
     }
-    image.name_at(address).map(display)
+    image.label(address)
 }
 
 /// `code` or `data`, after the segment that the address is in.

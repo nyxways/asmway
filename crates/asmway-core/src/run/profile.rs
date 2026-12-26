@@ -154,11 +154,11 @@ pub(super) fn listing(
     let mut names = BTreeSet::new();
     for (index, hits) in functions.into_iter().take(limit) {
         let function = index.and_then(|i| image.functions.get(i));
-        let name = function.map_or_else(|| NO_FUNCTION.to_owned(), shown);
+        let name = function.map_or_else(|| NO_FUNCTION.to_owned(), |function| shown(image, function));
         let _ = writeln!(out, "{}  {name}", columns.function(hits.count, &name));
         columns.notes(out, &name, false);
         if let Some(function) = function {
-            loops(out, &diff::body(image, function), &hits.at, total, columns);
+            loops(out, image, &diff::body(image, function), &hits.at, total, columns);
         }
         names.insert(name);
     }
@@ -215,8 +215,9 @@ pub(super) fn function_of(image: &Image, address: u64) -> Option<usize> {
     (offset < segment.bytes.len()).then_some(index)
 }
 
-fn shown(function: &Function) -> String {
-    function.name.as_deref().map_or_else(|| format!("{:#x}", function.address), names::display)
+/// Also the name of its time in `Times`.
+pub(super) fn shown(image: &Image, function: &Function) -> String {
+    image.title(function).unwrap_or_else(|| format!("{:#x}", function.address))
 }
 
 pub(super) fn percent(count: u128, total: u128) -> String {
@@ -226,7 +227,7 @@ pub(super) fn percent(count: u128, total: u128) -> String {
 }
 
 /// The loops that hold 1 % of all samples or more, those of inner loops included. The share shown is the loop's own.
-fn loops(out: &mut String, body: &Body, at: &[(u64, u64)], total: u128, columns: &dyn Columns) {
+fn loops(out: &mut String, image: &Image, body: &Body, at: &[(u64, u64)], total: u128, columns: &dyn Columns) {
     let cfg = &body.cfg;
     // Larger loops first, so that the innermost one is written last.
     let mut by_size: Vec<_> = body.loops.iter().enumerate().collect();
@@ -283,8 +284,9 @@ fn loops(out: &mut String, body: &Body, at: &[(u64, u64)], total: u128, columns:
     for (header, depth, own, shape) in rows {
         let words = describe::shape(shape);
         let colon = if words.is_empty() { "" } else { ": " };
+        let note = image.given.places.get(&header).map(|label| format!("  ; {}", label.text())).unwrap_or_default();
         let indent = depth.saturating_add(1).saturating_mul(2);
-        let _ = writeln!(out, "{:indent$}{}  loop at {header:#x}{colon}{words}", "", columns.part(own));
+        let _ = writeln!(out, "{:indent$}{}  loop at {header:#x}{colon}{words}{note}", "", columns.part(own));
     }
 }
 

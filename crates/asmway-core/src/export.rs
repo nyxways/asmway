@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{Body, Function, Image, Lines};
 use crate::reasons::{is_users, normal};
-use crate::{describe, diff, names, show};
+use crate::{describe, diff, show};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextFile {
@@ -265,16 +265,18 @@ fn entries(image: &Image) -> Vec<Entry<'_>> {
     let mut taken: BTreeMap<String, u32> = BTreeMap::new();
     for function in &image.functions {
         let raw = function.name.as_deref().filter(|n| !n.is_empty());
+        let name = image.title(function).filter(|n| !n.is_empty());
         let offset = format!("{:#x}", function.address.wrapping_sub(image.base));
-        let title = raw.map_or_else(|| offset.clone(), names::display);
-        let (folders, stem) = if raw.is_some() { layout(&title) } else { (Vec::new(), offset.clone()) };
+        let named = name.is_some();
+        let title = name.unwrap_or_else(|| offset.clone());
+        let (folders, stem) = if named { layout(&title) } else { (Vec::new(), offset.clone()) };
         let tag = format!("{:08x}", fnv1a(raw.unwrap_or(&offset)));
         let (plain, mut cut) = join(&folders, &stem, None);
         // The names of the indexes are not for functions; a tag tells them apart, as for a name that was cut.
         cut |= stem.eq_ignore_ascii_case("index") || stem.eq_ignore_ascii_case("index~no-crate");
         let count = taken.entry(plain.to_lowercase()).or_default();
         *count = count.saturating_add(1);
-        drafts.push(Draft { function, named: raw.is_some(), title, folders, stem, tag, plain, cut });
+        drafts.push(Draft { function, named, title, folders, stem, tag, plain, cut });
     }
 
     let mut used = BTreeSet::new();

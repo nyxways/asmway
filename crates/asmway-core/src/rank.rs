@@ -70,6 +70,7 @@ mod tests {
 
     fn diff(name: &str, findings: Vec<Finding>) -> FunctionDiff {
         FunctionDiff {
+            given: None,
             pair: FunctionPair { old: Some(0), new: Some(0), by: PairedBy::Name },
             old_name: Some(name.into()),
             new_name: Some(name.into()),

@@ -5,7 +5,7 @@ use std::fs;
 use asmway_core::index::{self, Index, Limits, Source};
 
 use crate::args::{Args, parse};
-use crate::files::{Build, read};
+use crate::files::{Build, read, with_legend};
 
 /// Lines that are shown without `--all`.
 const SHOWN: usize = 100;
@@ -49,6 +49,11 @@ impl Asked {
         )
     }
 
+    /// The answer with what the user gave the places in it.
+    fn legend(&self, text: String) -> String {
+        with_legend(text, &self.builds)
+    }
+
     fn limit(&self) -> Option<usize> {
         (!self.args.has("--all")).then_some(SHOWN)
     }
@@ -82,7 +87,7 @@ pub(crate) fn find(args: &[String]) -> Result<String, String> {
     if found.is_empty() {
         return Err(format!("nothing has {} in its name", asked.name));
     }
-    Ok(index::definitions(&index, &found, asked.limit()))
+    Ok(asked.legend(index::definitions(&index, &found, asked.limit())))
 }
 
 pub(crate) fn def(args: &[String]) -> Result<String, String> {
@@ -95,7 +100,7 @@ pub(crate) fn def(args: &[String]) -> Result<String, String> {
     if asked.args.has("--json") {
         return Ok(index::definitions_json(&index, &symbols));
     }
-    Ok(index::definitions(&index, &symbols, None))
+    Ok(asked.legend(index::definitions(&index, &symbols, None)))
 }
 
 pub(crate) fn refs(args: &[String]) -> Result<String, String> {
@@ -105,7 +110,7 @@ pub(crate) fn refs(args: &[String]) -> Result<String, String> {
     if asked.args.has("--json") {
         return Ok(index::references_json(&index, &sought));
     }
-    Ok(index::references(&index, &sought, asked.limit()))
+    Ok(asked.legend(index::references(&index, &sought, asked.limit())))
 }
 
 pub(crate) fn calls(args: &[String]) -> Result<String, String> {
@@ -128,14 +133,14 @@ pub(crate) fn calls(args: &[String]) -> Result<String, String> {
         let path = index.path(&symbols, &index.seek(&renamed(&asked.builds, to))?.symbols);
         return Ok(match () {
             () if json => index::path_json(&index, &path),
-            () if chart && !path.steps.is_empty() => index::path_chart(&index, &path),
-            () => index::path(&index, &path),
+            () if chart && !path.steps.is_empty() => asked.legend(index::path_chart(&index, &path)),
+            () => asked.legend(index::path(&index, &path)),
         });
     }
     let trees = index.trees(&symbols, Limits { up, down, rows: ROWS });
     Ok(match () {
         () if json => index::tree_json(&index, &trees),
-        () if chart => index::tree_chart(&index, &trees),
-        () => index::tree(&index, &trees),
+        () if chart => asked.legend(index::tree_chart(&index, &trees)),
+        () => asked.legend(index::tree(&index, &trees)),
     })
 }

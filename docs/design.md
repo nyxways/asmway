@@ -81,6 +81,24 @@ The two builds run in turn, 15 times each unless `--runs` says otherwise, so tha
 - Compared with `llvm-objdump` on asmway itself, the calls of the 100 most called functions were 25,125; 36 were missing, in functions that no table of the file names, and none was wrong.
 - In WebAssembly only calls are followed: an address there is a number like any other.
 
+## Names and notes of the user
+
+`name` writes them to `app.notes` beside `app.exe` (`given.rs`). `app.names` is another file: a compiler writes that one again with every build.
+
+```text
+app::parse_header  read_header  called once for each file
+
+build e5bde701a6b563bd
+0x140001320  hash_block  FNV over one block
+app::parse_header@50  rest_loop
+app::parse_header[rsp+0x28]  -  the length
+```
+
+- A line is a place, a name and a note, with two spaces or more between them, and `-` for no name.
+- A place that is a whole name is true for every build that has it. An address, an offset or a stack slot is something else in the next build, so it stands under the id of its build, a hash of the code, and is left out for any other, which is said on standard error.
+- The analysis and the pairs of `diff` go by the names of the file; the given ones are only put in the text at the end. So calling a function `panic` does not make it one. A profile that `--save` writes has the names of the file too.
+- Under a text stands which of its names come from the user, with their places. The JSON of the index has the given name as `name`, and the one of the file as `symbol`.
+
 ## How a function is shown
 
 | View | What it gives |

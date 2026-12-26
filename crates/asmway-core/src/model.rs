@@ -26,6 +26,8 @@ pub struct Image {
     /// Where the loader or the linker puts an address: in data a whole one of 8 bytes, in code a part of an instruction.
     /// Sorted.
     pub pointers: Vec<u64>,
+    /// What the user calls places of it.
+    pub given: crate::given::Given,
     /// What only a WebAssembly module has.
     pub wasm: Option<Wasm>,
 }
@@ -574,6 +576,8 @@ pub struct FunctionDiff {
     /// Raw names.
     pub old_name: Option<String>,
     pub new_name: Option<String>,
+    /// What the user calls it.
+    pub given: Option<String>,
     /// Empty when nothing worth saying changed. A function of one side only has none.
     pub findings: Vec<Finding>,
     /// One for each finding, or none at all when no evidence was given.

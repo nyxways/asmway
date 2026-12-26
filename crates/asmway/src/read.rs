@@ -7,11 +7,11 @@ use std::thread;
 use asmway_core::index::{self, Index, Source};
 use asmway_core::model::{Evidence, Image};
 use asmway_core::show::Detail;
-use asmway_core::{chart, diff as stages, export as tree, names, rank, reasons, remarks, report, show as view};
+use asmway_core::{chart, diff as stages, export as tree, given, names, rank, reasons, remarks, report, show as view};
 
 use crate::Answer;
 use crate::args::parse;
-use crate::files::{Build, function, open};
+use crate::files::{Build, function, open, with_legend};
 
 /// Functions with findings that are shown without `--all`.
 const SHOWN: usize = 20;
@@ -24,25 +24,31 @@ pub(crate) fn diff(args: &[String]) -> Result<Answer, String> {
         let new = open(new);
         (old.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)), new)
     });
-    let (old, new) = (old?, new?);
+    let (mut old, mut new) = (old?, new?);
     let mut diffs = stages::diff((&old.image, &old.lines), (&new.image, &new.lines));
+    let named_by_user = |image: &Image, at: Option<usize>| image.functions.get(at?).and_then(|f| image.title(f));
     if let Some(text) = args.value("--function") {
         let named = |name: &Option<String>| name.as_ref().is_some_and(|n| names::display(n).contains(text));
-        diffs.retain(|d| named(&d.old_name) || named(&d.new_name));
+        diffs.retain(|d| {
+            let (old, new) = (named_by_user(&old.image, d.pair.old), named_by_user(&new.image, d.pair.new));
+            [&d.old_name, &d.new_name, &old, &new].into_iter().any(named)
+        });
         if diffs.is_empty() {
             return Err(format!("no function has {text} in its name"));
         }
     }
-    let evidence = |build: Build, option| -> Result<(Image, Evidence), String> {
+    let evidence = |build: &mut Build, option| -> Result<Evidence, String> {
         let remarks = match args.value(option) {
             Some(path) => remarks::parse(&text_of(path)?),
             None => Vec::new(),
         };
-        Ok((build.image, Evidence { lines: build.lines, remarks }))
+        Ok(Evidence { lines: std::mem::take(&mut build.lines), remarks })
     };
-    let (old, new) = (evidence(old, "--old-remarks")?, evidence(new, "--new-remarks")?);
-    reasons::attach(&mut diffs, (&old.0, &old.1), (&new.0, &new.1));
+    let evidence = (evidence(&mut old, "--old-remarks")?, evidence(&mut new, "--new-remarks")?);
+    reasons::attach(&mut diffs, (&old.image, &evidence.0), (&new.image, &evidence.1));
     rank::sort(&mut diffs);
+    // Last, because the pairs and the order go by the names of the files.
+    given::label_diffs(&mut diffs, &old.image, &new.image);
     let code = if diffs.iter().any(|d| !d.findings.is_empty()) {
         1
     } else if report::unknown_mostly(&diffs) {
@@ -53,7 +59,7 @@ pub(crate) fn diff(args: &[String]) -> Result<Answer, String> {
     let text = if args.has("--json") {
         report::json(&diffs) + "\n"
     } else {
-        report::text(&diffs, (!args.has("--all")).then_some(SHOWN))
+        with_legend(report::text(&diffs, (!args.has("--all")).then_some(SHOWN)), [&old, &new])
     };
     Ok(Answer { text, code })
 }
@@ -75,12 +81,13 @@ pub(crate) fn show(args: &[String]) -> Result<String, String> {
     let build = open(file)?;
     let function = function(&build, name)?;
     let Build { image, lines, .. } = &build;
-    let body = stages::body(image, function);
+    let mut body = stages::body(image, function);
+    image.label_body(&mut body);
     if args.has("--chart") {
-        return Ok(chart::chart(image, function, &body));
+        return Ok(with_legend(chart::chart(image, function, &body), [&build]));
     }
     let detail = if args.has("--full") { Detail::Full } else { Detail::Outline };
-    Ok(view::show(image, function, &body, lines, detail))
+    Ok(with_legend(view::show(image, function, &body, lines, detail), [&build]))
 }
 
 pub(crate) fn why(args: &[String]) -> Result<String, String> {
@@ -93,8 +100,10 @@ pub(crate) fn why(args: &[String]) -> Result<String, String> {
     let build = open(file)?;
     let function = function(&build, name)?;
     let Build { image, lines, .. } = &build;
-    let body = stages::body(image, function);
+    let mut body = stages::body(image, function);
+    image.label_body(&mut body);
     view::why(image, function, &body, lines, function.address.wrapping_add(offset))
+        .map(|text| with_legend(text, [&build]))
         .ok_or_else(|| format!("no instruction starts at @{offset:x}"))
 }
 
@@ -108,13 +117,15 @@ pub(crate) fn export(args: &[String]) -> Result<String, String> {
     if fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_some()) {
         return Err(format!("{folder}: is not empty"));
     }
-    let Build { image, lines, .. } = open(file)?;
-    let mut files = tree::export(&image, &lines);
-    let text = index::calls(&Index::new(vec![Source { name: file, image: &image, lines: &lines }]));
+    let build = open(file)?;
+    let Build { image, lines, .. } = &build;
+    let mut files = tree::export(image, lines);
+    let text = index::calls(&Index::new(vec![Source { name: file, image, lines }]));
     files.push(tree::TextFile { path: "calls.txt".to_owned(), text });
-    for file in &files {
+    for file in files {
         let path = root.join(&file.path);
-        let written = path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(&path, &file.text));
+        let text = with_legend(file.text, [&build]);
+        let written = path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(&path, text));
         written.map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(format!("{}\n", root.join("index.md").display()))

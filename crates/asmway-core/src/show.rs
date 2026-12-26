@@ -3,6 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::given::Label;
 use crate::model::{Body, Check, CheckKind, Class, Flow, Function, Image, Insn, Lines, Mem, Reg, Shape};
 use crate::structure::{self, Node};
 use crate::values::{self, Carried, Holder, LoopValues, Turn};
@@ -50,6 +51,7 @@ pub fn why(image: &Image, function: &Function, body: &Body, lines: &Lines, addre
     }
     let mut out = vec![first];
     printer.origins_of(at, 1, &mut BTreeSet::new(), &mut out);
+    printer.name_slots(&mut out);
     Some(joined(&out))
 }
 
@@ -127,7 +129,7 @@ impl<'a> Printer<'a> {
 
     fn print(mut self, nodes: &[Node], values: &[LoopValues]) -> String {
         self.label(nodes);
-        let name = self.function.name.as_deref().map_or_else(|| "function".to_owned(), names::display);
+        let name = self.image.title(self.function).unwrap_or_else(|| "function".to_owned());
         let mut head = format!("{name}  {}", count(self.body.cfg.insns.len(), "instruction"));
         if !self.body.loops.is_empty() {
             head.push_str(", ");
@@ -200,7 +202,14 @@ impl<'a> Printer<'a> {
                 },
             }
         }
-        if self.detail == Detail::Outline { joined(&folded(self.out)) } else { joined(&self.out) }
+        let notes = self.other_notes();
+        let mut out = std::mem::take(&mut self.out);
+        self.name_slots(&mut out);
+        if self.detail == Detail::Outline {
+            out = folded(out);
+        }
+        out.splice(1..1, notes);
+        joined(&out)
     }
 
     /// Takes away what an `if` does not need: an empty arm, or all of it.
@@ -270,7 +279,60 @@ impl<'a> Printer<'a> {
     }
 
     fn with_offset(&self, line: String, address: u64) -> String {
-        format!("{line:<OFFSET_COLUMN$} @{:x}", address.wrapping_sub(self.function.address))
+        let note = self.note(address).map(|note| format!("  ; {note}")).unwrap_or_default();
+        format!("{line:<OFFSET_COLUMN$} @{:x}{note}", address.wrapping_sub(self.function.address))
+    }
+
+    /// What the user said about a place inside the function.
+    fn note(&self, address: u64) -> Option<String> {
+        (address != self.function.address).then(|| self.image.given.places.get(&address))?.map(Label::text)
+    }
+
+    /// The same for a line of the outline, which has no offset.
+    fn noted(&self, mut line: String, address: Option<u64>) -> String {
+        if self.detail == Detail::Outline
+            && let Some(note) = address.and_then(|address| self.note(address))
+        {
+            line.push_str("  ; ");
+            line.push_str(&note);
+        }
+        line
+    }
+
+    /// The slots of the stack frame that the user named or noted.
+    fn slots(&self) -> impl Iterator<Item = (&'a str, &'a Label)> {
+        let slots = self.image.given.slots.iter().filter(|((function, _), _)| *function == self.function.address);
+        slots.map(|((_, slot), label)| (slot.as_str(), label))
+    }
+
+    /// Puts the names of the slots beside their operands.
+    fn name_slots(&self, lines: &mut [String]) {
+        for (slot, name) in self.slots().filter_map(|(slot, label)| Some((slot, label.name.as_ref()?))) {
+            let named = format!("{}={name}]", slot.trim_end_matches(']'));
+            for line in lines.iter_mut().filter(|line| line.contains(slot)) {
+                let longer = line.matches(slot).count() * (named.len() - slot.len());
+                *line = line.replace(slot, &named);
+                // The offsets stay in their column.
+                for _ in 0..longer {
+                    let Some(at) = line.rfind("   @") else { break };
+                    line.remove(at);
+                }
+            }
+        }
+    }
+
+    /// What the user said that no line says yet.
+    fn other_notes(&self) -> Vec<String> {
+        let (start, size) = (self.function.address, self.function.size);
+        let places = self.image.given.places.iter().filter(|(at, _)| **at > start && **at - start < size);
+        let places = places.map(|(at, label)| (format!("@{:x}", at - start), label.text()));
+        let places = places.filter(|(_, text)| {
+            let end = format!("; {text}");
+            !self.out.iter().any(|line| line.ends_with(&end))
+        });
+        let slots = self.slots().filter(|(_, label)| label.note.is_some());
+        let slots = slots.map(|(slot, label)| (slot.to_owned(), label.text()));
+        places.chain(slots).map(|(place, text)| indented(1, &format!("{place}  {text}"))).collect()
     }
 
     /// A line of the structure, with the offset of its instruction in full detail.
@@ -370,6 +432,7 @@ impl<'a> Printer<'a> {
                 Flow::LastCall(target) if !full => format!("call: {} (does not return)", self.callee(target)),
                 _ => said.unwrap_or_else(|| self.text(insn)),
             };
+            let line = self.noted(line, Some(insn.address));
             self.push_at(depth, &line, Some(insn.address));
             if matches!(insn.flow, Flow::TailCall(_)) {
                 self.tail = Some((self.out.len(), depth));
@@ -379,9 +442,7 @@ impl<'a> Printer<'a> {
 
     fn callee(&self, target: Option<u64>) -> String {
         match target {
-            Some(address) => {
-                self.image.name_at(address).map_or_else(|| "a function without a name".to_owned(), names::display)
-            }
+            Some(address) => self.image.label(address).unwrap_or_else(|| "a function without a name".to_owned()),
             None => "through a register or memory".to_owned(),
         }
     }
@@ -472,6 +533,7 @@ impl<'a> Printer<'a> {
             }
         }
         self.current = from;
+        let line = self.noted(line, address);
         self.push_at(depth, &line, address);
         if let Some(values) = values {
             let groups = grouped(values.carried.iter().map(|one| self.carried(one, index)).collect());
@@ -538,8 +600,7 @@ impl<'a> Printer<'a> {
         // Without a base, a large displacement that something is at is an address, as in the text of an instruction.
         if mem.base.is_none() && mem.disp >= 0x1000 {
             let address = mem.disp.cast_unsigned();
-            let at = (self.image.name_at(address).map(names::display))
-                .or_else(|| self.image.read(address, 1).map(|_| "data".to_owned()));
+            let at = (self.image.label(address)).or_else(|| self.image.read(address, 1).map(|_| "data".to_owned()));
             if let Some(at) = at {
                 parts.push(at);
                 return (parts.join("+"), None);

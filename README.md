@@ -86,6 +86,18 @@ write +0x18  app::read_token+0x19    src/token.rs:5
 
 A name can be an address such as `0x140001320`, or have an offset: `token_count+0x18`. A call through a pointer has no known target, so `refs` says how many there are when one of them may be to the function.
 
+What you find out can stay with the build. Give a place a name, a note or both, and the other commands show it:
+
+```sh
+asmway name app.exe 0x140001320 hash_block --note "FNV over one block"
+asmway name app.exe token_count+0x8 token_count.used
+asmway name app.exe parse_header@50 rest_loop
+asmway name app.exe "parse_header[rsp+0x28]" length
+asmway name app.exe
+```
+
+The last one lists them, and `--remove` takes one away. They are in `app.notes` beside `app.exe`, a text file that you can edit; whatever empties the folder of the build deletes it too. After another build, the names of functions and variables stay, and those of addresses and offsets are left out.
+
 An index and a file for each function, with its outline and assembly, and `calls.txt` with every call, into a folder that is new or empty. With debug information, a function with no line in your own source is only counted:
 
 ```sh

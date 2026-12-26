@@ -3,6 +3,7 @@
 mod args;
 mod compile;
 mod files;
+mod note;
 mod read;
 mod refer;
 mod watch;
@@ -19,6 +20,7 @@ usage:
   asmway def <file>... <name> [--json]
   asmway refs <file>... <name> [--all] [--json]
   asmway calls <file>... <function> [--up <steps>] [--down <steps>] [--to <function>] [--chart | --json]
+  asmway name <file> [<place> [<name>] [--note <text>] [--remove]]
   asmway export <file> <folder>
   asmway passes <symbol> [--save <file>] [--old <file>] -- <compile command>
   asmway profile <program> [--runs <number>] [--save <file>] [--counters] [--cores <list>] [-- <arguments>]
@@ -56,6 +58,7 @@ fn main() -> ExitCode {
         "def" => refer::def(rest).map(Answer::from),
         "refs" => refer::refs(rest).map(Answer::from),
         "calls" => refer::calls(rest).map(Answer::from),
+        "name" => note::name(rest).map(Answer::from),
         "export" => read::export(rest).map(Answer::from),
         "passes" => compile::passes(rest).map(Answer::from),
         "profile" => watch::profile(rest),

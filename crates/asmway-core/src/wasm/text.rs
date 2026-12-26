@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use wasmparser::{BinaryReader, MemArg, Operator, OperatorsReader};
 
 use crate::model::{Flow, Function, Image, Insn};
-use crate::names::display;
 use crate::values::Holder;
 
 /// Below this, a constant is taken to be a number, also where data starts at 0.
@@ -137,7 +136,7 @@ pub(super) fn literal(image: &Image, operator: &Operator) -> Option<String> {
 pub(super) fn function_name(image: &Image, index: u32) -> Option<String> {
     let index = usize::try_from(index).ok()?;
     let &(_, address) = image.wasm.as_ref()?.functions.get(index)?;
-    image.name_at(address).map(display)
+    image.label(address)
 }
 
 /// See `isa::text`.

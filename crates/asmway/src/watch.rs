@@ -8,7 +8,8 @@ use std::thread;
 use std::time::Duration;
 
 use asmway_core::diff;
-use asmway_core::model::Arch;
+use asmway_core::given::Given;
+use asmway_core::model::{Arch, Image};
 use asmway_core::run::cache::{Caches, Level};
 use asmway_core::run::calls::{Paths, times};
 use asmway_core::run::counters::{Counted, Event};
@@ -21,7 +22,7 @@ use asmway_watch::{CacheLevel, Module, Program, Seen, Stopped, WatchError};
 
 use crate::Answer;
 use crate::args::{Args, parse};
-use crate::files::{Build, function, open};
+use crate::files::{Build, function, open, with_legend};
 
 const INTERVAL: Duration = Duration::from_millis(1);
 const FUNCTIONS: usize = 20;
@@ -181,7 +182,10 @@ pub(crate) fn profile(args: &[String]) -> Result<Answer, String> {
     if args.has("--counters") && runs > 1 {
         return Err("--counters goes with one run".to_owned());
     }
-    let Build { image, lines, .. } = open(path)?;
+    let build = open(path)?;
+    let Build { image, lines, .. } = &build;
+    // Two saved profiles are compared by the names of the file, which both have.
+    let plain = Image { given: Given::default(), ..image.clone() };
     let program = program(path, &args)?;
     let own = own_name(path);
     let (mut samples, mut each, mut time, mut counted) = (Samples::default(), Vec::new(), Duration::ZERO, None);
@@ -199,14 +203,14 @@ pub(crate) fn profile(args: &[String]) -> Result<Answer, String> {
             (watched.map_err(|e| explain(&e))?, paths)
         };
         samples.add(&placed(&run.hits, &run.modules, &own, image.base));
-        each.push((times(&image, &lines, &paths), run.time));
+        each.push((times(&plain, lines, &paths), run.time));
         all.merge(&paths);
         time += run.time;
     }
     if let Some(file) = args.value("--save") {
         fs::write(file, Saved::new(&each).json()).map_err(|e| format!("{file}: {e}"))?;
     }
-    let mut out = places::text(&image, &samples, &times(&image, &lines, &all), time, FUNCTIONS);
+    let mut out = places::text(image, &samples, &times(image, lines, &all), time, FUNCTIONS);
     match counted {
         None => {}
         Some((Err(error), _)) => out.push_str(&counters_left_out(&error)),
@@ -225,10 +229,10 @@ pub(crate) fn profile(args: &[String]) -> Result<Answer, String> {
                 })
                 .collect();
             out.push('\n');
-            out.push_str(&events::text(&image, &counted, counts.share, FUNCTIONS));
+            out.push_str(&events::text(image, &counted, counts.share, FUNCTIONS));
         }
     }
-    Ok(out.into())
+    Ok(with_legend(out, [&build]).into())
 }
 
 pub(crate) fn cycles(args: &[String]) -> Result<String, String> {
@@ -290,11 +294,13 @@ pub(crate) fn cache(args: &[String]) -> Result<String, String> {
         .iter()
         .map(|s| Moment { address: s.address.wrapping_sub(run.base).wrapping_add(image.base), registers: s.registers })
         .collect();
-    let body = diff::body(image, function);
+    let mut body = diff::body(image, function);
+    image.label_body(&mut body);
     let model = model(&asmway_watch::caches().unwrap_or_default());
     let cut = if run.cut { format!("only the first {} instructions\n", run.steps.len()) } else { String::new() };
     let accesses = paths::accesses(&body, &moments);
-    Ok(cut + &paths::text(image, function, &body, &moments) + "\n" + &caches::text(&model, &body, &accesses))
+    let text = cut + &paths::text(image, function, &body, &moments) + "\n" + &caches::text(&model, &body, &accesses);
+    Ok(with_legend(text, [&build]))
 }
 
 #[cfg(test)]

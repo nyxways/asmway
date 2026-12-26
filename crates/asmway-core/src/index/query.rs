@@ -44,6 +44,14 @@ impl Index<'_> {
                 None => Err(format!("{text} is not in the file")),
             };
         }
+        // The given name of a place inside a variable or a function.
+        for (file, source) in self.files.iter().enumerate() {
+            let named = source.image.given.places.iter().find(|(_, label)| label.name.as_deref() == Some(text));
+            if let Some((symbol, offset)) = named.and_then(|(&address, _)| self.at(file, address)).filter(|at| at.1 > 0)
+            {
+                return Ok(Sought { symbols: vec![symbol], place: Some(Place::Offset(offset)) });
+            }
+        }
         let offset =
             [text.rsplit_once("+0x"), text.rsplit_once('@')].into_iter().flatten().find_map(|(name, digits)| {
                 let digits = digits.strip_prefix("0x").unwrap_or(digits);
@@ -61,9 +69,12 @@ impl Index<'_> {
     /// The symbols of the one name that is `text`, or else that ends in `::text`, or else that has it in it.
     fn named(&self, text: &str) -> Result<Vec<usize>, String> {
         let end = format!("::{text}");
-        let whole = |symbol: &Symbol| symbol.name == text || symbol.raw.as_deref() == Some(text);
-        let last = |symbol: &Symbol| symbol.name.ends_with(&end);
-        let part = |symbol: &Symbol| symbol.name.contains(text);
+        let any = |symbol: &Symbol, fits: &dyn Fn(&str) -> bool| {
+            fits(&symbol.name) || symbol.plain.as_deref().is_some_and(fits)
+        };
+        let whole = |symbol: &Symbol| any(symbol, &|name| name == text) || symbol.raw.as_deref() == Some(text);
+        let last = |symbol: &Symbol| any(symbol, &|name| name.ends_with(&end));
+        let part = |symbol: &Symbol| any(symbol, &|name| name.contains(text));
         let stages: [&dyn Fn(&Symbol) -> bool; 3] = [&whole, &last, &part];
         for fits in stages {
             let found: Vec<usize> = (0..).zip(&self.symbols).filter(|(_, s)| fits(s)).map(|(at, _)| at).collect();
@@ -91,7 +102,12 @@ impl Index<'_> {
         };
         let mut found: Vec<(&str, usize)> = (0..)
             .zip(&self.symbols)
-            .filter(|(_, symbol)| fits(&symbol.name) || symbol.raw.as_deref().is_some_and(&fits))
+            .filter(|(_, symbol)| {
+                [Some(&symbol.name), symbol.plain.as_ref(), symbol.raw.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|name| fits(name))
+            })
             .map(|(at, symbol)| (symbol.name.as_str(), at))
             .collect();
         found.sort_unstable();
