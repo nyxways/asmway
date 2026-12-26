@@ -9,13 +9,15 @@ use crate::model::{
     Basis, Change, CheckKind, Finding, FunctionDiff, PairedBy, Place, Reason, Remark, RemarkKind, Source,
 };
 use crate::names;
+use crate::run::shares::Profile;
 
 /// How many findings of one function are shown when there is a limit.
 const FINDINGS_SHOWN: usize = 12;
 
-/// For people. Functions without findings are left out. At most `limit` functions are shown, the first ones.
+/// For people. Functions without findings are left out. At most `limit` functions are shown, the first ones. With a
+/// profile of the old build, its first lines come first, and each finding has its share of the time.
 #[must_use]
-pub fn text(diffs: &[FunctionDiff], limit: Option<usize>) -> String {
+pub fn text(diffs: &[FunctionDiff], limit: Option<usize>, profile: Option<&Profile>) -> String {
     let mut out = String::new();
     let files = files(diffs);
     let changed = || diffs.iter().filter(|d| !d.findings.is_empty());
@@ -26,7 +28,9 @@ pub fn text(diffs: &[FunctionDiff], limit: Option<usize>) -> String {
         let groups = merged(diff);
         for group in groups.iter().take(most_findings) {
             let times = if group.count > 1 { format!(", {} times", group.count) } else { String::new() };
-            let _ = writeln!(out, "  {}{times}{}", group.text, places(&group.old_at, &group.new_at));
+            let share = profile.and_then(|p| p.of_finding(&group.old_at).map(|n| p.percent_of(n)));
+            let text = share.map_or_else(|| group.text.clone(), |share| format!("{share}  {}", group.text));
+            let _ = writeln!(out, "  {text}{times}{}", places(&group.old_at, &group.new_at));
             if let Some(reason) = group.reason {
                 explain(&mut out, group.finding, reason, &files);
             }
@@ -61,7 +65,7 @@ pub fn text(diffs: &[FunctionDiff], limit: Option<usize>) -> String {
             counted(old, "function")
         );
     }
-    out
+    format!("{}{out}", profile.map(Profile::head).unwrap_or_default())
 }
 
 /// One finding without its addresses: `-` is gone, `+` is new, `~` is another amount.
@@ -275,6 +279,8 @@ fn alone(diffs: &[FunctionDiff], old: bool) -> impl Iterator<Item = &FunctionDif
 struct Document {
     /// Raised when a program that reads the document would have to change.
     format: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<ProfileRow>,
     functions: Vec<Changed>,
     only_old: Vec<String>,
     only_new: Vec<String>,
@@ -282,6 +288,15 @@ struct Document {
     /// How many functions without a name have no partner.
     unnamed_old: usize,
     unnamed_new: usize,
+}
+
+#[derive(Serialize)]
+struct ProfileRow {
+    samples: u64,
+    /// Whether there are enough samples for the shares to tell.
+    enough: bool,
+    /// Whether the profile was saved from the old build. Without it, no finding has a share.
+    same_build: bool,
 }
 
 #[derive(Serialize)]
@@ -308,6 +323,9 @@ struct Row {
     new_at: Vec<String>,
     basis: &'static str,
     text: String,
+    /// Of the time of the old build, from 0 to 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    share: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sources: Option<Sides<SourceRow>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -358,7 +376,7 @@ fn remark_row(remark: &Remark) -> RemarkRow {
     }
 }
 
-fn row(finding: &Finding, reason: Option<&Reason>) -> Row {
+fn row(finding: &Finding, reason: Option<&Reason>, profile: Option<&Profile>) -> Row {
     let (change, kind, callee) = match &finding.change {
         Change::Check(kind) => ("check", Some(check(*kind)), None),
         Change::Call(name) => ("call", None, Some(shown(name.as_ref()))),
@@ -396,6 +414,7 @@ fn row(finding: &Finding, reason: Option<&Reason>) -> Row {
             Basis::Inferred => "inferred",
         },
         text: line(finding),
+        share: profile.and_then(|p| p.of_finding(&finding.old_at).map(|n| p.fraction(n))),
         sources: reason.map(|r| Sides {
             old: r.old_source.iter().map(source_row).collect(),
             new: r.new_source.iter().map(source_row).collect(),
@@ -409,10 +428,15 @@ fn row(finding: &Finding, reason: Option<&Reason>) -> Row {
 
 /// One document for programs.
 #[must_use]
-pub fn json(diffs: &[FunctionDiff]) -> String {
+pub fn json(diffs: &[FunctionDiff], profile: Option<&Profile>) -> String {
     let names = |old: bool| only(diffs, old).map(|name| names::display(name)).collect();
     let document = Document {
         format: 1,
+        profile: profile.map(|p| ProfileRow {
+            samples: u64::try_from(p.total).unwrap_or(u64::MAX),
+            enough: p.enough(),
+            same_build: p.same_build,
+        }),
         functions: diffs
             .iter()
             .filter(|d| !d.findings.is_empty())
@@ -425,7 +449,7 @@ pub fn json(diffs: &[FunctionDiff]) -> String {
                     PairedBy::Code => "code",
                     PairedBy::Nothing => "nothing",
                 },
-                findings: d.findings.iter().enumerate().map(|(i, f)| row(f, d.reasons.get(i))).collect(),
+                findings: d.findings.iter().enumerate().map(|(i, f)| row(f, d.reasons.get(i), profile)).collect(),
             })
             .collect(),
         only_old: names(true),
@@ -487,7 +511,7 @@ mod tests {
         diffs.push(one(Some(2), None, None));
         assert!(unknown_mostly(&diffs));
         assert_eq!(
-            text(&diffs, None),
+            text(&diffs, None, None),
             "Compared only 1 function.\nNot compared, because they have no name: 2 functions of the old build, 0 of the new\n"
         );
     }
@@ -522,17 +546,17 @@ mod tests {
             },
         ];
         assert_eq!(
-            text(&diffs, None),
+            text(&diffs, None, None),
             "kernel\n  - 1 division in the main loop  old 0x10 and 1 more\n\nOnly in the old build: 1 function\n\
              Not compared, because they have no name: 0 functions of the old build, 1 of the new\n"
         );
-        let json: serde_json::Value = serde_json::from_str(&json(&diffs)).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&json(&diffs, None)).unwrap();
         assert_eq!(json["functions"][0]["findings"][0]["old_at"][1], "0x20");
         assert_eq!(json["only_old"][0], "gone");
         assert_eq!(json["unnamed_new"], 1);
         assert!(json["functions"][0]["findings"][0].get("sources").is_none());
         assert_eq!(json["compared"], 1);
-        assert_eq!(text(&[], None), "No findings in 0 functions.\n");
+        assert_eq!(text(&[], None, None), "No findings in 0 functions.\n");
     }
 
     fn diff(findings: Vec<Finding>, reasons: Vec<Reason>) -> FunctionDiff {
@@ -567,7 +591,7 @@ mod tests {
         let mut loops = finding(Change::Loops, Place::Main, 0, 1);
         loops.basis = Basis::Inferred;
         let diffs = [diff(vec![loops.clone(), loops.clone(), loops], vec![])];
-        assert_eq!(text(&diffs, None), "kernel\n  + 1 loop (inferred), 3 times  old 0x10 and 5 more\n\n");
+        assert_eq!(text(&diffs, None, None), "kernel\n  + 1 loop (inferred), 3 times  old 0x10 and 5 more\n\n");
     }
 
     #[test]
@@ -575,11 +599,11 @@ mod tests {
         let many = (1..=14).map(|n| finding(Change::Division, Place::Main, 0, n)).collect();
         let one = vec![finding(Change::Division, Place::Main, 1, 0)];
         let diffs = [diff(many, vec![]), diff(one, vec![])];
-        let short = text(&diffs, Some(1));
+        let short = text(&diffs, Some(1), None);
         assert!(short.ends_with("\n  and 2 more\n\n1 more function with findings; --all shows them\n"), "{short}");
         assert_eq!(short.lines().count(), 16);
-        assert_eq!(text(&diffs, Some(0)), "2 more functions with findings; --all shows them\n");
-        assert_eq!(text(&diffs, None).lines().count(), 19);
+        assert_eq!(text(&diffs, Some(0), None), "2 more functions with findings; --all shows them\n");
+        assert_eq!(text(&diffs, None, None).lines().count(), 19);
     }
 
     #[test]
@@ -592,12 +616,12 @@ mod tests {
         };
         let gone = diff(vec![finding(Change::Division, Place::Main, 1, 0)], vec![reason.clone()]);
         assert_eq!(
-            text(&[gone], None),
+            text(&[gone], None, None),
             "kernel\n  - 1 division in the main loop  old 0x10 and 1 more\n    before.rs:7 in kernel\n    \
              loop-vectorize: not vectorized\n\n"
         );
         let new = diff(vec![finding(Change::Division, Place::Main, 0, 1)], vec![reason]);
-        assert!(text(&[new], None).ends_with("    after.rs:9 in kernel\n    loop-vectorize: vectorized\n\n"));
+        assert!(text(&[new], None, None).ends_with("    after.rs:9 in kernel\n    loop-vectorize: vectorized\n\n"));
     }
 
     #[test]
@@ -609,16 +633,39 @@ mod tests {
             new_remarks: vec![remark("same\nthing")],
         };
         let diffs = [diff(vec![finding(Change::Division, Place::Main, 2, 1)], vec![reason])];
-        let out = text(&diffs, None);
+        let out = text(&diffs, None, None);
         assert!(
             out.ends_with("    old x/lib.rs:3\n    new y/lib.rs in f\n    loop-vectorize: same thing\n\n"),
             "{out}"
         );
-        let json: serde_json::Value = serde_json::from_str(&json(&diffs)).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&json(&diffs, None)).unwrap();
         let row = &json["functions"][0]["findings"][0];
         assert_eq!(json["format"], 1);
         assert_eq!(row["sources"]["old"][0]["line"], 3);
         assert_eq!(row["sources"]["new"][0]["function"], "f");
         assert_eq!(row["remarks"]["new"][0]["kind"], "missed");
+    }
+
+    #[test]
+    fn shares_of_the_old_build_lead_each_finding() {
+        use crate::run::profile::Samples;
+        use std::time::Duration;
+
+        let diffs = [diff(vec![finding(Change::Branch, Place::Main, 1, 0)], vec![])];
+        let samples = Samples { at: [(0x10, 30)].into(), elsewhere: [("a.dll".to_owned(), 70)].into() };
+        let mut profile = Profile::new(&samples, 0, Duration::from_secs(1), true);
+        profile.around = [(0x10, vec![(0x10, 0x14)])].into();
+        let expected = concat!(
+            "profile: 100 samples, 1,000 ms of processor time\nkernel\n",
+            "   30.0 %  - 1 branch in the main loop  old 0x10 and 1 more\n\n"
+        );
+        assert_eq!(text(&diffs, None, Some(&profile)), expected);
+        let row: serde_json::Value = serde_json::from_str(&json(&diffs, Some(&profile))).unwrap();
+        assert_eq!(row["profile"], serde_json::json!({ "samples": 100, "enough": true, "same_build": true }));
+        assert_eq!(row["functions"][0]["findings"][0]["share"], serde_json::json!(0.3));
+        let other = Profile::new(&samples, 0, Duration::from_secs(1), false);
+        let json: serde_json::Value = serde_json::from_str(&json(&diffs, Some(&other))).unwrap();
+        assert_eq!(json["profile"]["same_build"], serde_json::json!(false));
+        assert!(json["functions"][0]["findings"][0].get("share").is_none());
     }
 }

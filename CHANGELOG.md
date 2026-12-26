@@ -6,6 +6,7 @@ All notable changes to this project are written here. The format follows [Keep a
 
 ### Added
 
+- `--profile <file>` for `show` and `diff`, which puts the share of the time of a saved profile beside loops, branches and findings. `diff` then has the findings with the most time first.
 - `find`, `def`, `refs` and `calls`, which go from a name or an address to where it is defined, called, read and written, over several files at once, as text or JSON, and as a flowchart for `calls`.
 - `calls.txt` in the folder of `export`.
 - `name`, which gives functions, data, loops, instructions and stack slots a name and a note that the other commands show. `--from` carries them to a new build.
@@ -19,6 +20,7 @@ All notable changes to this project are written here. The format follows [Keep a
 
 ### Changed
 
+- A file of `profile --save` has the samples by address too. `--profile` does not take a file of an earlier version.
 - `asmway` alone shows what to start with, and an error says what to write instead, such as a name or a command that is close to a mistyped one.
 - `show` and `why` name the variables that only the debug information names.
 - Functions that no table of a PE file has are found by the calls and the pointers to them.

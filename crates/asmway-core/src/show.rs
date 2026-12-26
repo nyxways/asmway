@@ -7,6 +7,7 @@ use crate::fields::{Fields, beside};
 use crate::given::Label;
 use crate::model::{Arch, Body, Check, CheckKind, Class, Flow, Function, Image, Insn, Lines, Mem, Reg, Shape};
 use crate::reasons::{file_line, innermost_user, located, named_frames};
+use crate::run::shares::Profile;
 use crate::structure::{self, Node};
 use crate::values::{self, Carried, Holder, LoopValues, Turn};
 use crate::{describe, isa, names};
@@ -37,9 +38,25 @@ pub enum Detail {
 
 #[must_use]
 pub fn show(image: &Image, function: &Function, body: &Body, lines: &Lines, fields: &Fields, detail: Detail) -> String {
+    with_profile(image, function, body, lines, fields, detail, None)
+}
+
+/// `show`, with the share of the samples of a profile beside loops, branches and, in full detail, instructions.
+#[must_use]
+pub fn with_profile(
+    image: &Image,
+    function: &Function,
+    body: &Body,
+    lines: &Lines,
+    fields: &Fields,
+    detail: Detail,
+    profile: Option<&Profile>,
+) -> String {
     let nodes = structure::of(&body.cfg, &body.loops);
     let values = values::of_loops(&body.cfg, &body.loops);
-    Printer::new(image, function, body, lines, fields, detail).print(&nodes, &values)
+    let mut printer = Printer::new(image, function, body, lines, fields, detail);
+    printer.profile = profile;
+    printer.print(&nodes, &values)
 }
 
 /// Where the values come from that the instruction at `address` reads. `None`: no instruction starts there.
@@ -80,7 +97,7 @@ fn indented(depth: usize, text: &str) -> String {
 enum Task<'n> {
     Node(&'n Node, usize),
     Line(String),
-    Else(usize),
+    Else(usize, Option<String>),
     /// `silent`: how many instructions each arm has that the outline does not show.
     EndIf {
         depth: usize,
@@ -93,6 +110,8 @@ enum Task<'n> {
 struct OpenIf {
     head: usize,
     other: Option<usize>,
+    /// The shares of the time in its two arms.
+    shares: [Option<String>; 2],
 }
 
 struct Printer<'a> {
@@ -102,6 +121,8 @@ struct Printer<'a> {
     lines: &'a Lines,
     fields: &'a Fields,
     detail: Detail,
+    /// The samples that the shares are of.
+    profile: Option<&'a Profile>,
     /// Of the blocks that a `goto` goes to.
     labels: BTreeMap<usize, String>,
     /// The same by the address of the first instruction.
@@ -138,6 +159,7 @@ impl<'a> Printer<'a> {
             lines,
             fields,
             detail,
+            profile: None,
             labels: BTreeMap::new(),
             addresses: BTreeMap::new(),
             checks,
@@ -163,10 +185,10 @@ impl<'a> Printer<'a> {
         while let Some(task) = tasks.pop() {
             match task {
                 Task::Line(line) => self.out.push(line),
-                Task::Else(depth) => {
+                Task::Else(depth, share) => {
                     if let Some(one) = open.last_mut() {
                         one.other = Some(self.out.len());
-                        self.out.push(indented(depth, "else"));
+                        self.out.push(indented(depth, &with_share(share.as_deref(), "else")));
                     }
                 }
                 Task::EndIf { depth, negated, silent } => {
@@ -190,13 +212,15 @@ impl<'a> Printer<'a> {
                             self.push_at(depth, &format!("{word} if {no}"), offset);
                             tasks.extend(taken.iter().rev().map(|node| Task::Node(node, depth)));
                         } else {
-                            open.push(OpenIf { head: self.out.len(), other: None });
-                            self.push_at(depth, &format!("if {yes}"), offset);
+                            let shares = [self.share_of(taken), self.share_of(other)];
+                            let head = self.out.len();
+                            self.push_shared(depth, &format!("if {yes}"), offset, shares[0].as_deref());
                             let silent = [self.silent_insns(taken), self.silent_insns(other)];
                             tasks.push(Task::EndIf { depth, negated: no, silent });
                             tasks.extend(other.iter().rev().map(|node| Task::Node(node, depth + 1)));
-                            tasks.push(Task::Else(depth));
+                            tasks.push(Task::Else(depth, shares[1].clone()));
                             tasks.extend(taken.iter().rev().map(|node| Task::Node(node, depth + 1)));
+                            open.push(OpenIf { head, other: None, shares });
                         }
                     }
                     Node::Check { block } => self.check(*block, depth),
@@ -205,7 +229,8 @@ impl<'a> Printer<'a> {
                         self.push_at(depth, &format!("switch, {}", count(arms.len(), "arm")), offset);
                         for (number, arm) in arms.iter().enumerate().rev() {
                             tasks.extend(arm.iter().rev().map(|node| Task::Node(node, depth + 2)));
-                            tasks.push(Task::Line(indented(depth + 1, &format!("arm {}", number + 1))));
+                            let line = with_share(self.share_of(arm).as_deref(), &format!("arm {}", number + 1));
+                            tasks.push(Task::Line(indented(depth + 1, &line)));
                         }
                     }
                     Node::Leave => self.out.push(indented(depth, "leave")),
@@ -237,11 +262,14 @@ impl<'a> Printer<'a> {
         let Some(other) = one.other else { return };
         let then_empty = other == one.head + 1;
         let else_empty = self.out.len() == other + 1;
+        // The line then says what the other arm does.
+        let turned = format!("if {negated}");
+        let turned = with_share(one.shares[1].as_deref(), &turned);
         if else_empty && then_empty && self.detail == Detail::Outline && silent != [0, 0] {
             self.out.truncate(other);
             if let Some(head) = self.out.get_mut(one.head) {
                 *head = match silent {
-                    [0, other] => indented(depth, &format!("if {negated}: {}", count(other, "instruction"))),
+                    [0, other] => indented(depth, &format!("{turned}: {}", count(other, "instruction"))),
                     [taken, 0] => format!("{head}: {}", count(taken, "instruction")),
                     [taken, other] => format!("{head}: {}, else {other}", count(taken, "instruction")),
                 };
@@ -250,7 +278,7 @@ impl<'a> Printer<'a> {
             self.out.truncate(if then_empty { one.head } else { other });
         } else if then_empty {
             let offset = self.out.get(one.head).and_then(|line| line.rsplit_once(" @")).map(|(_, hex)| hex.to_owned());
-            let mut head = indented(depth, &format!("if {negated}"));
+            let mut head = indented(depth, &turned);
             if let Some(hex) = offset {
                 head = format!("{head:<OFFSET_COLUMN$} @{hex}");
             }
@@ -372,12 +400,59 @@ impl<'a> Printer<'a> {
 
     /// A line of the structure, with the offset of its instruction in full detail.
     fn push_at(&mut self, depth: usize, text: &str, address: Option<u64>) {
-        let line = indented(depth, text);
+        let share = address.and_then(|address| self.insn_share(address));
+        self.push_shared(depth, text, address, share.as_deref());
+    }
+
+    /// The same with the share of what is under the line.
+    fn push_shared(&mut self, depth: usize, text: &str, address: Option<u64>, share: Option<&str>) {
+        let line = indented(depth, &with_share(share, text));
         let line = match address {
             Some(address) if self.detail == Detail::Full => self.with_offset(line, address),
             _ => line,
         };
         self.out.push(line);
+    }
+
+    /// The share of the samples on the instruction at `address`, in full detail. `None` where there are none.
+    fn insn_share(&self, address: u64) -> Option<String> {
+        let profile = self.profile.filter(|_| self.detail == Detail::Full)?;
+        let at = self.body.cfg.insns.binary_search_by_key(&address, |insn| insn.address).ok()?;
+        let insn = self.body.cfg.insns.get(at)?;
+        profile.share(address, address.saturating_add(u64::from(insn.len)))
+    }
+
+    /// The share of the samples in the blocks of some nodes and of those under them.
+    fn share_of(&self, nodes: &[Node]) -> Option<String> {
+        let profile = self.profile?;
+        let mut blocks = BTreeSet::new();
+        let mut left: Vec<&Node> = nodes.iter().collect();
+        while let Some(node) = left.pop() {
+            match node {
+                Node::Block(block) | Node::Check { block } => {
+                    blocks.insert(*block);
+                }
+                Node::Loop { index, .. } => {
+                    blocks.extend(self.body.loops.get(*index).iter().flat_map(|one| &one.blocks))
+                }
+                Node::If { block, taken, other } => {
+                    blocks.insert(*block);
+                    left.extend(taken.iter().chain(other));
+                }
+                Node::Switch { block, arms } => {
+                    blocks.insert(*block);
+                    left.extend(arms.iter().flatten());
+                }
+                Node::Goto(_) | Node::Leave | Node::Again | Node::Return => {}
+            }
+        }
+        profile.share_of_blocks(&self.body.cfg, blocks)
+    }
+
+    /// The share of the samples in the loop at `index`, the loops in it included.
+    fn loop_share(&self, index: usize) -> Option<String> {
+        let profile = self.profile?;
+        profile.share_of_blocks(&self.body.cfg, self.body.loops.get(index)?.blocks.iter().copied())
     }
 
     /// The word for an arm that only goes somewhere else.
@@ -600,7 +675,8 @@ impl<'a> Printer<'a> {
         }
         self.current = from;
         let line = self.noted(line, address);
-        self.push_at(depth, &line, address);
+        let share = self.loop_share(index);
+        self.push_shared(depth, &line, address, share.as_deref());
         if let Some(values) = values {
             let groups = grouped(values.carried.iter().map(|one| self.carried(one, index)).collect());
             if groups.len() > 2 {
@@ -1000,6 +1076,14 @@ fn main_loop(body: &Body) -> Option<usize> {
     best.into_iter().max_by_key(|&(index, work)| (work, Reverse(index))).map(|(index, _)| index)
 }
 
+/// The text after its share, where it has one.
+fn with_share(share: Option<&str>, text: &str) -> String {
+    match share {
+        Some(share) => format!("{}  {text}", share.trim_start()),
+        None => text.to_owned(),
+    }
+}
+
 /// `file:line` of the outermost frame that is not in a library.
 fn source(lines: &Lines, address: u64) -> Option<String> {
     let frames = named_frames(lines, address);
@@ -1285,5 +1369,36 @@ mod tests {
         let (image, function) = (Image::default(), Function { address: 0, size: 0, name: None });
         let text = show(&image, &function, &Body::default(), &Lines::default(), &Fields::new(), Detail::Full);
         assert_eq!(text, "function  0 instructions\n");
+    }
+
+    #[test]
+    fn the_arms_of_a_branch_have_their_shares() {
+        use crate::run::profile::Samples;
+        use std::time::Duration;
+
+        let (image, function, body) = built(|a| {
+            let (mut other, mut end) = (a.create_label(), a.create_label());
+            a.test(rdi, rdi).unwrap();
+            a.je(other).unwrap();
+            a.mov(qword_ptr(rsi), rax).unwrap();
+            a.jmp(end).unwrap();
+            a.set_label(&mut other).unwrap();
+            a.mov(qword_ptr(rdx), rax).unwrap();
+            a.set_label(&mut end).unwrap();
+            a.ret().unwrap();
+        });
+        let [_, _, taken, _, other, ret] = body.cfg.insns.as_slice() else { panic!("other instructions") };
+        let samples = Samples {
+            at: [(taken.address, 7), (other.address, 2), (ret.address, 1)].into(),
+            elsewhere: BTreeMap::new(),
+        };
+        let profile = Profile::new(&samples, image.base, Duration::from_secs(1), true);
+        let (lines, fields) = (Lines::default(), Fields::new());
+        let shown = with_profile(&image, &function, &body, &lines, &fields, Detail::Outline, Some(&profile));
+        assert!(shown.contains(" 20.0 %  if ") && shown.contains(" 70.0 %  else"), "{shown}");
+        let full = with_profile(&image, &function, &body, &lines, &fields, Detail::Full, Some(&profile));
+        assert!(full.contains(" 20.0 %  if ") && full.contains(" 70.0 %  else"), "{full}");
+        assert!(full.contains(" 70.0 %  mov ") && !full.contains(" 0.0 %"), "{full}");
+        assert!(!show(&image, &function, &body, &lines, &fields, Detail::Outline).contains('%'));
     }
 }

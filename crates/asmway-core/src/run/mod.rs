@@ -7,6 +7,7 @@ pub mod cycles;
 mod frames;
 pub mod profile;
 pub mod saved;
+pub mod shares;
 pub mod stacks;
 pub mod trace;
 pub mod unwind;

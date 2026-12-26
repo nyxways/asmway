@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::run::calls::{Caller, Time, Times};
 use crate::run::cycles::{FEWEST_RUNS, grouped, median, range};
+use crate::run::profile::Samples;
 use crate::run::stacks::{Builder, Stacks};
 
 /// Raised when a program that reads the file would have to change.
@@ -26,6 +27,9 @@ const LIMIT: usize = 20;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Saved {
     format: u32,
+    /// The id of the build that was profiled. Missing in a file from before samples were kept by offset.
+    #[serde(default)]
+    build: Option<String>,
     runs: Vec<Run>,
     /// By name.
     functions: BTreeMap<String, Row>,
@@ -42,6 +46,12 @@ struct Run {
     samples: u64,
     /// Samples whose calls are known in part only.
     cut: u64,
+    /// Samples in the program, by offset from where it is loaded.
+    #[serde(default)]
+    at: BTreeMap<u64, u64>,
+    /// Samples in other modules, by the file name of the module.
+    #[serde(default)]
+    elsewhere: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,11 +74,12 @@ struct CallerRow {
 }
 
 impl Saved {
-    /// One item for each run.
+    /// One item for each run. The samples are kept by offset from `base`, where the program is loaded.
     #[must_use]
-    pub fn new(runs: &[(Times, Stacks, Duration)]) -> Self {
+    pub fn new(build: &str, base: u64, runs: &[(Times, Stacks, Duration, Samples)]) -> Self {
         let mut out = Self {
             format: FORMAT,
+            build: Some(build.to_owned()),
             runs: Vec::new(),
             functions: BTreeMap::new(),
             modules: BTreeMap::new(),
@@ -76,14 +87,16 @@ impl Saved {
         };
         let mut all = Builder::default();
         let mut callers = [BTreeMap::new(), BTreeMap::new()];
-        for (at, (times, stacks, time)) in runs.iter().enumerate() {
+        for (at, (times, stacks, time, hits)) in runs.iter().enumerate() {
             let time = u64::try_from(time.as_micros()).unwrap_or(u64::MAX);
             let of = |count: u64| {
                 let part = u128::from(count) * u128::from(time) / u128::from(times.samples.max(1));
                 u64::try_from(part).unwrap_or(u64::MAX)
             };
             all.add(stacks, of);
-            out.runs.push(Run { time, samples: times.samples, cut: times.cut });
+            let offsets = hits.at.iter().map(|(&address, &count)| (address.wrapping_sub(base), count));
+            let elsewhere = hits.elsewhere.clone();
+            out.runs.push(Run { time, samples: times.samples, cut: times.cut, at: offsets.collect(), elsewhere });
             let lists = [(&times.functions, &mut out.functions), (&times.modules, &mut out.modules)];
             for ((from, into), callers) in lists.into_iter().zip(&mut callers) {
                 for (name, time) in from {
@@ -114,6 +127,34 @@ impl Saved {
         }
         out.stacks = all.finish();
         out
+    }
+
+    /// The id of the build that was profiled. `None` in a file from before samples were kept by offset.
+    #[must_use]
+    pub fn build(&self) -> Option<&str> {
+        self.build.as_deref()
+    }
+
+    /// The samples of all runs, by offset from where the program is loaded. `None` as for `build`.
+    #[must_use]
+    pub fn samples(&self) -> Option<Samples> {
+        self.build.as_ref()?;
+        let mut all = Samples::default();
+        for run in &self.runs {
+            for (&offset, &count) in &run.at {
+                *all.at.entry(offset).or_default() += count;
+            }
+            for (module, &count) in &run.elsewhere {
+                *all.elsewhere.entry(module.clone()).or_default() += count;
+            }
+        }
+        Some(all)
+    }
+
+    /// The processor time of all runs.
+    #[must_use]
+    pub fn time(&self) -> Duration {
+        Duration::from_micros(self.times().into_iter().fold(0, u64::saturating_add))
     }
 
     /// `None` when it is no saved profile, or one of another version.
@@ -300,9 +341,9 @@ mod tests {
                 ("main".to_owned(), time(1000 - count, 1000, true)),
             ];
             let times = Times { samples: 1000, cut: 1, functions: functions.into(), modules: BTreeMap::new() };
-            (times, Stacks::default(), Duration::from_secs(1))
+            (times, Stacks::default(), Duration::from_secs(1), Samples::default())
         };
-        Saved::new(&runs.iter().map(run).collect::<Vec<_>>())
+        Saved::new("build", 0, &runs.iter().map(run).collect::<Vec<_>>())
     }
 
     #[test]
@@ -310,7 +351,8 @@ mod tests {
         let saved = saved(&[100, 110]);
         assert_eq!(Saved::read(&saved.json()), Some(saved.clone()));
         let json: serde_json::Value = serde_json::from_str(&saved.json()).unwrap();
-        assert_eq!(json["runs"][1], serde_json::json!({ "time": 1_000_000, "samples": 1000, "cut": 1 }));
+        let expected = serde_json::json!({ "time": 1_000_000, "samples": 1000, "cut": 1, "at": {}, "elsewhere": {} });
+        assert_eq!(json["runs"][1], expected);
         assert_eq!(
             json["functions"]["hash"],
             serde_json::json!({
@@ -384,13 +426,37 @@ mod tests {
             one.node(Some(at), Some(hash), time);
             one.finish()
         };
-        let run = |time| (Times { samples: 100, ..Times::default() }, stacks(time), Duration::from_secs(1));
-        let saved = Saved::read(&Saved::new(&[run(10), run(30)]).json()).unwrap();
+        let run = |time| {
+            (Times { samples: 100, ..Times::default() }, stacks(time), Duration::from_secs(1), Samples::default())
+        };
+        let saved = Saved::read(&Saved::new("build", 0, &[run(10), run(30)]).json()).unwrap();
         let text = "measured: 2 runs, 2,000 ms of processor time\n20.0 %  400 ms  hash\n  100 %  main\n";
         assert_eq!(saved.callers("hash").as_deref(), Some(text));
         assert_eq!(saved.callers("nobody"), None);
         // One that an earlier version wrote.
         let old = saved.json().replace("\"stacks\"", "\"other\"");
         assert!(Saved::read(&old).unwrap().stacks().is_none());
+    }
+
+    #[test]
+    fn samples_are_kept_by_offset_and_summed() {
+        let run = |at: &[(u64, u64)]| {
+            let hits = Samples { at: at.iter().copied().collect(), elsewhere: [("a.dll".to_owned(), 2)].into() };
+            (Times::default(), Stacks::default(), Duration::from_secs(1), hits)
+        };
+        let saved = Saved::read(&Saved::new("abc", 0x1000, &[run(&[(0x1010, 3)]), run(&[(0x1010, 1)])]).json());
+        let saved = saved.unwrap();
+        assert_eq!(saved.build(), Some("abc"));
+        let samples = saved.samples().unwrap();
+        assert_eq!(samples.at, [(0x10, 4)].into());
+        assert_eq!(samples.elsewhere, [("a.dll".to_owned(), 4)].into());
+        assert_eq!(saved.time(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_file_before_samples_by_offset_has_none() {
+        let text = saved(&[100]).json().replace("\"build\": \"build\"", "\"other\": 0");
+        let old = Saved::read(&text).unwrap();
+        assert_eq!((old.build(), old.samples()), (None, None));
     }
 }

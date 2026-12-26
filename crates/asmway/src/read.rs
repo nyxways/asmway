@@ -6,6 +6,7 @@ use std::thread;
 
 use asmway_core::index::{self, Index, Source};
 use asmway_core::model::{Evidence, Image};
+use asmway_core::run::shares::{self, Profile};
 use asmway_core::show::Detail;
 use asmway_core::{
     chart, diff as stages, export as tree, fields, given, names, parallel, rank, reasons, remarks, report,
@@ -15,6 +16,7 @@ use asmway_core::{
 use crate::Answer;
 use crate::args::Args;
 use crate::files::{Build, function, open, open_with_types, quoted, unread, which, with_legend};
+use crate::watch::profile_of;
 
 /// Functions with findings that are shown without `--all`.
 const SHOWN: usize = 20;
@@ -27,6 +29,7 @@ pub(crate) fn diff(args: &Args) -> Result<Answer, String> {
         (old.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)), new)
     });
     let (mut old, mut new) = (old?, new?);
+    let mut profile = args.value("--profile").map(|path| profile_of(path, &old.image)).transpose()?;
     let mut diffs = stages::diff((&old.image, &old.lines), (&new.image, &new.lines));
     let named_by_user = |image: &Image, at: Option<usize>| image.functions.get(at?).and_then(|f| image.title(f));
     if let Some(text) = args.value("--function") {
@@ -49,6 +52,10 @@ pub(crate) fn diff(args: &Args) -> Result<Answer, String> {
     let evidence = (evidence(&mut old, "--old-remarks")?, evidence(&mut new, "--new-remarks")?);
     reasons::attach(&mut diffs, (&old.image, &evidence.0), (&new.image, &evidence.1));
     rank::sort(&mut diffs);
+    if let Some(profile) = &mut profile {
+        profile.place(&old.image, &diffs);
+        shares::order(&mut diffs, profile);
+    }
     // Last, because the pairs and the order go by the names of the files.
     given::label_diffs(&mut diffs, &old.image, &new.image);
     let code = if diffs.iter().any(|d| !d.findings.is_empty()) {
@@ -59,9 +66,10 @@ pub(crate) fn diff(args: &Args) -> Result<Answer, String> {
         0
     };
     let text = if args.has("--json") {
-        report::json(&diffs) + "\n"
+        report::json(&diffs, profile.as_ref()) + "\n"
     } else {
-        with_legend(report::text(&diffs, (!args.has("--all")).then_some(SHOWN)), [&old, &new])
+        let shown = (!args.has("--all")).then_some(SHOWN);
+        with_legend(report::text(&diffs, shown, profile.as_ref()), [&old, &new])
     };
     Ok(Answer { text, code })
 }
@@ -79,6 +87,9 @@ fn decode(bytes: &[u8]) -> String {
 
 pub(crate) fn show(args: &Args) -> Result<String, String> {
     let [file, name] = args.plain.as_slice() else { return Err(which(args, "function")) };
+    if args.has("--chart") && args.has("--profile") {
+        return Err("--profile goes without --chart".to_owned());
+    }
     if args.has("--chart") {
         let build = open(file)?;
         let image = &build.image;
@@ -93,13 +104,16 @@ pub(crate) fn show(args: &Args) -> Result<String, String> {
     let mut body = stages::body(image, function);
     image.label_body(&mut body);
     let fields = fields::of(image, function, &body.cfg, &types);
+    let profile = args.value("--profile").map(|path| profile_of(path, image)).transpose()?;
+    let head = profile.as_ref().map(Profile::head).unwrap_or_default();
     if !args.has("--full") {
-        return Ok(with_legend(view::show(image, function, &body, lines, &fields, Detail::Outline), [&build]));
+        let text = view::with_profile(image, function, &body, lines, &fields, Detail::Outline, profile.as_ref());
+        return Ok(with_legend(format!("{head}{text}"), [&build]));
     }
     let locals = types::locals(&types, function, image.arch);
     let between = if locals.is_empty() { "" } else { "\n" };
-    let code = view::show(image, function, &body, lines, &fields, Detail::Full);
-    Ok(with_legend(format!("{locals}{between}{code}"), [&build]))
+    let code = view::with_profile(image, function, &body, lines, &fields, Detail::Full, profile.as_ref());
+    Ok(with_legend(format!("{head}{locals}{between}{code}"), [&build]))
 }
 
 fn offsets(file: &str, name: &str) -> String {

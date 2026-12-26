@@ -8,13 +8,14 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
-use asmway_core::given::Given;
+use asmway_core::given::{Given, build_id};
 use asmway_core::model::{Arch, Image};
 use asmway_core::run::cache::{Caches, Level};
 use asmway_core::run::calls::{Paths, stacks, times};
 use asmway_core::run::counters::{Counted, Event};
 use asmway_core::run::profile::Samples;
 use asmway_core::run::saved::{Saved, compare};
+use asmway_core::run::shares::Profile;
 use asmway_core::run::stacks::Stacks;
 use asmway_core::run::trace::Moment;
 use asmway_core::run::unwind::{Table, Thread, Unwinder};
@@ -170,6 +171,15 @@ fn saved(path: &str) -> Result<Saved, String> {
     Saved::read(&String::from_utf8_lossy(&text)).ok_or_else(|| format!("{path}: not a file of asmway profile --save"))
 }
 
+/// The samples of a file of `--save` for the build `image`, which says whether the file was saved from that build.
+pub(crate) fn profile_of(path: &str, image: &Image) -> Result<Profile, String> {
+    let saved = saved(path)?;
+    let (Some(build), Some(samples)) = (saved.build(), saved.samples()) else {
+        return Err(format!("{path}: has no samples by address, save it again with this asmway"));
+    };
+    Ok(Profile::new(&samples, image.base, saved.time(), build == build_id(image)))
+}
+
 /// Whether it is a file of `--save` and not a program.
 fn is_saved(path: &str) -> bool {
     let mut first = [0];
@@ -230,15 +240,16 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
             let (watched, paths) = with_paths(&own, image.base, watch);
             (watched.map_err(|e| explain(&e))?, paths)
         };
-        samples.add(&placed(&run.hits, &run.modules, &own, image.base));
+        let hits = placed(&run.hits, &run.modules, &own, image.base);
+        samples.add(&hits);
         if args.has("--save") {
-            each.push((times(&plain, lines, &paths), stacks(&plain, lines, &paths), run.time));
+            each.push((times(&plain, lines, &paths), stacks(&plain, lines, &paths), run.time, hits));
         }
         all.merge(&paths);
         time += run.time;
     }
     if let Some(file) = args.value("--save") {
-        fs::write(file, Saved::new(&each).json()).map_err(|e| format!("{file}: {e}"))?;
+        fs::write(file, Saved::new(&build_id(image), image.base, &each).json()).map_err(|e| format!("{file}: {e}"))?;
     }
     if let Some(name) = args.value("--callers") {
         let micros = u64::try_from(time.as_micros()).unwrap_or(u64::MAX);

@@ -232,6 +232,13 @@ With what they call:
 
 The files are JSON, with the times of each run in microseconds.
 
+`show` and `diff` take such a file of the (old) build. `show` writes the share of the time beside loops and branches, and `diff` puts the findings in the loops with the most time first:
+
+```sh
+asmway show old/app.exe parse_header --profile old.json
+asmway diff old/app.exe new/app.exe --profile old.json
+```
+
 `--counters` adds estimated cache misses and branch mispredictions for each function and loop, where the account may profile the system and the machine counts them. A hit lands some instructions after the one that missed (skid). Cache misses include what the processor fetched ahead, so they can be more than the loads. When the processor stopped counting on the way, the report says how much of the run was counted.
 
 Whether a change made it faster:
