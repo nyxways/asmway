@@ -4,6 +4,8 @@ priority: 2
 kind: feature
 area: load
 parent: #ASM-55
+owner: Ore U
+branch: feat/types
 ---
 
 ## Why
