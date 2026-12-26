@@ -3,7 +3,6 @@ title: show can leave out the paths that take no time
 priority: 3
 kind: feature
 area: read
-waits-on: #ASM-69
 ---
 
 ## Why
