@@ -3,6 +3,8 @@ title: Show the callers of a profiled function as a tree, up to where the time c
 priority: 2
 kind: feature
 area: run
+owner: Ore U
+branch: feat/callers
 ---
 
 ## Why
