@@ -1,12 +1,22 @@
 [package]
 name = "asmway"
+description = "Compares the machine code of two builds and says what a source change did to it."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+publish = false
+keywords = ["assembly", "optimization", "diff", "profiling", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+readme = "../../README.md"
 
 [dependencies]
 asmway-core = { path = "../asmway-core" }
 asmway-watch = { path = "../asmway-watch" }
+
+# dist skips a package that is not published unless told otherwise.
+[package.metadata.dist]
+dist = true
 
 [lints]
 workspace = true

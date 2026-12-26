@@ -3,6 +3,8 @@ name = "asmway-watch"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+publish = false
 
 # WHY: not the lints of the workspace, whose `unsafe_code = "forbid"` cannot be lifted. This is the one crate that calls
 # the system to watch a program.

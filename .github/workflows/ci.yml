@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # The answers of the cases are for the machine code of exactly these compilers, made on Windows.
+  check:
+    runs-on: windows-latest
+    env:
+      LLVM: 22.1.4
+      LLVM_SHA256: 21b70c77e26e69cc14aa6e1023568868476748586bf14a978915ed6b3cf76ea1
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      # rust-toolchain.toml names the version, the components and the targets.
+      - run: rustup toolchain install
+      - name: Install clang
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSfo "$RUNNER_TEMP/llvm.exe" \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM/LLVM-$LLVM-win64.exe"
+          echo "$LLVM_SHA256 *$(cygpath -u "$RUNNER_TEMP")/llvm.exe" | sha256sum -c
+          7z x -y "-o$RUNNER_TEMP/llvm" "$RUNNER_TEMP/llvm.exe" bin lib/clang > "$RUNNER_TEMP/7z.txt" || { cat "$RUNNER_TEMP/7z.txt"; exit 1; }
+          echo "$RUNNER_TEMP/llvm/bin" >> "$GITHUB_PATH"
+      - run: clang --version
+      - run: sh tools/check.sh
+
+  # Without the cases.
+  others:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo clippy --workspace --all-targets
+      - run: cargo test --workspace --lib --bins
