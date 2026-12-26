@@ -3,6 +3,7 @@ use iced_x86::code_asm::{CodeAssembler, dword_ptr, eax, ecx, edi, qword_ptr, r8,
 
 use super::*;
 use crate::model::{Frame, Function, LineRange, Segment, Variable};
+use crate::types::{Global, Type, TypeKind, Types};
 
 const CODE: u64 = 0x40_1000;
 const DATA: u64 = 0x40_9000;
@@ -308,9 +309,12 @@ fn inlined_functions_and_source_lines() {
     // The line of the user that led to the code of the library.
     assert_eq!(refs(&index, "LAST"), "app::LAST: 1 reference\nwrite  app::main  src/main.rs:3\n");
     let symbols = |text| index.seek(text).unwrap().symbols;
-    assert_eq!(definitions(&index, &symbols("main"), None), "function  0x401000  16 bytes  app::main  src/main.rs:7\n");
     assert_eq!(
-        definitions(&index, &symbols("parse"), None).split_whitespace().collect::<Vec<_>>(),
+        definitions(&index, &symbols("main"), &[], None),
+        "function  0x401000  16 bytes  app::main  src/main.rs:7\n"
+    );
+    assert_eq!(
+        definitions(&index, &symbols("parse"), &[], None).split_whitespace().collect::<Vec<_>>(),
         ["inlined", "app::parse"]
     );
     assert_eq!(trees(&index, "parse", limits(Some(1), None)), "app::parse\ncalled by\n  app::main  inlined\n");
@@ -327,7 +331,7 @@ fn json_has_the_same_answers() {
     assert_eq!((&value["format"], &value["name"]), (&1.into(), &"app::count".into()));
     assert_eq!(value["references"][0]["kind"], "write");
     assert_eq!((&value["references"][0]["from"], &value["references"][0]["offset"]), (&"app::parse".into(), &8.into()));
-    let value = read(&definitions_json(&index, &sought.symbols));
+    let value = read(&definitions_json(&index, &sought.symbols, &[]));
     assert_eq!((&value["symbols"][0]["address"], &value["symbols"][0]["size"]), (&"0x409040".into(), &16.into()));
     let main = index.seek("main").unwrap().symbols;
     let value = read(&tree_json(&index, &index.trees(&main, limits(None, Some(1)))));
@@ -344,4 +348,21 @@ fn a_limit_says_what_it_left_out() {
     let index = Index::new(vec![Source { name: "app.exe", image: &image, lines: &index_lines }]);
     let text = references(&index, &index.seek("count").unwrap(), Some(1));
     assert_eq!(text, "app::count: 3 references\nwrite +0x8  app::parse+0xb\n2 more; --all shows them\n");
+}
+
+#[test]
+fn a_variable_has_its_type_and_declaration() {
+    let image = program();
+    let lines = Lines::default();
+    let index = Index::new(vec![Source { name: "app.exe", image: &image, lines: &lines }]);
+    let count = Type { name: "u64".to_owned(), size: Some(8), kind: TypeKind::Plain };
+    let global = Global { of: Some(0), source: Some(("src/app.rs".to_owned(), 7)) };
+    let types = [Types { list: vec![count], globals: [(DATA + 0x40, global)].into(), ..Types::default() }];
+    let symbols = index.seek("app::count").unwrap().symbols;
+    let text = definitions(&index, &symbols, &types, None);
+    let cells: Vec<_> = text.split_whitespace().collect();
+    assert_eq!(cells, ["variable", "0x409040", "16", "bytes", "app::count", "u64", "src/app.rs:7"]);
+    let value: serde_json::Value = serde_json::from_str(&definitions_json(&index, &symbols, &types)).unwrap();
+    let text = value.to_string();
+    assert!(text.contains("\"type\":\"u64\"") && text.contains("\"line\":7"), "{text}");
 }

@@ -5,15 +5,19 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use asmway_core::given::{self, Left};
-use asmway_core::load::{LoadError, lines, load};
+use asmway_core::load::{LoadError, lines, load, types};
 use asmway_core::model::{Function, Image, Lines};
 use asmway_core::names;
 use asmway_core::renames::Renames;
+use asmway_core::types::Types;
 
 pub(crate) struct Build {
     pub(crate) image: Image,
     pub(crate) lines: Lines,
     renames: Renames,
+    path: PathBuf,
+    /// The PDB that belongs to it.
+    debug: Option<PathBuf>,
     /// The file with what the user gave the places of the build.
     pub(crate) notes: PathBuf,
 }
@@ -63,7 +67,8 @@ pub(crate) fn read(path: &str) -> Result<Option<Build>, String> {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => eprintln!("{}: {e}", notes.display()),
     }
-    Ok(Some(Build { image, lines, renames, notes }))
+    let debug = debug.map(|_| debug_path);
+    Ok(Some(Build { image, lines, renames, path: path.to_owned(), debug, notes }))
 }
 
 fn notes_path(path: &Path) -> PathBuf {
@@ -100,6 +105,19 @@ pub(crate) fn with_legend<'a>(mut text: String, builds: impl IntoIterator<Item =
 }
 
 impl Build {
+    /// Read only when a command asks for them: they are most of the debug information.
+    pub(crate) fn types(&self) -> Types {
+        let read = |path: &Path| fs::read(path).map_err(|e| e.to_string());
+        let types = read(&self.path).and_then(|file| {
+            let debug = self.debug.as_deref().map(read).transpose()?;
+            types(&file, debug.as_deref(), &self.image).map_err(|_| "damaged debug information".to_owned())
+        });
+        types.unwrap_or_else(|e| {
+            eprintln!("{}: {e}, so types are missing", self.path.display());
+            Types::default()
+        })
+    }
+
     /// The name that the user gave a function of this name.
     pub(crate) fn renamed(&self, text: &str) -> Option<String> {
         self.renames.name(text)

@@ -20,7 +20,7 @@ const S_INLINESITE: u16 = 0x114d;
 const S_INLINESITE_END: u16 = 0x114e;
 const S_INLINESITE2: u16 = 0x115d;
 /// `S_LPROC32`, `S_GPROC32` and their `_ID` forms.
-const PROCEDURES: [u16; 4] = [0x110f, 0x1110, 0x1146, 0x1147];
+pub(super) const PROCEDURES: [u16; 4] = [0x110f, 0x1110, 0x1146, 0x1147];
 
 const DEBUG_S_LINES: u32 = 0xf2;
 const DEBUG_S_FILECHKSMS: u32 = 0xf4;
@@ -164,7 +164,7 @@ impl<'a> Bytes<'a> {
         Some(*front)
     }
 
-    fn u8(&mut self) -> Option<u8> {
+    pub(super) fn u8(&mut self) -> Option<u8> {
         self.array().map(u8::from_le_bytes)
     }
 
@@ -193,7 +193,7 @@ impl<'a> Bytes<'a> {
 /// The records of the type or the ID stream, by their index.
 #[derive(Default, Clone)]
 pub(super) struct Records<'a> {
-    first: u32,
+    pub(super) first: u32,
     /// Each from its kind on.
     pub(super) items: Vec<&'a [u8]>,
 }
@@ -251,6 +251,18 @@ pub(super) fn type_name(record: &[u8]) -> Option<&[u8]> {
         bytes.take(more)?;
     }
     bytes.cstr()
+}
+
+/// What finds the record in full of a type that is only named somewhere: the name that no other type has, where the record
+/// has one after its own.
+pub(super) fn type_key(record: &[u8]) -> Option<&[u8]> {
+    let name = type_name(record)?;
+    // Of classes, unions and enumerations alike, after the kind and the number of parts.
+    let has_unique =
+        record.get(4..).and_then(|rest| Bytes(rest).u16()).is_some_and(|properties| properties & 0x200 != 0);
+    let start = name.as_ptr().addr().checked_sub(record.as_ptr().addr())?;
+    let after = record.get(start.checked_add(name.len())?.checked_add(1)?..)?;
+    if has_unique { Bytes(after).cstr().or(Some(name)) } else { Some(name) }
 }
 
 /// `scope::name` of a function in the ID stream.
@@ -326,9 +338,9 @@ struct TableRow {
 }
 
 pub(super) struct Procedure<'a> {
-    section: u16,
-    offset: u32,
-    len: u32,
+    pub(super) section: u16,
+    pub(super) offset: u32,
+    pub(super) len: u32,
     name: &'a [u8],
     inlined: Vec<Inlined<'a>>,
 }
@@ -384,7 +396,7 @@ pub(super) fn procedures(symbols: &[u8]) -> Vec<Procedure<'_>> {
     procedures
 }
 
-fn procedure(mut record: Bytes<'_>) -> Option<Procedure<'_>> {
+pub(super) fn procedure(mut record: Bytes<'_>) -> Option<Procedure<'_>> {
     // Parent, end and next.
     record.take(12)?;
     let len = record.u32()?;

@@ -2,7 +2,8 @@
 
 use std::fs;
 
-use asmway_core::index::{self, Index, Limits, Source};
+use asmway_core::index::{self, Index, Kind, Limits, Source};
+use asmway_core::types::Types;
 
 use crate::args::{Args, parse};
 use crate::files::{Build, read, with_legend};
@@ -82,12 +83,12 @@ pub(crate) fn find(args: &[String]) -> Result<String, String> {
     let index = asked.index();
     let found = index.find(&asked.name);
     if asked.args.has("--json") {
-        return Ok(index::definitions_json(&index, &found));
+        return Ok(index::definitions_json(&index, &found, &[]));
     }
     if found.is_empty() {
         return Err(format!("nothing has {} in its name", asked.name));
     }
-    Ok(asked.legend(index::definitions(&index, &found, asked.limit())))
+    Ok(asked.legend(index::definitions(&index, &found, &[], asked.limit())))
 }
 
 pub(crate) fn def(args: &[String]) -> Result<String, String> {
@@ -97,10 +98,16 @@ pub(crate) fn def(args: &[String]) -> Result<String, String> {
     if symbols.is_empty() {
         return Err(format!("{} is in no function and no variable", asked.name));
     }
+    let types: Vec<Types> = if symbols.iter().any(|&at| index.symbols.get(at).is_some_and(|s| s.kind == Kind::Variable))
+    {
+        asked.builds.iter().map(Build::types).collect()
+    } else {
+        Vec::new()
+    };
     if asked.args.has("--json") {
-        return Ok(index::definitions_json(&index, &symbols));
+        return Ok(index::definitions_json(&index, &symbols, &types));
     }
-    Ok(asked.legend(index::definitions(&index, &symbols, None)))
+    Ok(asked.legend(index::definitions(&index, &symbols, &types, None)))
 }
 
 pub(crate) fn refs(args: &[String]) -> Result<String, String> {

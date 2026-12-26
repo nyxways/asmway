@@ -21,7 +21,7 @@ usage:
   asmway refs <file>... <name> [--all] [--json]
   asmway calls <file>... <function> [--up <steps>] [--down <steps>] [--to <function>] [--chart | --json]
   asmway name <file> [<place> [<name>] [--note <text>] [--remove]]
-  asmway export <file> <folder>
+  asmway export <file> <folder> [--all]
   asmway passes <symbol> [--save <file>] [--old <file>] -- <compile command>
   asmway profile <program> [--runs <number>] [--save <file>] [--counters] [--cores <list>] [-- <arguments>]
   asmway profile <old saved file> <new saved file>

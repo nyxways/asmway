@@ -16,7 +16,7 @@ use crate::model::{Frame, Function, Image, LineRange, Lines};
 /// addr2line reads inlined functions by recursion, so their nesting is limited before it sees them.
 const MAX_INLINE_DEPTH: usize = 256;
 
-type Reader<'a> = gimli::EndianSlice<'a, gimli::LittleEndian>;
+pub(super) type Reader<'a> = gimli::EndianSlice<'a, gimli::LittleEndian>;
 
 /// Each name once, in the order of first use.
 #[derive(Default)]
@@ -37,12 +37,22 @@ impl Table {
     }
 }
 
+pub(super) type Sections<'a> = gimli::DwarfSections<(gimli::SectionId, Cow<'a, [u8]>)>;
+
 /// `image` is what `load` gives for the same file.
 pub(super) fn lines(file: &[u8], image: &Image) -> Result<Lines, LoadError> {
+    match sections(file, image)? {
+        Some(sections) => resolve_live(&sections, &image.functions, 0),
+        None => Ok(Lines::default()),
+    }
+}
+
+/// The sections of an ELF file, relocated in an object file. `None`: there are none that can be read.
+pub(super) fn sections<'a>(file: &'a [u8], image: &Image) -> Result<Option<Sections<'a>>, LoadError> {
     let object = object::File::parse(file).map_err(damaged)?;
     // A COFF object has CodeView.
     if object.format() != BinaryFormat::Elf {
-        return Ok(Lines::default());
+        return Ok(None);
     }
     // There is nothing here that could decompress.
     let compressed = object.sections().any(|section| {
@@ -51,12 +61,11 @@ pub(super) fn lines(file: &[u8], image: &Image) -> Result<Lines, LoadError> {
             && section.compressed_data().is_ok_and(|data| data.format != CompressionFormat::None)
     });
     if compressed {
-        return Ok(Lines::default());
+        return Ok(None);
     }
 
     let bases = if object.kind() == ObjectKind::Relocatable { bases(&object, image) } else { BTreeMap::new() };
-    let sections = gimli::DwarfSections::load(|id| Ok::<_, LoadError>((id, section(&object, id.name(), &bases)?)))?;
-    resolve_live(&sections, &image.functions, 0)
+    gimli::DwarfSections::load(|id| Ok::<_, LoadError>((id, section(&object, id.name(), &bases)?))).map(Some)
 }
 
 /// The same for a WebAssembly module, whose debug sections are custom sections. Their addresses count from the start of
@@ -66,6 +75,10 @@ pub(super) fn wasm_lines(file: &[u8], image: &Image) -> Result<Lines, LoadError>
     let Some(code) = image.segments.first() else {
         return Ok(Lines::default());
     };
+    resolve_live(&wasm_sections(file)?, &image.functions, code.address)
+}
+
+pub(super) fn wasm_sections(file: &[u8]) -> Result<Sections<'_>, LoadError> {
     let mut sections = BTreeMap::new();
     for payload in wasmparser::Parser::new(0).parse_all(file) {
         if let wasmparser::Payload::CustomSection(section) = payload.map_err(damaged)?
@@ -74,18 +87,13 @@ pub(super) fn wasm_lines(file: &[u8], image: &Image) -> Result<Lines, LoadError>
             sections.entry(section.name()).or_insert(section.data());
         }
     }
-    let sections = gimli::DwarfSections::load(|id| {
+    gimli::DwarfSections::load(|id| {
         Ok::<_, LoadError>((id, Cow::Borrowed(sections.get(id.name()).copied().unwrap_or_default())))
-    })?;
-    resolve_live(&sections, &image.functions, code.address)
+    })
 }
 
 /// `resolve`, without what the DWARF still has of code that the linker left out and gave the address 0.
-fn resolve_live(
-    sections: &gimli::DwarfSections<(gimli::SectionId, Cow<'_, [u8]>)>,
-    functions: &[Function],
-    code: u64,
-) -> Result<Lines, LoadError> {
+fn resolve_live(sections: &Sections<'_>, functions: &[Function], code: u64) -> Result<Lines, LoadError> {
     let plain = sections.borrow(|(_, data)| gimli::EndianSlice::new(data, gimli::LittleEndian));
     // Where code can be at 0, as in an image without headers, 0 is an address like any other.
     if code == 0 && functions.first().is_some_and(|function| function.address == 0) {
@@ -176,7 +184,7 @@ fn resolve<R: gimli::Reader>(dwarf: gimli::Dwarf<R>, functions: &[Function], cod
     Ok(Lines { ranges, files: files.names, functions: names.names })
 }
 
-fn damaged<E>(_: E) -> LoadError {
+pub(super) fn damaged<E>(_: E) -> LoadError {
     LoadError::Damaged("debug information")
 }
 

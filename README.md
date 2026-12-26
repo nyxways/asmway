@@ -98,10 +98,24 @@ asmway name app.exe
 
 The last one lists them, and `--remove` takes one away. They are in `app.notes` beside `app.exe`, a text file that you can edit; whatever empties the folder of the build deletes it too. After another build, the names of functions and variables stay, and those of addresses and offsets are left out.
 
-An index and a file for each function, with its outline and assembly, and `calls.txt` with every call, into a folder that is new or empty. With debug information, a function with no line in your own source is only counted:
+An index and a file for each function, with its outline and assembly, and `calls.txt` with every call, into a folder that is new or empty:
 
 ```sh
 asmway export target/cases/spill/after/kernel.dll target/export
+```
+
+With debug information, a function with no line in your own source is only counted. Each file, and `show --full`, then starts with the parameters and variables, and `types.txt` and `globals.txt` have the types and the variables of your code; `--all` adds those of libraries:
+
+```text
+parameter  store  app::Store*  rcx
+variable   item   app::Item*   rdx @d..1d
+```
+
+```text
+app::Item  16 bytes  struct
+app::Item+0x0  id  u32
+app::Item+0x4  flag  bool
+app::Item+0x8  at  app::Point
 ```
 
 What each pass of the compiler did to a function. Give the raw symbol name and a command that compiles the file again; `rustc`, `cargo rustc`, `clang`, `opt` and `llc` work. `--save <file>` keeps the output, `--old <file>` compares with a kept one:

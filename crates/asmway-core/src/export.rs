@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{Body, Function, Image, Lines};
 use crate::reasons::{is_users, normal};
+use crate::types::{self, Types};
 use crate::{describe, diff, show};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +18,8 @@ pub struct TextFile {
 const INDEX: &str = "index.md";
 /// The index of the functions in no folder, when each folder has its own.
 const ROOT_INDEX: &str = "index~no-crate.md";
+const TYPES: &str = "types.txt";
+const GLOBALS: &str = "globals.txt";
 const NO_FOLDER: &str = "no crate";
 /// With more functions than this, each top folder gets an index of its own.
 const MAX_ROWS: usize = 300;
@@ -37,12 +40,14 @@ struct Row {
 }
 
 /// `index.md` first, then the indexes of folders if there are any, then one file for each function. With debug
-/// information, a function without a line in a file of the user is only counted.
+/// information, a function without a line in a file of the user is only counted. The types and the variables that `types`
+/// describes come last, those of libraries only with `all`, as far as nothing of the user has them.
 #[must_use]
-pub fn export(image: &Image, lines: &Lines) -> Vec<TextFile> {
+pub fn export(image: &Image, lines: &Lines, types: &Types, all: bool) -> Vec<TextFile> {
     let users: Vec<bool> = lines.files.iter().map(|file| is_users(&normal(file))).collect();
     let mut rows = Vec::new();
     let mut skipped = Vec::new();
+    let mut written = BTreeSet::new();
     for entry in entries(image) {
         let source = user_source(lines, &users, entry.function);
         if source.is_empty() && !lines.ranges.is_empty() {
@@ -52,7 +57,8 @@ pub fn export(image: &Image, lines: &Lines) -> Vec<TextFile> {
         let body = diff::body(image, entry.function);
         let main = main_loop(&body).and_then(|at| body.shapes.get(at)).map(describe::shape).unwrap_or_default();
         let in_loops: BTreeSet<usize> = body.loops.iter().flat_map(|l| l.blocks.iter().copied()).collect();
-        let text = page(image, lines, &entry, &body, &source);
+        written.insert(entry.function.address);
+        let text = page(image, lines, types, &entry, &body, &source);
         rows.push(Row {
             work: in_loops.iter().map(|&block| body.cfg.insns_of(block).len()).sum(),
             cells: format!("{} | {} | {}", body.cfg.insns.len(), body.loops.len(), cell(&main)),
@@ -90,6 +96,14 @@ pub fn export(image: &Image, lines: &Lines) -> Vec<TextFile> {
     let mut files = vec![TextFile { path: INDEX.to_owned(), text: index }];
     files.extend(indexes);
     files.extend(rows.into_iter().map(|row| row.file));
+    let own = types::own_globals(image, types);
+    let used = types::used(types, &written, &own);
+    let globals = types::globals(image, types, (!all && !types.globals.is_empty()).then_some(&own));
+    for (path, text) in [(TYPES, types::list(types, (!all).then_some(&used))), (GLOBALS, globals)] {
+        if !text.is_empty() {
+            files.push(TextFile { path: path.to_owned(), text });
+        }
+    }
     files
 }
 
@@ -154,7 +168,7 @@ fn user_source(lines: &Lines, users: &[bool], function: &Function) -> Vec<String
         .collect()
 }
 
-fn page(image: &Image, lines: &Lines, entry: &Entry<'_>, body: &Body, source: &[String]) -> String {
+fn page(image: &Image, lines: &Lines, types: &Types, entry: &Entry<'_>, body: &Body, source: &[String]) -> String {
     let function = entry.function;
     let mut text = format!("# {}\n\n", code(&entry.title));
     if !source.is_empty() {
@@ -167,6 +181,10 @@ fn page(image: &Image, lines: &Lines, entry: &Entry<'_>, body: &Body, source: &[
         plural(body.cfg.insns.len(), "instruction"),
         plural(body.loops.len(), "loop"),
     ));
+    let locals = types::locals(types, function, image.arch);
+    if !locals.is_empty() {
+        section(&mut text, "Variables", "text", &locals);
+    }
     if !body.loops.is_empty() || body.cfg.insns.len() >= MIN_OUTLINE {
         section(&mut text, "Outline", "text", &show::show(image, function, body, lines, show::Detail::Outline));
     }
@@ -467,7 +485,8 @@ fn folder(part: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Frame, LineRange, Segment};
+    use crate::model::{Frame, LineRange, Segment, Variable};
+    use crate::types::{Field, Global, Local, Type, TypeKind};
 
     fn image(names: &[Option<&str>]) -> Image {
         let functions = (0u64..)
@@ -566,7 +585,7 @@ mod tests {
 
     #[test]
     fn index_comes_first_and_functions_without_a_name_last() {
-        let files = export(&image(&[None, Some("b"), Some("a|<T>")]), &Lines::default());
+        let files = export(&image(&[None, Some("b"), Some("a|<T>")]), &Lines::default(), &Types::default(), false);
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["index.md", "a_.md", "b.md", "0x0.md"]);
         assert!(files[0].text.starts_with("3 functions\n"));
@@ -585,7 +604,12 @@ mod tests {
         // `dec eax; jnz` back to it; `ret`.
         let looped: &[u8] = &[0xff, 0xc8, 0x75, 0xfc, 0xc3];
         let (short, long) = (nops(19), nops(20));
-        let files = export(&image_of(&[("long", &long), ("looped", looped), ("short", &short)]), &Lines::default());
+        let files = export(
+            &image_of(&[("long", &long), ("looped", looped), ("short", &short)]),
+            &Lines::default(),
+            &Types::default(),
+            false,
+        );
         let outline: Vec<(&str, bool)> =
             files.iter().skip(1).map(|f| (f.path.as_str(), f.text.contains("## Outline"))).collect();
         assert_eq!(outline, [("looped.md", true), ("long.md", true), ("short.md", false)]);
@@ -597,7 +621,7 @@ mod tests {
         // `inc ecx` too.
         let large: &[u8] = &[0xff, 0xc1, 0xff, 0xc8, 0x75, 0xfa, 0xc3];
         let image = image_of(&[("d", &[0xc3]), ("b", small), ("c", large), ("a", &[0xc3])]);
-        let files = export(&image, &Lines::default());
+        let files = export(&image, &Lines::default(), &Types::default(), false);
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["index.md", "c.md", "b.md", "a.md", "d.md"]);
         assert!(files[0].text.find("(c.md)").unwrap() < files[0].text.find("(b.md)").unwrap());
@@ -618,7 +642,7 @@ mod tests {
             ],
             functions: Vec::new(),
         };
-        let files = export(&image, &lines);
+        let files = export(&image, &lines, &Types::default(), false);
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["index.md", "kernel.md"]);
         assert!(files[0].text.starts_with("1 function\n"));
@@ -631,7 +655,7 @@ mod tests {
         let mut names: Vec<String> = (0..299).map(|n| format!("a::f{n}")).collect();
         names.extend(["b::index".to_owned(), "main".to_owned()]);
         let names: Vec<Option<&str>> = names.iter().map(|n| Some(n.as_str())).collect();
-        let files = export(&image(&names), &Lines::default());
+        let files = export(&image(&names), &Lines::default(), &Types::default(), false);
         assert_eq!(
             files[0].text,
             "301 functions\n\n- [`a`](a/index.md): 299 functions\n- [`b`](b/index.md): 1 function\n\
@@ -646,7 +670,37 @@ mod tests {
 
     #[test]
     fn an_image_without_functions_has_only_the_index() {
-        let files = export(&Image::default(), &Lines::default());
+        let files = export(&Image::default(), &Lines::default(), &Types::default(), false);
         assert_eq!(files, [TextFile { path: INDEX.to_owned(), text: "0 functions\n".to_owned() }]);
+    }
+
+    #[test]
+    fn types_and_variables_are_those_of_what_is_written() {
+        let kind = |name: &str| Type { name: name.to_owned(), size: Some(8), kind: TypeKind::Plain };
+        let fields = |of| TypeKind::Fields { word: "struct", fields: vec![Field::new("at".to_owned(), 0, Some(of))] };
+        let list = vec![
+            kind("u64"),
+            Type { kind: fields(0), ..kind("app::Used") },
+            Type { kind: fields(0), ..kind("app::Unused") },
+        ];
+        let local = Local { name: "n".to_owned(), of: Some(1), parameter: true, spans: Vec::new() };
+        let global = Global { of: Some(0), source: None };
+        let types = Types {
+            list,
+            locals: [(0x1000, vec![local])].into(),
+            globals: [(0x2000, global.clone()), (0x2008, global)].into(),
+        };
+        let mut image = image(&[Some("f")]);
+        let variable = |address, name: &str| Variable { address, size: Some(8), name: name.to_owned() };
+        image.variables = vec![variable(0x2000, "app::COUNT"), variable(0x2008, "core::COUNT")];
+        let text = |all, path: &str| {
+            let files = export(&image, &Lines::default(), &types, all);
+            files.into_iter().find(|file| file.path == path).unwrap().text
+        };
+        assert!(text(false, "f.md").contains("## Variables\n\n```text\nparameter  n  app::Used  not kept\n```\n"));
+        assert_eq!(text(false, TYPES), "app::Used  8 bytes  struct\napp::Used+0x0  at  u64\n");
+        assert_eq!(text(false, GLOBALS), "0x2000  8 bytes  app::COUNT  u64\n");
+        assert!(text(true, TYPES).contains("app::Unused"));
+        assert!(text(true, GLOBALS).contains("core::COUNT"));
     }
 }

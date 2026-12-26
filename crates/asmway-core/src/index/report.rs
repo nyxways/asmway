@@ -10,6 +10,7 @@ use super::query::{Place, Sought};
 use super::{Defined, Index, Kind, Symbol, Use, UseKind};
 use crate::chart::escape;
 use crate::reasons::{is_users, normal};
+use crate::types::Types;
 
 /// Raised when a program that reads the JSON would have to change.
 const FORMAT: u32 = 1;
@@ -176,9 +177,16 @@ pub fn references(index: &Index<'_>, sought: &Sought, limit: Option<usize>) -> S
     text
 }
 
-/// Where each of the symbols is defined, at most `limit` lines.
+/// The type of a variable, and where it is declared. `types` are those of each file, or none.
+fn described<'t>(types: &'t [Types], symbol: &Symbol, at: &Defined) -> Option<(String, Option<&'t (String, u32)>)> {
+    let types = types.get(at.file).filter(|_| symbol.kind == Kind::Variable)?;
+    let global = types.globals.get(&at.address)?;
+    Some((types.name(global.of), global.source.as_ref()))
+}
+
+/// Where each of the symbols is defined, at most `limit` lines. `types` are those of each file, or none.
 #[must_use]
-pub fn definitions(index: &Index<'_>, symbols: &[usize], limit: Option<usize>) -> String {
+pub fn definitions(index: &Index<'_>, symbols: &[usize], types: &[Types], limit: Option<usize>) -> String {
     let mut rows = Vec::new();
     for symbol in symbols.iter().filter_map(|&at| index.symbols.get(at)) {
         if symbol.at.is_empty() {
@@ -194,8 +202,10 @@ pub fn definitions(index: &Index<'_>, symbols: &[usize], limit: Option<usize>) -
                 size.unwrap_or_default(),
                 symbol.name.clone(),
             ];
+            let (of, source) = described(types, symbol, defined).unzip();
+            cells.extend(of);
             cells.extend(index.file(defined.file));
-            cells.push(shown_line(index.start(defined)));
+            cells.push(shown_line(source.flatten().cloned().or_else(|| index.start(defined))));
             rows.push(cells);
         }
     }
@@ -387,6 +397,8 @@ struct SymbolRow {
     address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     size: Option<u64>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    of: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<SourceRow>,
 }
@@ -442,7 +454,8 @@ fn source_row(line: Option<(String, u32)>) -> Option<SourceRow> {
     line.map(|(file, line)| SourceRow { file, line })
 }
 
-fn symbol_rows(index: &Index<'_>, symbol: &Symbol) -> Vec<SymbolRow> {
+fn symbol_rows(index: &Index<'_>, symbol: &Symbol, types: &[Types]) -> Vec<SymbolRow> {
+    let about = |defined: Option<&Defined>| described(types, symbol, defined?);
     let row = |defined: Option<&Defined>| SymbolRow {
         name: symbol.name.clone(),
         symbol: symbol.raw.clone(),
@@ -450,19 +463,22 @@ fn symbol_rows(index: &Index<'_>, symbol: &Symbol) -> Vec<SymbolRow> {
         file: defined.and_then(|at| index.files.get(at.file)).map(|file| file.name.to_owned()),
         address: defined.map(|at| format!("0x{:x}", at.address)),
         size: defined.and_then(|at| at.size),
-        source: defined.and_then(|at| source_row(index.start(at))),
+        of: about(defined).map(|(of, _)| of),
+        source: about(defined)
+            .and_then(|(_, source)| source_row(source.cloned()))
+            .or_else(|| defined.and_then(|at| source_row(index.start(at)))),
     };
     if symbol.at.is_empty() { vec![row(None)] } else { symbol.at.iter().map(|at| row(Some(at))).collect() }
 }
 
 #[must_use]
-pub fn definitions_json(index: &Index<'_>, symbols: &[usize]) -> String {
+pub fn definitions_json(index: &Index<'_>, symbols: &[usize], types: &[Types]) -> String {
     #[derive(Serialize)]
     struct Symbols {
         symbols: Vec<SymbolRow>,
     }
     let symbols = symbols.iter().filter_map(|&at| index.symbols.get(at));
-    json(Symbols { symbols: symbols.flat_map(|symbol| symbol_rows(index, symbol)).collect() })
+    json(Symbols { symbols: symbols.flat_map(|symbol| symbol_rows(index, symbol, types)).collect() })
 }
 
 #[must_use]

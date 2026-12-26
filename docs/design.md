@@ -109,6 +109,18 @@ app::parse_header[rsp+0x28]  -  the length
 
 `show` prints the structure with the values: the outline. It has lines such as `check if <condition>: <kind>`, `memory: loads 4 bytes [..]` and `N spill loads and stores`. `--full` adds the instructions; in WebAssembly, stack code is folded into statements such as `l2 = rotl(l2, 7)`. `--chart` gives the chart instead. `export` writes a file for each function with the outline and the assembly, and no chart; a short function without loops has only the assembly.
 
+## Types and variables
+
+Read from the PDB, the CodeView of an object file or the DWARF, and only when a command shows them, because they are most of the debug information. The text is written for a reader that searches: each line has all of its place.
+
+```text
+Header+0x18  length  u64
+```
+
+- `export` writes `types.txt` with the types that the written functions and the user's variables are made of, and `globals.txt`; `--all` adds the rest. The file of a function, and `show --full`, start with its parameters and variables: the type, the register or the stack slot, and from which offset to which.
+- The variables of an inlined function are left out, and so is a place that takes a calculation. `not kept` is said for a variable without a place.
+- Formats that say less: a PDB has no line for the declaration of a variable, and that of rustc has no number for the forms of an `enum`. CodeView does not say when a constant is true, so the text says `at times`. The variables of WebAssembly that are in memory are not listed.
+
 ## Passes
 
 `asmway passes` runs the compiler with `-print-changed=quiet` and `-filter-print-funcs=<symbol>`: rustc and `cargo rustc` through `-C llvm-args`, clang through `-mllvm`, opt and llc as they are. With the last three it takes LLVM IR of any language. It reads LLVM IR and machine IR, and counts after each pass:

@@ -6,16 +6,18 @@ use std::io::Cursor;
 use pdb::PDB;
 
 use super::Known;
-use super::pdb_lines::{Bytes, Records, modules, section_starts, stream, type_name};
+use super::codeview_types::{Reader, basic_size, size as number};
+use super::pdb_lines::{Bytes, Records, modules, section_starts, stream, type_key};
+use crate::model::Arch;
 
-const S_LDATA32: u16 = 0x110c;
-const S_GDATA32: u16 = 0x110d;
+pub(super) const S_LDATA32: u16 = 0x110c;
+pub(super) const S_GDATA32: u16 = 0x110d;
 const S_PUB32: u16 = 0x110e;
 /// In the flags of `S_PUB32`: code, or a function.
 const PUBLIC_CODE: u32 = 3;
 
 /// In the properties of a type: its size and its parts are in another record of the same name.
-const FORWARD: u16 = 0x80;
+pub(super) const FORWARD: u16 = 0x80;
 /// Arrays and modifiers of a type that needs itself end here.
 const MAX_DEPTH: u32 = 16;
 
@@ -25,15 +27,42 @@ pub(super) fn variables(debug: &[u8], base: u64) -> Vec<Known> {
 }
 
 fn read(debug: &[u8], base: u64) -> Option<Vec<Known>> {
+    let (type_stream, symbols) = streams(debug)?;
+    let types = Types::new(Records::new(&type_stream));
+    let mut found = Found { types: &types, sections: &symbols.sections, base, entries: BTreeMap::new() };
+    symbols.lists.iter().for_each(|list| found.add(list));
+    let known = |(address, entry): (u64, Entry)| Known { address, size: entry.size, name: Some(entry.name.2) };
+    Some(found.entries.into_iter().map(known).collect())
+}
+
+/// The types and the variables of functions, for an image at `base`.
+pub(super) fn types(debug: &[u8], base: u64, arch: Arch) -> Option<crate::types::Types> {
+    let (type_stream, symbols) = streams(debug)?;
+    let mut reader = Reader::new(Records::new(&type_stream), arch);
+    for list in &symbols.lists {
+        reader.symbols(list, |section, offset| {
+            let start = symbols.sections.get(usize::from(section).checked_sub(1)?)?;
+            base.checked_add(start.checked_add(offset)?.into())
+        });
+    }
+    Some(reader.finish())
+}
+
+struct Symbols {
+    /// Where each section starts.
+    sections: Vec<u32>,
+    /// The global ones, then those of each module.
+    lists: Vec<Vec<u8>>,
+}
+
+/// The stream of the types, and the symbols.
+fn streams(debug: &[u8]) -> Option<(Vec<u8>, Symbols)> {
     let mut pdb = PDB::open(Cursor::new(debug)).ok()?;
     let dbi = stream(&mut pdb, 3, debug.len())?;
     let sections = section_starts(&mut pdb, &dbi, debug.len()).ok()?;
-    let type_stream = stream(&mut pdb, 2, debug.len()).unwrap_or_default();
-    let types = Types::new(Records::new(&type_stream));
-
-    let mut found = Found { types: &types, sections: &sections, base, entries: BTreeMap::new() };
+    let types = stream(&mut pdb, 2, debug.len()).unwrap_or_default();
     let globals = dbi.get(20..).and_then(|rest| Bytes(rest).u16())?;
-    found.add(&stream(&mut pdb, globals, debug.len()).unwrap_or_default());
+    let mut lists = vec![stream(&mut pdb, globals, debug.len()).unwrap_or_default()];
     // Statics inside of functions are in the modules only.
     let mut read = BTreeSet::new();
     let mut room = debug.len().saturating_mul(2);
@@ -41,13 +70,14 @@ fn read(debug: &[u8], base: u64) -> Option<Vec<Known>> {
         if !read.insert(module.stream) {
             continue;
         }
-        let Some(bytes) = stream(&mut pdb, module.stream, room.min(debug.len())) else { continue };
+        let Some(mut bytes) = stream(&mut pdb, module.stream, room.min(debug.len())) else { continue };
         room = room.saturating_sub(bytes.len());
         // After a signature of 4 bytes.
-        found.add(bytes.get(4..module.symbols).unwrap_or_default());
+        bytes.truncate(module.symbols);
+        bytes.drain(..bytes.len().min(4));
+        lists.push(bytes);
     }
-    let known = |(address, entry): (u64, Entry)| Known { address, size: entry.size, name: Some(entry.name.2) };
-    Some(found.entries.into_iter().map(known).collect())
+    Some((types, Symbols { sections, lists }))
 }
 
 struct Entry {
@@ -103,7 +133,7 @@ impl<'a> Types<'a> {
     fn new(records: Records<'a>) -> Self {
         let mut whole = HashMap::new();
         for &record in &records.items {
-            if let (Some((false, size)), Some(name)) = (sized(record), type_name(record)) {
+            if let (Some((false, size)), Some(name)) = (sized(record), type_key(record)) {
                 whole.entry(name).or_insert(size);
             }
         }
@@ -113,7 +143,7 @@ impl<'a> Types<'a> {
     /// In bytes.
     fn size(&self, index: u32, depth: u32) -> Option<u64> {
         if index < 0x1000 {
-            return basic(index);
+            return basic_size(index);
         }
         if depth == MAX_DEPTH {
             return None;
@@ -139,7 +169,7 @@ impl<'a> Types<'a> {
                 self.size(bytes.u32()?, depth + 1)?
             }
             _ => match sized(record)? {
-                (true, _) => *self.whole.get(type_name(record)?)?,
+                (true, _) => *self.whole.get(type_key(record)?)?,
                 (false, size) => size,
             },
         };
@@ -159,36 +189,6 @@ fn sized(record: &[u8]) -> Option<(bool, u64)> {
         _ => return None,
     })?;
     Some((forward, number(&mut bytes)?))
-}
-
-/// A number of any width. A negative one is no size.
-fn number(bytes: &mut Bytes<'_>) -> Option<u64> {
-    let low = |bytes: &mut Bytes<'_>| bytes.u32().map(u64::from);
-    match bytes.u16()? {
-        small @ 0..0x8000 => Some(small.into()),
-        0x8002 => bytes.u16().map(u64::from),
-        0x8004 => low(bytes),
-        0x800a => Some(low(bytes)? | low(bytes)? << 32),
-        _ => None,
-    }
-}
-
-/// The size of a type that has no record: the kind in the low byte, and above it whether it is a pointer to that.
-fn basic(index: u32) -> Option<u64> {
-    match index >> 8 & 7 {
-        0 => {}
-        4 => return Some(4),
-        6 => return Some(8),
-        _ => return None,
-    }
-    Some(match index & 0xff {
-        0x10 | 0x20 | 0x30 | 0x68 | 0x69 | 0x70 | 0x7c => 1,
-        0x11 | 0x21 | 0x31 | 0x71 | 0x72 | 0x73 | 0x7a => 2,
-        0x08 | 0x12 | 0x22 | 0x32 | 0x40 | 0x74 | 0x75 | 0x7b => 4,
-        0x13 | 0x23 | 0x33 | 0x41 | 0x76 | 0x77 => 8,
-        0x14 | 0x24 | 0x78 | 0x79 => 16,
-        _ => return None,
-    })
 }
 
 #[cfg(test)]

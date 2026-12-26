@@ -486,7 +486,7 @@ mod tests {
         }
         assert_eq!(refs("done"), "app::count+0x8: 1 reference\nwrite  read_all+0xb\n");
         assert_eq!(refs("limit"), "limit: 1 reference\nread  app::read+0x8\n");
-        let text = definitions(&index, &index.find("all"), None);
+        let text = definitions(&index, &index.find("all"), &[], None);
         assert!(text.ends_with("  read_all\n"), "{text}");
         assert_eq!(legend(&image, &text), ["read_all = app::parse  reads the table"]);
         // The name of a place stays the one of the file.

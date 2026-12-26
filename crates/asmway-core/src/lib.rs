@@ -28,6 +28,7 @@ pub mod show;
 pub mod stack;
 pub mod structure;
 pub mod turn;
+pub mod types;
 pub mod values;
 mod wasm;
 mod x86;

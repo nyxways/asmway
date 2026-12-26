@@ -4,18 +4,26 @@ use std::collections::BTreeMap;
 
 use object::{Object, ObjectSection, ObjectSymbol, Relocation, RelocationKind, RelocationTarget};
 
-use super::LoadError;
 use super::object_file::protection;
 use super::pdb_lines::{C13, Reader, Records, procedures, subsections};
+use super::{LoadError, codeview_types};
 use crate::model::{Image, Lines};
+use crate::types::Types;
 
 const DEBUG_S_SYMBOLS: u32 = 0xf1;
 const DEBUG_S_STRINGTABLE: u32 = 0xf3;
 /// The first type or ID index of `.debug$T`.
 const FIRST_INDEX: u32 = 0x1000;
 
-/// `image` is what `load` gives for the same file.
-pub(super) fn lines(file: &[u8], image: &Image) -> Result<Lines, LoadError> {
+/// The sections with CodeView: those of symbols and lines with their addresses filled in, and the records of the types.
+struct Debug<'a> {
+    symbols: Vec<Vec<u8>>,
+    types: Records<'a>,
+    /// Where the image has each section, by its number.
+    bases: BTreeMap<usize, u64>,
+}
+
+fn debug<'a>(file: &'a [u8], image: &Image) -> Result<Debug<'a>, LoadError> {
     let object = object::File::parse(file).map_err(|_| LoadError::Damaged("object file headers"))?;
     let bases = bases(&object, image);
 
@@ -44,6 +52,25 @@ pub(super) fn lines(file: &[u8], image: &Image) -> Result<Lines, LoadError> {
         }
         debug.push(data);
     }
+    Ok(Debug { symbols: debug, types: Records::numbered(FIRST_INDEX, types), bases })
+}
+
+/// The types and the variables, for what `load` gives for the same file.
+pub(super) fn types(file: &[u8], image: &Image) -> Result<Types, LoadError> {
+    let Debug { symbols, types, bases } = debug(file, image)?;
+    let mut reader = codeview_types::Reader::new(types, image.arch);
+    for data in &symbols {
+        let Some(data) = data.strip_prefix(&4u32.to_le_bytes()) else { continue };
+        for (_, content) in subsections(data).filter(|(kind, _)| *kind == DEBUG_S_SYMBOLS) {
+            reader.symbols(content, |section, offset| bases.get(&usize::from(section))?.checked_add(u64::from(offset)));
+        }
+    }
+    Ok(reader.finish())
+}
+
+/// `image` is what `load` gives for the same file.
+pub(super) fn lines(file: &[u8], image: &Image) -> Result<Lines, LoadError> {
+    let Debug { symbols: debug, types: records, bases } = debug(file, image)?;
 
     // Each COMDAT function has a section of its own, whose file numbers and inlinees are those of the object.
     let mut strings: &[u8] = &[];
@@ -60,7 +87,6 @@ pub(super) fn lines(file: &[u8], image: &Image) -> Result<Lines, LoadError> {
         }
     }
 
-    let records = Records::numbered(FIRST_INDEX, types);
     let mut reader = Reader::new(strings, records.clone(), records, file.len());
     reader.unit(found, c13, |section, offset| bases.get(&usize::from(section))?.checked_add(u64::from(offset)));
     Ok(reader.finish())

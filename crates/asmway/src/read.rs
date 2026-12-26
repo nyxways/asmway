@@ -7,7 +7,9 @@ use std::thread;
 use asmway_core::index::{self, Index, Source};
 use asmway_core::model::{Evidence, Image};
 use asmway_core::show::Detail;
-use asmway_core::{chart, diff as stages, export as tree, given, names, rank, reasons, remarks, report, show as view};
+use asmway_core::{
+    chart, diff as stages, export as tree, given, names, rank, reasons, remarks, report, show as view, types,
+};
 
 use crate::Answer;
 use crate::args::parse;
@@ -86,8 +88,13 @@ pub(crate) fn show(args: &[String]) -> Result<String, String> {
     if args.has("--chart") {
         return Ok(with_legend(chart::chart(image, function, &body), [&build]));
     }
-    let detail = if args.has("--full") { Detail::Full } else { Detail::Outline };
-    Ok(with_legend(view::show(image, function, &body, lines, detail), [&build]))
+    if !args.has("--full") {
+        return Ok(with_legend(view::show(image, function, &body, lines, Detail::Outline), [&build]));
+    }
+    let locals = types::locals(&build.types(), function, image.arch);
+    let between = if locals.is_empty() { "" } else { "\n" };
+    let code = view::show(image, function, &body, lines, Detail::Full);
+    Ok(with_legend(format!("{locals}{between}{code}"), [&build]))
 }
 
 pub(crate) fn why(args: &[String]) -> Result<String, String> {
@@ -108,7 +115,7 @@ pub(crate) fn why(args: &[String]) -> Result<String, String> {
 }
 
 pub(crate) fn export(args: &[String]) -> Result<String, String> {
-    let args = parse(args, &[], &[])?;
+    let args = parse(args, &["--all"], &[])?;
     let [file, folder] = args.plain.as_slice() else {
         return Err("asmway export needs a file and a folder".to_owned());
     };
@@ -119,7 +126,7 @@ pub(crate) fn export(args: &[String]) -> Result<String, String> {
     }
     let build = open(file)?;
     let Build { image, lines, .. } = &build;
-    let mut files = tree::export(image, lines);
+    let mut files = tree::export(image, lines, &build.types(), args.has("--all"));
     let text = index::calls(&Index::new(vec![Source { name: file, image, lines }]));
     files.push(tree::TextFile { path: "calls.txt".to_owned(), text });
     for file in files {

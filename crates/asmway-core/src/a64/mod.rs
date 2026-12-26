@@ -10,5 +10,6 @@ mod text;
 
 pub use condition::{condition, sets_flags};
 pub use decode::decode;
+pub(crate) use facts::register_number;
 pub(crate) use text::address_of;
 pub use text::{register, text};

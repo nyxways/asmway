@@ -1,8 +1,10 @@
 //! From the bytes of a file to an `Image`.
 
 mod archive;
+mod codeview_types;
 mod coff_lines;
 mod dwarf;
+mod dwarf_types;
 mod elf;
 mod object_file;
 mod pdb;
@@ -14,6 +16,7 @@ mod wasm;
 use std::collections::BTreeMap;
 
 use crate::model::{Function, Image, Lines, Segment, Variable};
+use crate::types::Types;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadError {
@@ -73,6 +76,37 @@ pub fn lines(file: &[u8], debug: Option<&[u8]>, image: &Image) -> Result<Lines, 
         (Kind::Archive, _) => archive::lines(file),
         (Kind::Object, _) => object_lines(file, image),
         (Kind::Elf, _) => dwarf::lines(file, image),
+    }
+}
+
+/// The types and the variables of `image`, which `load` gave for the same bytes. Empty without debug information.
+///
+/// # Errors
+/// When the debug information is damaged.
+pub fn types(file: &[u8], debug: Option<&[u8]>, image: &Image) -> Result<Types, LoadError> {
+    match (kind(file)?, debug) {
+        (Kind::Pe, Some(debug)) => {
+            pdb_types::types(debug, image.base, image.arch).ok_or(LoadError::Damaged("PDB debug information"))
+        }
+        (Kind::Pe, None) => Ok(Types::default()),
+        (Kind::Wasm, _) => match image.segments.first() {
+            Some(code) => dwarf_types::types(&dwarf::wasm_sections(file)?, image, code.address),
+            None => Ok(Types::default()),
+        },
+        (Kind::Archive, _) => archive::types(file),
+        (Kind::Object, _) => object_types(file, image),
+        (Kind::Elf, _) => elf_types(file, image),
+    }
+}
+
+fn object_types(file: &[u8], image: &Image) -> Result<Types, LoadError> {
+    if file.starts_with(b"\x7fELF") { elf_types(file, image) } else { coff_lines::types(file, image) }
+}
+
+fn elf_types(file: &[u8], image: &Image) -> Result<Types, LoadError> {
+    match dwarf::sections(file, image)? {
+        Some(sections) => dwarf_types::types(&sections, image, 0),
+        None => Ok(Types::default()),
     }
 }
 

@@ -2,8 +2,9 @@
 
 use object::read::archive::ArchiveFile;
 
-use super::{Kind, LoadError, kind, object_file, object_lines};
+use super::{Kind, LoadError, kind, object_file, object_lines, object_types};
 use crate::model::{Image, LineRange, Lines};
+use crate::types::Types;
 
 /// The objects of the archive that have functions, each at addresses of its own. What is no object is left out, such as
 /// the metadata of a crate or an entry of an import library.
@@ -51,6 +52,14 @@ pub(super) fn lines(file: &[u8]) -> Result<Lines, LoadError> {
     let mut all = Lines::default();
     for (data, image) in objects(file)? {
         add(&mut all, object_lines(data, &image)?);
+    }
+    Ok(all)
+}
+
+pub(super) fn types(file: &[u8]) -> Result<Types, LoadError> {
+    let mut all = Types::default();
+    for (data, image) in objects(file)? {
+        all.add(object_types(data, &image)?);
     }
     Ok(all)
 }

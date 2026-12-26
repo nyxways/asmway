@@ -21,6 +21,11 @@ pub(super) fn register(number: u8, sp: bool) -> Option<Reg> {
     }
 }
 
+/// The register of a number in debug information, where 31 is sp.
+pub(crate) fn register_number(number: u8) -> Option<Reg> {
+    if number < 32 { register(number, true) } else { None }
+}
+
 /// The number that an instruction has for the register. sp is 31.
 pub(super) fn number(reg: Reg) -> u8 {
     match reg.0 {
