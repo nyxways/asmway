@@ -5,16 +5,16 @@ use std::path::Path;
 use std::thread;
 
 use asmway_core::index::{self, Index, Source};
-use asmway_core::model::{Evidence, Function, Image};
+use asmway_core::model::{Evidence, Image};
 use asmway_core::show::Detail;
-use asmway_core::types::Types;
 use asmway_core::{
-    chart, diff as stages, export as tree, fields, given, names, rank, reasons, remarks, report, show as view, types,
+    chart, diff as stages, export as tree, fields, given, names, parallel, rank, reasons, remarks, report,
+    show as view, types,
 };
 
 use crate::Answer;
 use crate::args::Args;
-use crate::files::{Build, function, open, quoted, unread, which, with_legend};
+use crate::files::{Build, function, open, open_with_types, quoted, unread, which, with_legend};
 
 /// Functions with findings that are shown without `--all`.
 const SHOWN: usize = 20;
@@ -77,26 +77,19 @@ fn decode(bytes: &[u8]) -> String {
     char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
 }
 
-/// Both take long for a large build, so they are read at once.
-fn with_types<'a>(build: &'a Build, name: &str) -> Result<(&'a Function, Types), String> {
-    thread::scope(|scope| {
-        let types = scope.spawn(|| build.types());
-        let function = function(build, name)?;
-        Ok((function, types.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))))
-    })
-}
-
 pub(crate) fn show(args: &Args) -> Result<String, String> {
     let [file, name] = args.plain.as_slice() else { return Err(which(args, "function")) };
-    let build = open(file)?;
-    let Build { image, lines, .. } = &build;
     if args.has("--chart") {
+        let build = open(file)?;
+        let image = &build.image;
         let function = function(&build, name)?;
         let mut body = stages::body(image, function);
         image.label_body(&mut body);
         return Ok(with_legend(chart::chart(image, function, &body), [&build]));
     }
-    let (function, types) = with_types(&build, name)?;
+    let (build, types) = open_with_types(file)?;
+    let Build { image, lines, .. } = &build;
+    let function = function(&build, name)?;
     let mut body = stages::body(image, function);
     image.label_body(&mut body);
     let fields = fields::of(image, function, &body.cfg, &types);
@@ -120,8 +113,8 @@ pub(crate) fn why(args: &Args) -> Result<String, String> {
     let digits = offset.trim_start_matches('@').trim_start_matches("0x");
     let offset = u64::from_str_radix(digits, 16)
         .map_err(|_| format!("{offset} is not an offset such as @1f\n{}", offsets(file, name)))?;
-    let build = open(file)?;
-    let (function, types) = with_types(&build, name)?;
+    let (build, types) = open_with_types(file)?;
+    let function = function(&build, name)?;
     let Build { image, lines, .. } = &build;
     let mut body = stages::body(image, function);
     image.label_body(&mut body);
@@ -140,17 +133,18 @@ pub(crate) fn export(args: &Args) -> Result<String, String> {
     if fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_some()) {
         return Err(format!("{folder}: is not empty, give a new folder"));
     }
-    let build = open(file)?;
+    let (build, types) = open_with_types(file)?;
     let Build { image, lines, .. } = &build;
-    let mut files = tree::export(image, lines, &build.types(), args.has("--all"));
+    let mut files = tree::export(image, lines, &types, args.has("--all"));
     let text = index::calls(&Index::new(vec![Source { name: file, image, lines }]));
     files.push(tree::TextFile { path: "calls.txt".to_owned(), text });
-    for file in files {
+    let write = |file: &tree::TextFile| {
         let path = root.join(&file.path);
-        let text = with_legend(file.text, [&build]);
+        let text = with_legend(file.text.clone(), [&build]);
         let written = path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(&path, text));
-        written.map_err(|e| format!("{}: {e}", path.display()))?;
-    }
+        written.map_err(|e| format!("{}: {e}", path.display()))
+    };
+    parallel::map(files.len(), |at| files.get(at).map_or(Ok(()), write)).into_iter().collect::<Result<(), _>>()?;
     Ok(format!("{}\n", root.join("index.md").display()))
 }
 

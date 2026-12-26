@@ -9,29 +9,41 @@ use super::{
     Known, LoadError, MAX_NAMES, a64_stubs, fixed_pointers, functions, name, pdb, pdb_types, u32_at, variables,
 };
 use crate::model::{Arch, Image, Segment};
+use crate::parallel::both;
 
 /// The most memory that the sections of one image may ask for.
 const MAX_IMAGE: u64 = 1 << 29;
 /// In the flags of `UNWIND_INFO`, which are above the 3 bits of its version.
 const UNW_FLAG_CHAININFO: u8 = 4;
 
+/// What the debug information counts from, and the instruction set.
+pub(super) fn head(file: &[u8]) -> Result<(u64, Arch), LoadError> {
+    let parsed = PeFile64::parse(file).map_err(|_| LoadError::Damaged("PE headers"))?;
+    Ok((parsed.nt_headers().optional_header().image_base(), arch(&parsed)))
+}
+
+fn arch(parsed: &PeFile64) -> Arch {
+    if parsed.architecture() == Architecture::Aarch64 { Arch::Aarch64 } else { Arch::X86_64 }
+}
+
 pub(super) fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError> {
     let parsed = PeFile64::parse(file).map_err(|_| LoadError::Damaged("PE headers"))?;
     let header = parsed.nt_headers().optional_header();
     let base = header.image_base();
-    let arch = if parsed.architecture() == Architecture::Aarch64 { Arch::Aarch64 } else { Arch::X86_64 };
+    let arch = arch(&parsed);
     let mut image = Image { arch, base, segments: segments(&parsed, file, base)?, windows: true, ..Image::default() };
 
     let mut budget = MAX_NAMES;
     let exports = exports(&parsed, base, &mut budget)?;
-    let symbols = match debug {
+    let (symbols, named_data) = match debug {
         Some(debug) => {
             let record = parsed.pdb_info().map_err(|_| LoadError::Damaged("debug directory"))?;
             let identity = record.map(|r| pdb::Identity { guid: r.guid(), age: r.age() });
-            pdb::functions(debug, base, identity)?
+            both(|| pdb::functions(debug, base, identity), || pdb_types::variables(debug, base))
         }
-        None => Vec::new(),
+        None => (Ok(Vec::new()), Vec::new()),
     };
+    let symbols = symbols?;
     let unwound = exception_entries(&parsed, &image, base)?;
     let entry = match header.address_of_entry_point() {
         0 => Vec::new(),
@@ -41,7 +53,7 @@ pub(super) fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError
     image.functions = functions(&image.segments, &lists);
 
     let [exports, ..] = lists;
-    let data = [exports.clone(), debug.map(|debug| pdb_types::variables(debug, base)).unwrap_or_default()];
+    let data = [exports.clone(), named_data];
     image.variables = variables(&image.segments, &data);
     image.pointers = match pointers(&parsed, file, base)? {
         Some(places) => places,

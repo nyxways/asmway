@@ -9,6 +9,7 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
+use asmway_core::load::Loaded;
 use asmway_core::show::{self, Detail};
 use asmway_core::{diff, fields, load, names, types};
 
@@ -23,6 +24,10 @@ fn a_build_has_its_names() {
     let image = load::load(&file, Some(&debug)).unwrap();
     let lines = load::lines(&file, Some(&debug), &image).unwrap();
     let found = load::types(&file, Some(&debug), &image).unwrap();
+
+    // Read at the same time, they are the same.
+    let parts = load::parts(&file, Some(&debug), true).unwrap();
+    assert!(parts == Loaded { image: image.clone(), lines: Ok(lines.clone()), types: Some(Ok(found.clone())) });
 
     let mut text = String::new();
     let mut functions: Vec<_> = image

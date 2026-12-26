@@ -5,9 +5,10 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use asmway_core::given::{self, Left};
-use asmway_core::load::{LoadError, lines, load, types};
+use asmway_core::load::{LoadError, Loaded, parts, types};
 use asmway_core::model::{Function, Image, Lines};
 use asmway_core::names;
+use asmway_core::parallel;
 use asmway_core::renames::Renames;
 use asmway_core::types::Types;
 
@@ -29,8 +30,16 @@ pub(crate) fn open(path: &str) -> Result<Build, String> {
     read(path)?.ok_or_else(|| format!("{path}: has no functions"))
 }
 
+pub(crate) fn open_with_types(path: &str) -> Result<(Build, Types), String> {
+    read_parts(path, true)?.ok_or_else(|| format!("{path}: has no functions"))
+}
+
 /// `None`: an archive without functions.
 pub(crate) fn read(path: &str) -> Result<Option<Build>, String> {
+    Ok(read_parts(path, false)?.map(|(build, _)| build))
+}
+
+fn read_parts(path: &str, with_types: bool) -> Result<Option<(Build, Types)>, String> {
     let path = Path::new(path);
     let shown = path.display();
     let explain = |e| match e {
@@ -46,18 +55,18 @@ pub(crate) fn read(path: &str) -> Result<Option<Build>, String> {
     }
     let debug_path = path.with_extension("pdb");
     let mut debug = if debug_path == path { None } else { fs::read(&debug_path).ok() };
-    let mut image = match load(&file, debug.as_deref()) {
+    let Loaded { mut image, lines, types } = match parts(&file, debug.as_deref(), with_types) {
         Err(LoadError::OtherBuild) => {
             eprintln!("{}: is of another build, so names may be missing", debug_path.display());
             debug = None;
-            load(&file, None)
+            parts(&file, None, with_types)
         }
         Err(LoadError::NoCode) => return Ok(None),
         other => other,
     }
     .map_err(explain)?;
     // Without lines the rest is still true.
-    let mut lines = lines(&file, debug.as_deref(), &image).unwrap_or_else(|e| {
+    let mut lines = lines.unwrap_or_else(|e| {
         eprintln!("{}, so source lines may be missing", explain(e));
         Lines::default()
     });
@@ -73,7 +82,8 @@ pub(crate) fn read(path: &str) -> Result<Option<Build>, String> {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => eprintln!("{}: {e}", notes.display()),
     }
-    Ok(Some(Build { image, lines, renames, path: path.to_owned(), file, debug, notes }))
+    let types = types.map_or_else(Types::default, |types| types_or_none(types, path));
+    Ok(Some((Build { image, lines, renames, path: path.to_owned(), file, debug, notes }, types)))
 }
 
 /// Why a file cannot be read, and what could be meant.
@@ -167,13 +177,17 @@ pub(crate) fn with_legend<'a>(mut text: String, builds: impl IntoIterator<Item =
     text
 }
 
+fn types_or_none(types: Result<Types, LoadError>, path: &Path) -> Types {
+    types.unwrap_or_else(|_| {
+        eprintln!("{}: damaged debug information, so types are missing", path.display());
+        Types::default()
+    })
+}
+
 impl Build {
     /// Read only when a command asks for them: they are most of the debug information.
     pub(crate) fn types(&self) -> Types {
-        types(&self.file, self.debug.as_deref(), &self.image).unwrap_or_else(|_| {
-            eprintln!("{}: damaged debug information, so types are missing", self.path.display());
-            Types::default()
-        })
+        types_or_none(types(&self.file, self.debug.as_deref(), &self.image), &self.path)
     }
 
     /// The name that the user gave a function of this name.
@@ -198,18 +212,15 @@ pub(crate) fn function<'a>(build: &'a Build, text: &str) -> Result<&'a Function,
     }
     let renamed = build.renames.name(text);
     let text = renamed.as_deref().unwrap_or(text);
-    let (mut whole, mut part) = (Vec::new(), Vec::new());
-    let mut shown = String::new();
-    for function in &image.functions {
-        let Some(raw) = function.name.as_deref() else { continue };
-        names::display_into(raw, &mut shown);
-        if shown == text || raw == text {
-            whole.push((function, shown.clone()));
-        }
-        if shown.contains(text) {
-            part.push((function, shown.clone()));
-        }
-    }
+    let found = parallel::map(image.functions.len(), |at| {
+        let function = image.functions.get(at)?;
+        let raw = function.name.as_deref()?;
+        let shown = names::display(raw);
+        (raw == text || shown.contains(text)).then_some((function, shown))
+    });
+    let part: Vec<(&Function, String)> = found.into_iter().flatten().collect();
+    let is_whole = |(function, shown): &&(&Function, String)| shown == text || function.name.as_deref() == Some(text);
+    let whole = part.iter().filter(is_whole).cloned().collect();
     for found in [whole, part] {
         match found.as_slice() {
             [] => {}

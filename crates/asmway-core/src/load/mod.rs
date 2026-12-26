@@ -16,7 +16,8 @@ mod wasm;
 
 use std::collections::BTreeMap;
 
-use crate::model::{Function, Image, Lines, Segment, Variable};
+use crate::model::{Arch, Function, Image, Lines, Segment, Variable};
+use crate::parallel::both;
 use crate::types::Types;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,9 +87,7 @@ pub fn lines(file: &[u8], debug: Option<&[u8]>, image: &Image) -> Result<Lines, 
 /// When the debug information is damaged.
 pub fn types(file: &[u8], debug: Option<&[u8]>, image: &Image) -> Result<Types, LoadError> {
     match (kind(file)?, debug) {
-        (Kind::Pe, Some(debug)) => {
-            pdb_types::types(debug, image.base, image.arch).ok_or(LoadError::Damaged("PDB debug information"))
-        }
+        (Kind::Pe, Some(debug)) => pdb_types(debug, image.base, image.arch),
         (Kind::Pe, None) => Ok(Types::default()),
         (Kind::Wasm, _) => match image.segments.first() {
             Some(code) => dwarf_types::types(&dwarf::wasm_sections(file)?, image, code.address),
@@ -98,6 +97,38 @@ pub fn types(file: &[u8], debug: Option<&[u8]>, image: &Image) -> Result<Types, 
         (Kind::Object, _) => object_types(file, image),
         (Kind::Elf, _) => elf_types(file, image),
     }
+}
+
+fn pdb_types(debug: &[u8], base: u64, arch: Arch) -> Result<Types, LoadError> {
+    pdb_types::types(debug, base, arch).ok_or(LoadError::Damaged("PDB debug information"))
+}
+
+/// What `load`, `lines` and `types` give for one build.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Loaded {
+    pub image: Image,
+    pub lines: Result<Lines, LoadError>,
+    /// `None`: not asked for.
+    pub types: Option<Result<Types, LoadError>>,
+}
+
+/// The parts of a build, read at the same time as far as none needs another.
+///
+/// # Errors
+/// When `file` cannot be read, or when `debug` has no functions that can be.
+pub fn parts(file: &[u8], debug: Option<&[u8]>, with_types: bool) -> Result<Loaded, LoadError> {
+    if let (Kind::Pe, Some(debug)) = (kind(file)?, debug) {
+        // A PDB needs only this of the image.
+        let (base, arch) = pe::head(file)?;
+        let types = || with_types.then(|| pdb_types(debug, base, arch));
+        let ((image, lines), types) =
+            both(|| both(|| pe::load(file, Some(debug)), || pdb_lines::lines(debug, base)), types);
+        return Ok(Loaded { image: image?, lines, types });
+    }
+    let image = load(file, debug)?;
+    let of_types = || with_types.then(|| types(file, debug, &image));
+    let (lines, types) = both(|| lines(file, debug, &image), of_types);
+    Ok(Loaded { image, lines, types })
 }
 
 fn object_types(file: &[u8], image: &Image) -> Result<Types, LoadError> {

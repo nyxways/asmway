@@ -15,7 +15,7 @@ pub use report::{calls, definitions, definitions_json, path, path_chart, path_js
 pub use report::{tree, tree_chart, tree_json};
 
 use crate::model::{Image, Lines};
-use crate::names;
+use crate::{names, parallel};
 
 /// One of the files that are read together.
 #[derive(Clone, Copy)]
@@ -129,8 +129,10 @@ impl<'a> Index<'a> {
         let functions = image.functions.iter().map(|f| (Kind::Function, f.address, Some(f.size), f.name.as_deref()));
         let variables = image.variables.iter().map(|v| (Kind::Variable, v.address, v.size, Some(v.name.as_str())));
         let given = |address: u64| image.given.places.get(&address)?.name.as_ref();
+        let all: Vec<_> = functions.chain(variables).collect();
+        let shown = parallel::map(all.len(), |at| all.get(at).and_then(|one| one.3).map(names::display));
         let mut places = Vec::new();
-        for (kind, address, size, raw) in functions.chain(variables) {
+        for ((kind, address, size, raw), shown) in all.into_iter().zip(shown) {
             let defined = Defined { file, address, size };
             // Only the names that compilers make mean the same thing wherever they are: two files of C can each have a `static`
             // of one name.
@@ -144,7 +146,7 @@ impl<'a> Index<'a> {
                 }
                 at
             } else {
-                let own = raw.map_or_else(|| format!("0x{address:x}"), names::display);
+                let own = shown.unwrap_or_else(|| format!("0x{address:x}"));
                 let (name, plain) = match given(address) {
                     Some(name) => (name.clone(), Some(own)),
                     None => (own, None),
