@@ -3,6 +3,8 @@ title: cycles compares the two runs of a turn, so that a busy machine hides less
 priority: 3
 kind: feature
 area: run
+owner: Ore U
+branch: feature/paired-cycles
 ---
 
 ## Why
