@@ -58,7 +58,8 @@ pub(super) struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     pub(super) fn new(records: Records<'a>, arch: Arch) -> Self {
-        let mut whole = HashMap::new();
+        // About one record in four is a type with a name. Growing takes the hash of every name again.
+        let mut whole = HashMap::with_capacity(records.items.len() / 4);
         for (index, record) in (records.first..).zip(&records.items) {
             let mut bytes = Bytes(record);
             let kind =

@@ -138,7 +138,8 @@ struct Types<'a> {
 
 impl<'a> Types<'a> {
     fn new(records: Records<'a>) -> Self {
-        let mut whole = HashMap::new();
+        // As for the types.
+        let mut whole = HashMap::with_capacity(records.items.len() / 4);
         for &record in &records.items {
             if let (Some((false, size)), Some(name)) = (sized(record), type_key(record)) {
                 whole.entry(name).or_insert(size);

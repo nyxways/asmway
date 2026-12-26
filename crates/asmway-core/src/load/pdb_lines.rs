@@ -181,20 +181,13 @@ impl<'a> Bytes<'a> {
 
 /// Where the first zero byte is.
 ///
-/// WHY: most names are longer than 32 bytes. A chunk is looked at as a whole, without a way out in the middle, so that LLVM
-/// makes vectors of it.
+/// WHY: a chunk is asked as a whole whether it has one, and only then where. LLVM makes a vector comparison of the first
+/// question. When the loop asks for the place, it makes a branch for each byte instead.
 fn zero(bytes: &[u8]) -> Option<usize> {
-    const LEN: u8 = 32;
-    let first = |chunk: &[u8]| {
-        let place = |(at, &byte): (u8, &u8)| if byte == 0 { at } else { LEN };
-        usize::from((0..LEN).zip(chunk).map(place).fold(LEN, u8::min))
-    };
-    let (chunks, rest) = bytes.as_chunks::<{ LEN as usize }>();
-    let found = |(at, chunk): (usize, &[u8; LEN as usize])| {
-        Some(at * chunk.len() + Some(first(chunk)).filter(|&at| at < chunk.len())?)
-    };
-    let after = bytes.len() - rest.len();
-    chunks.iter().enumerate().find_map(found).or_else(|| Some(after + rest.iter().position(|&byte| byte == 0)?))
+    let (chunks, _) = bytes.as_chunks::<16>();
+    let has_none = |chunk: &&[u8; 16]| chunk.iter().fold(0, |any, &byte| any | u8::from(byte == 0)) == 0;
+    let before = chunks.iter().take_while(has_none).count() * 16;
+    bytes.get(before..)?.iter().position(|&byte| byte == 0).map(|at| before + at)
 }
 
 /// The records of the type or the ID stream, by their index.

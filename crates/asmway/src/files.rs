@@ -198,11 +198,19 @@ pub(crate) fn function<'a>(build: &'a Build, text: &str) -> Result<&'a Function,
     }
     let renamed = build.renames.name(text);
     let text = renamed.as_deref().unwrap_or(text);
-    let named: Vec<(&Function, String)> =
-        image.functions.iter().filter_map(|f| Some((f, names::display(f.name.as_deref()?)))).collect();
-    let whole = named.iter().filter(|(f, shown)| shown == text || f.name.as_deref() == Some(text));
-    let part = named.iter().filter(|(_, shown)| shown.contains(text));
-    for found in [whole.collect::<Vec<_>>(), part.collect()] {
+    let (mut whole, mut part) = (Vec::new(), Vec::new());
+    let mut shown = String::new();
+    for function in &image.functions {
+        let Some(raw) = function.name.as_deref() else { continue };
+        names::display_into(raw, &mut shown);
+        if shown == text || raw == text {
+            whole.push((function, shown.clone()));
+        }
+        if shown.contains(text) {
+            part.push((function, shown.clone()));
+        }
+    }
+    for found in [whole, part] {
         match found.as_slice() {
             [] => {}
             [(function, _)] => return Ok(function),
@@ -218,7 +226,8 @@ pub(crate) fn function<'a>(build: &'a Build, text: &str) -> Result<&'a Function,
     }
     let error = format!("no function has {text} in its name");
     let path = build.path.to_string_lossy();
-    Err(not_found(&error, text, named.iter().map(|(_, shown)| shown.as_str()), &path, [image]))
+    let named: Vec<String> = image.functions.iter().filter_map(|f| f.name.as_deref()).map(names::display).collect();
+    Err(not_found(&error, text, named.iter().map(String::as_str), &path, [image]))
 }
 
 #[cfg(test)]

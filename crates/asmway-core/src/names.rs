@@ -1,5 +1,7 @@
 //! What symbol names say.
 
+use std::fmt::Write;
+
 use crate::model::CheckKind;
 use rustc_demangle::try_demangle;
 
@@ -58,18 +60,31 @@ fn distance(one: &[char], other: &[char]) -> usize {
 /// For people: demangled, without hashes. Rust names from a PDB are shown as Rust writes them.
 #[must_use]
 pub fn display(raw: &str) -> String {
+    let mut text = String::new();
+    display_into(raw, &mut text);
+    text
+}
+
+/// The same in place of what `text` has, for many names in one buffer.
+pub fn display_into(raw: &str, text: &mut String) {
+    text.clear();
     // LLVM adds it to a private name that another unit of the same crate uses.
     let raw = match raw.rsplit_once(".llvm.") {
         Some((head, hash)) if !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit() || b == b'@') => head,
         _ => raw,
     };
+    // Most names are not longer for people, and the parts of one come in small pieces.
+    text.reserve(raw.len());
     match try_demangle(raw) {
-        Ok(name) => format!("{name:#}{}", raw.get(name.as_str().len()..).unwrap_or_default()),
-        Err(_) if has_rust_forms(raw) => {
-            let style = Style { display: true, demangled: false, fold: false };
-            rewrite(raw, style).unwrap_or_else(|| raw.to_owned())
+        Ok(name) => {
+            // A `String` takes all of it.
+            let _ = write!(text, "{name:#}{}", raw.get(name.as_str().len()..).unwrap_or_default());
         }
-        Err(_) => raw.to_owned(),
+        Err(_) => {
+            let style = Style { display: true, demangled: false, fold: false };
+            let rewritten = if has_rust_forms(raw) { rewrite(raw, style) } else { None };
+            text.push_str(rewritten.as_deref().unwrap_or(raw));
+        }
     }
 }
 
