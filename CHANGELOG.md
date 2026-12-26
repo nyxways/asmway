@@ -20,6 +20,7 @@ All notable changes to this project are written here. The format follows [Keep a
 
 - `asmway` alone shows what to start with, and an error says what to write instead, such as a name or a command that is close to a mistyped one.
 - `show` and `why` name the variables that only the debug information names.
+- Functions that no table of a PE file has are found by the calls and the pointers to them.
 - Many more fields are named in builds without optimization.
 - `show`, `find` and `export` of a program with a large PDB take much less time.
 

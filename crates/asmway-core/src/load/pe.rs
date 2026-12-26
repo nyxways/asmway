@@ -1,12 +1,13 @@
 //! PE images: `.exe` and `.dll`.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use object::read::pe::{ImageNtHeaders, ImageOptionalHeader, Import, PeFile64};
 use object::{Architecture, LittleEndian as LE, Object, pe};
 
 use super::{
-    Known, LoadError, MAX_NAMES, a64_stubs, fixed_pointers, functions, name, pdb, pdb_types, u32_at, variables,
+    Known, LoadError, MAX_NAMES, a64_stubs, fixed_pointers, functions, hidden, name, pdb, pdb_types, u32_at, variables,
 };
 use crate::model::{Arch, Image, Segment};
 use crate::parallel::both;
@@ -44,7 +45,7 @@ pub(super) fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError
         None => (Ok(Vec::new()), Vec::new()),
     };
     let symbols = symbols?;
-    let unwound = exception_entries(&parsed, &image, base)?;
+    let (unwound, parts) = exception_entries(&parsed, &image, base)?;
     let entry = match header.address_of_entry_point() {
         0 => Vec::new(),
         rva => vec![Known { address: base.wrapping_add(rva.into()), size: None, name: None }],
@@ -66,6 +67,8 @@ pub(super) fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError
     for (address, name) in exported.chain(defined).chain(slots).chain(thunks) {
         image.names.entry(address).or_insert(name);
     }
+    // Windows wants unwind data for every other part of a function.
+    hidden::add(&mut image, &parts, arch == Arch::X86_64);
     Ok(image)
 }
 
@@ -174,27 +177,33 @@ fn exports(parsed: &PeFile64, base: u64, budget: &mut usize) -> Result<Vec<Known
         .collect())
 }
 
-fn exception_entries(parsed: &PeFile64, image: &Image, base: u64) -> Result<Vec<Known>, LoadError> {
+fn exception_entries(parsed: &PeFile64, image: &Image, base: u64) -> Result<(Vec<Known>, Vec<Range<u64>>), LoadError> {
     let Some(directory) = parsed.data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION) else {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     };
     let (rva, size) = directory.address_range();
     let table =
         image.read(base.wrapping_add(rva.into()), size as usize).ok_or(LoadError::Damaged("exception directory"))?;
     if image.arch == Arch::Aarch64 {
-        return Ok(a64_exception_entries(table, image, base));
+        return Ok((a64_exception_entries(table, image, base), Vec::new()));
     }
-    let mut known = Vec::new();
+    let (mut known, mut parts) = (Vec::new(), Vec::new());
     for entry in table.as_chunks::<12>().0 {
         let (Some(begin), Some(end), Some(unwind)) = (u32_at(entry, 0), u32_at(entry, 4), u32_at(entry, 8)) else {
             continue;
         };
         // An odd value points to another entry instead of an `UNWIND_INFO`: this is a part of that function.
-        if begin == 0 || unwind & 1 != 0 {
+        if begin == 0 {
+            continue;
+        }
+        let part = base.wrapping_add(begin.into())..base.wrapping_add(end.into());
+        if unwind & 1 != 0 {
+            parts.push(part);
             continue;
         }
         let info = image.read(base.wrapping_add(unwind.into()), 1).and_then(<[u8]>::first);
         if info.is_some_and(|byte| (byte >> 3) & UNW_FLAG_CHAININFO != 0) {
+            parts.push(part);
             continue;
         }
         known.push(Known {
@@ -203,7 +212,7 @@ fn exception_entries(parsed: &PeFile64, image: &Image, base: u64) -> Result<Vec<
             name: None,
         });
     }
-    Ok(known)
+    Ok((known, parts))
 }
 
 /// An entry of AArch64 is the start and either the unwind data packed into a word or where it lies.

@@ -74,7 +74,9 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
     pointers.sort_unstable();
     pointers.dedup();
     let base = object.relative_address_base();
-    Ok(Image { arch, base, segments, functions, names, variables, pointers, ..Image::default() })
+    let mut image = Image { arch, base, segments, functions, names, variables, pointers, ..Image::default() };
+    super::hidden::add(&mut image, &[], false);
+    Ok(image)
 }
 
 /// Writes the addresses inside the file that the dynamic linker would, and gives their places.
