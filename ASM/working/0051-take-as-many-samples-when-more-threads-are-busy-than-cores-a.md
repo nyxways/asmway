@@ -3,6 +3,8 @@ title: Take as many samples when more threads are busy than cores are chosen
 priority: 3
 kind: bug
 area: run
+owner: Ore U
+branch: fix/busy-samples
 ---
 
 ## Why
