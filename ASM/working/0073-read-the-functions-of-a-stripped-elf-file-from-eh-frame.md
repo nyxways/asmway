@@ -3,6 +3,8 @@ title: Read the functions of a stripped ELF file from .eh_frame
 priority: 3
 kind: feature
 area: load
+owner: Ore U
+branch: feature/eh-frame
 ---
 
 ## Why
