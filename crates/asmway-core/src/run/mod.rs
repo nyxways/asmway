@@ -4,6 +4,7 @@ pub mod cache;
 pub mod calls;
 pub mod counters;
 pub mod cycles;
+mod frames;
 pub mod profile;
 pub mod saved;
 pub mod trace;
