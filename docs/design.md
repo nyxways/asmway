@@ -110,7 +110,7 @@ app::parse_header[rsp+0x28]  -  the length
 | values | for each loop, what one turn hands to the next: a step, or the longest chain of instructions, which bounds how fast the loop can go; and what is only read. `why` follows a value back to where it was written. |
 | chart | the function as a Mermaid flowchart. Above 60 nodes only the loops and the ways between them. |
 
-`show` prints the structure with the values: the outline. It has lines such as `check if <condition>: <kind>`, `memory: loads 4 bytes [..]` and `N spill loads and stores`. `--full` adds the instructions; in WebAssembly, stack code is folded into statements such as `l2 = rotl(l2, 7)`. `--chart` gives the chart instead. `export` writes a file for each function with the outline and the assembly, and no chart; a short function without loops has only the assembly.
+`show` prints the structure with the values: the outline. It has lines such as `check if <condition>: <kind>`, `memory: loads 4 bytes [..]` and `N spill loads and stores`. `--full` adds the instructions; in WebAssembly, stack code is folded into statements such as `l2 = rotl(l2, 7)`. `--chart` gives the chart instead. A loop's head names the innermost line of the user's own code, and for an inlined loop also its function and the outermost line, where it was inlined. `export` writes a file for each function with the outline and the assembly, and no chart; a short function without loops has only the assembly.
 
 ## Types and variables
 

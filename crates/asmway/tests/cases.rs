@@ -7,7 +7,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use asmway_core::fields::Fields;
 use asmway_core::model::{Image, Lines};
+use asmway_core::show::{Detail, show};
 use asmway_core::{diff, load, report};
 
 fn root() -> PathBuf {
@@ -99,6 +101,16 @@ fn cases_have_their_findings() {
     })
     .concat();
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+#[test]
+fn inlined_loops_have_lines_of_their_own() {
+    let (image, lines) = open("dispatch-two-inlined-loops", "before", "kernel.dll", Some("kernel.pdb"));
+    let kernel = image.functions.iter().find(|f| f.name.as_deref() == Some("kernel")).unwrap();
+    let text = show(&image, kernel, &diff::body(&image, kernel), &lines, &Fields::new(), Detail::Outline);
+    for place in ["before.rs:5 in kernel::sum_bytes", "before.rs:14 in kernel::count_above"] {
+        assert!(text.contains(&format!("  {place}, inlined at before.rs:24")), "{text}");
+    }
 }
 
 /// Everything but the kernel is the same library code, so a finding there is a false one.

@@ -246,7 +246,7 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
         let text = stacks.callers(name, micros).ok_or_else(|| nothing_named(&stacks, name))?;
         return Ok(with_legend(places::measured(&samples, time) + &text, [&build]).into());
     }
-    let mut out = places::text(image, &samples, &times(image, lines, &all), time, FUNCTIONS);
+    let mut out = places::text(image, lines, &samples, &times(image, lines, &all), time, FUNCTIONS);
     match counted {
         None => {}
         Some((Err(error), _)) => out.push_str(&counters_left_out(&error)),
@@ -265,7 +265,7 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
                 })
                 .collect();
             out.push('\n');
-            out.push_str(&events::text(image, &counted, counts.share, FUNCTIONS));
+            out.push_str(&events::text(image, lines, &counted, counts.share, FUNCTIONS));
         }
     }
     Ok(with_legend(out, [&build]).into())

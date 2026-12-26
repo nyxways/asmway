@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use crate::model::Image;
+use crate::model::{Image, Lines};
 use crate::run::cycles::grouped;
 use crate::run::profile::{Columns, FEW, Samples, listing, percent, total};
 
@@ -29,7 +29,7 @@ const WHOLE: u8 = 95;
 /// For each counter, the functions by their share of its hits, each with its loops, as text. At most `limit`
 /// functions for each. `share` is how much of the run was counted, in percent, where that is known.
 #[must_use]
-pub fn text(image: &Image, counted: &[Counted], share: Option<u8>, limit: usize) -> String {
+pub fn text(image: &Image, lines: &Lines, counted: &[Counted], share: Option<u8>, limit: usize) -> String {
     let mut out = String::new();
     if let Some(share) = share.filter(|&share| share < WHOLE) {
         let _ = writeln!(
@@ -41,7 +41,7 @@ pub fn text(image: &Image, counted: &[Counted], share: Option<u8>, limit: usize)
         if index > 0 {
             out.push('\n');
         }
-        one(&mut out, image, counter, limit);
+        one(&mut out, image, lines, counter, limit);
     }
     out
 }
@@ -69,7 +69,7 @@ impl Columns for Estimates {
     }
 }
 
-fn one(out: &mut String, image: &Image, counter: &Counted, limit: usize) {
+fn one(out: &mut String, image: &Image, lines: &Lines, counter: &Counted, limit: usize) {
     let interval = u128::from(counter.interval);
     let total = total(&counter.hits);
     let estimates = Estimates { total, interval };
@@ -92,7 +92,7 @@ fn one(out: &mut String, image: &Image, counter: &Counted, limit: usize) {
     if total < FEW {
         out.push_str("Too few hits to compare.\n");
     }
-    listing(out, image, &counter.hits, limit, &estimates);
+    listing(out, image, lines, &counter.hits, limit, &estimates);
 }
 
 #[cfg(test)]
@@ -112,7 +112,7 @@ mod tests {
         let shape = describe::shape(diff::body(&image, &image.functions[0]).shapes.first().unwrap());
         let colon = if shape.is_empty() { "" } else { ": " };
         assert_eq!(
-            text(&image, &[counted(Event::CacheMisses, 1000, hits, 0)], Some(95), 10),
+            text(&image, &Lines::default(), &[counted(Event::CacheMisses, 1000, hits, 0)], Some(95), 10),
             format!(
                 "measured: about 100,000 cache misses (100 hits, one in 1,000)\n \
                  95.0 %   about 95,000  kernel\n   80.0 %   about 80,000  loop at 0x1002{colon}{shape}\n\
@@ -129,7 +129,7 @@ mod tests {
             counted(Event::BranchMispredictions, 4096, Samples::default(), 2000),
         ];
         assert_eq!(
-            text(&image, &counters, None, 10),
+            text(&image, &Lines::default(), &counters, None, 10),
             "measured: about 4,096 cache misses (1 hit, one in 4,096)\n\
              1 hit was lost.\nToo few hits to compare.\n\
              100.0 %  about 4,096  other\n\
@@ -137,9 +137,9 @@ mod tests {
              measured: about 0 branch mispredictions (0 hits, one in 4,096)\n\
              2,000 hits were lost.\nToo few hits to compare.\n"
         );
-        assert_eq!(text(&image, &[], None, 10), "");
+        assert_eq!(text(&image, &Lines::default(), &[], None, 10), "");
         assert_eq!(
-            text(&image, &[], Some(94), 10),
+            text(&image, &Lines::default(), &[], Some(94), 10),
             "The processor stopped counting on the way: only 94 % of the run is in these counts. Run it again.\n"
         );
     }
@@ -148,7 +148,7 @@ mod tests {
     fn huge_numbers_do_not_overflow() {
         let image = image();
         let hits = samples(&[(0x1010, u64::MAX), (0x1009, u64::MAX)], &[("a.dll", u64::MAX)]);
-        let out = text(&image, &[counted(Event::CacheMisses, u64::MAX, hits, u64::MAX)], None, 1);
+        let out = text(&image, &Lines::default(), &[counted(Event::CacheMisses, u64::MAX, hits, u64::MAX)], None, 1);
         assert!(out.contains(" 33.3 %  "), "{out}");
     }
 }

@@ -3,7 +3,9 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 
-use crate::model::{Body, Change, Evidence, Finding, Frame, FunctionDiff, Image, Reason, Remark, RemarkKind, Source};
+use crate::model::{
+    Body, Change, Evidence, Finding, Frame, FunctionDiff, Image, Lines, Reason, Remark, RemarkKind, Source,
+};
 use crate::names;
 
 const SOURCES: usize = 4;
@@ -127,6 +129,53 @@ pub(crate) fn is_users(path: &str) -> bool {
     let toolchain = path.starts_with("/rustc/") && path.contains("/library/");
     let system = ["/usr/include/", "/usr/lib/", "/usr/local/include/"].iter().any(|at| path.starts_with(at));
     !path.is_empty() && !toolchain && !system && !ELSEWHERE.iter().any(|part| path.contains(part))
+}
+
+/// The frames at `address` that name a line, innermost first, each with whether its file is the user's.
+#[must_use]
+pub(crate) fn named_frames(lines: &Lines, address: u64) -> Vec<(Source, bool)> {
+    lines
+        .at(address)
+        .iter()
+        .filter_map(|frame| {
+            let file = lines.files.get(frame.file?)?;
+            (frame.line > 0).then(|| {
+                let function = frame.function.and_then(|f| lines.functions.get(f)).cloned();
+                let source = Source { file: file.clone(), line: frame.line, function };
+                (source, is_users(&normal(file)))
+            })
+        })
+        .collect()
+}
+
+/// The frame that names the user's line: the innermost one in a file of the user's, else the outermost one.
+#[must_use]
+pub(crate) fn lead_frame(frames: &[(Source, bool)]) -> Option<usize> {
+    frames.iter().position(|(_, users)| *users).or_else(|| frames.len().checked_sub(1))
+}
+
+/// The innermost line of the user's code at `address`, as diff names it.
+#[must_use]
+pub(crate) fn innermost_user(lines: &Lines, address: u64) -> Option<Source> {
+    let frames = named_frames(lines, address);
+    let at = lead_frame(&frames)?;
+    frames.into_iter().nth(at).map(|(source, _)| source)
+}
+
+/// `file:line`, with the file by its name.
+#[must_use]
+pub(crate) fn file_line(source: &Source) -> String {
+    let name = source.file.rsplit(['/', '\\']).next().unwrap_or_default();
+    format!("{name}:{}", source.line)
+}
+
+/// `file:line`, and the function after ` in` where it is known.
+#[must_use]
+pub(crate) fn located(source: &Source) -> String {
+    match &source.function {
+        Some(function) => format!("{} in {}", file_line(source), names::display(function)),
+        None => file_line(source),
+    }
 }
 
 struct File {
@@ -383,9 +432,8 @@ impl<'a> Side<'a> {
         for &address in addresses {
             let mut frames: Vec<(Source, bool)> =
                 self.evidence.lines.at(address).iter().filter_map(|frame| self.source(frame)).collect();
-            let lead = frames.iter().position(|(_, users)| *users).or_else(|| frames.len().checked_sub(1));
-            let Some(lead) = lead else { continue };
-            let (source, users) = frames.remove(lead);
+            let Some(at) = lead_frame(&frames) else { continue };
+            let (source, users) = frames.remove(at);
             keep(if users { &mut own } else { &mut outer }, source, SOURCES);
             for (source, _) in frames {
                 // Twice as many, as some can be among the leading ones too.
@@ -479,6 +527,27 @@ mod tests {
             files: vec![LIBRARY.to_owned(), USER.to_owned()],
             functions: vec!["kernel".to_owned()],
         }
+    }
+
+    #[test]
+    fn innermost_user_is_the_user_frame_nearest_the_code() {
+        let frame = |file, line, function| Frame { file: Some(file), line, function: Some(function) };
+        let lines = Lines {
+            ranges: Ranges::of([
+                (0x10, 0x14, vec![frame(0, 180, 0), frame(1, 5, 1), frame(2, 20, 2)]),
+                (0x20, 0x24, vec![frame(0, 7, 0)]),
+            ]),
+            files: vec![LIBRARY.to_owned(), "C:\\work\\kernel.rs".to_owned(), "C:\\work\\dispatch.rs".to_owned()],
+            functions: vec!["core::iter::next".to_owned(), "inner".to_owned(), "dispatch".to_owned()],
+        };
+        let at = |file: &str, line, function: &str| Source {
+            file: file.to_owned(),
+            line,
+            function: Some(function.to_owned()),
+        };
+        assert_eq!(innermost_user(&lines, 0x10), Some(at("C:\\work\\kernel.rs", 5, "inner")));
+        assert_eq!(innermost_user(&lines, 0x20), Some(at(LIBRARY, 7, "core::iter::next")));
+        assert_eq!(innermost_user(&lines, 0x30), None);
     }
 
     fn source(file: &str, line: u32) -> Source {

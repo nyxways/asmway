@@ -14,6 +14,7 @@ All notable changes to this project are written here. The format follows [Keep a
 - `refs` of a field, such as `app::Store.items`.
 - `show`, `why` and `cache` take the address of a function that has no name.
 - `profile --callers <function>`, which follows the time of a function up through its callers, for a run or a saved file.
+- `show` and `profile` name the line and the function that a loop is from when it was inlined.
 - `asmway help <command>`, `--help` after a command, and `--version`.
 
 ### Changed

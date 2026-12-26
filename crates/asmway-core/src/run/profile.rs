@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use crate::model::{Body, Function, Image};
+use crate::model::{Body, Function, Image, Lines};
+use crate::reasons::{innermost_user, located};
 use crate::run::calls::{Caller, NO_FUNCTION, Time, Times};
 use crate::run::cycles::grouped;
 use crate::{describe, diff, names};
@@ -102,7 +103,7 @@ pub fn measured(samples: &Samples, time: Duration) -> String {
 /// The functions by their share of the samples, each with its loops and who called it, then the functions that take
 /// time in what they call, as text. At most `limit` functions in each list.
 #[must_use]
-pub fn text(image: &Image, samples: &Samples, times: &Times, time: Duration, limit: usize) -> String {
+pub fn text(image: &Image, lines: &Lines, samples: &Samples, times: &Times, time: Duration, limit: usize) -> String {
     let total = total(samples);
     let mut out = measured(samples, time);
     if times.cut.saturating_mul(100) >= times.samples && times.cut > 0 {
@@ -112,7 +113,7 @@ pub fn text(image: &Image, samples: &Samples, times: &Times, time: Duration, lim
     if total > 0 {
         out.push_str("   self    total\n");
     }
-    let shown = listing(&mut out, image, samples, limit, &Shares { total, times });
+    let shown = listing(&mut out, image, lines, samples, limit, &Shares { total, times });
 
     let mut around: Vec<(&String, &Time)> = times
         .functions
@@ -134,6 +135,7 @@ pub fn text(image: &Image, samples: &Samples, times: &Times, time: Duration, lim
 pub(super) fn listing(
     out: &mut String,
     image: &Image,
+    lines: &Lines,
     samples: &Samples,
     limit: usize,
     columns: &dyn Columns,
@@ -162,7 +164,7 @@ pub(super) fn listing(
         let _ = writeln!(out, "{}  {name}", columns.function(hits.count, &name));
         columns.notes(out, &name, false);
         if let Some(function) = function {
-            loops(out, image, &diff::body(image, function), &hits.at, total, columns);
+            loops(out, image, lines, &diff::body(image, function), &hits.at, total, columns);
         }
         names.insert(name);
     }
@@ -231,7 +233,15 @@ pub(super) fn percent(count: u128, total: u128) -> String {
 }
 
 /// The loops that hold 1 % of all samples or more, those of inner loops included. The share shown is the loop's own.
-fn loops(out: &mut String, image: &Image, body: &Body, at: &[(u64, u64)], total: u128, columns: &dyn Columns) {
+fn loops(
+    out: &mut String,
+    image: &Image,
+    lines: &Lines,
+    body: &Body,
+    at: &[(u64, u64)],
+    total: u128,
+    columns: &dyn Columns,
+) {
     let cfg = &body.cfg;
     // Larger loops first, so that the innermost one is written last.
     let mut by_size: Vec<_> = body.loops.iter().enumerate().collect();
@@ -290,14 +300,15 @@ fn loops(out: &mut String, image: &Image, body: &Body, at: &[(u64, u64)], total:
         let colon = if words.is_empty() { "" } else { ": " };
         let note = image.given.places.get(&header).map(|label| format!("  ; {}", label.text())).unwrap_or_default();
         let indent = depth.saturating_add(1).saturating_mul(2);
-        let _ = writeln!(out, "{:indent$}{}  loop at {header:#x}{colon}{words}{note}", "", columns.part(own));
+        let place = innermost_user(lines, header).map(|line| format!("  {}", located(&line))).unwrap_or_default();
+        let _ = writeln!(out, "{:indent$}{}  loop at {header:#x}{place}{colon}{words}{note}", "", columns.part(own));
     }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::model::Segment;
+    use crate::model::{Frame, Ranges, Segment};
     use iced_x86::code_asm::*;
 
     /// `kernel` at 0x1000 with a loop at 0x1002 and padding after its end, then `other` at 0x1010.
@@ -330,7 +341,7 @@ pub(super) mod tests {
 
     /// Without calls.
     fn plain(image: &Image, samples: &Samples, limit: usize) -> String {
-        text(image, samples, &Times::default(), Duration::from_millis(1234), limit)
+        text(image, &Lines::default(), samples, &Times::default(), Duration::from_millis(1234), limit)
     }
 
     #[test]
@@ -360,7 +371,14 @@ pub(super) mod tests {
             .into(),
         };
         assert_eq!(
-            text(&image, &samples(&[(0x1010, 60)], &[("a.dll", 40)]), &times, Duration::from_millis(1234), 10),
+            text(
+                &image,
+                &Lines::default(),
+                &samples(&[(0x1010, 60)], &[("a.dll", 40)]),
+                &times,
+                Duration::from_millis(1234),
+                10,
+            ),
             "measured: 100 samples, 1,234 ms of processor time\n\
              The calls of 5.0 % of the samples are known in part only.\n   self    total\n 60.0 %   80.0 %  other\n    \
              80 % of it called from open, through insert\n    20 % of it called from an unknown function\n\
@@ -382,6 +400,23 @@ pub(super) mod tests {
                  Other modules:\n  5.0 %  ntdll.dll\n"
             )
         );
+    }
+
+    #[test]
+    fn a_loop_names_its_innermost_line_of_the_user() {
+        let image = image();
+        let frames = vec![
+            Frame { file: Some(0), line: 5, function: Some(0) },
+            Frame { file: Some(1), line: 20, function: Some(1) },
+        ];
+        let lines = Lines {
+            ranges: Ranges::of([(0x1002, 0x1005, frames)]),
+            files: vec!["C:\\work\\kernel.rs".to_owned(), "C:\\work\\dispatch.rs".to_owned()],
+            functions: vec!["inner".to_owned(), "dispatch".to_owned()],
+        };
+        let out =
+            text(&image, &lines, &samples(&[(0x1002, 60)], &[]), &Times::default(), Duration::from_millis(1234), 10);
+        assert!(out.contains("loop at 0x1002  kernel.rs:5 in inner"), "{out}");
     }
 
     #[test]

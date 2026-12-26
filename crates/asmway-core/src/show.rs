@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::fields::{Fields, beside};
 use crate::given::Label;
 use crate::model::{Arch, Body, Check, CheckKind, Class, Flow, Function, Image, Insn, Lines, Mem, Reg, Shape};
+use crate::reasons::{file_line, innermost_user, located, named_frames};
 use crate::structure::{self, Node};
 use crate::values::{self, Carried, Holder, LoopValues, Turn};
 use crate::{describe, isa, names};
@@ -584,7 +585,14 @@ impl<'a> Printer<'a> {
         let mut line = if main { "loop main".to_owned() } else { "loop".to_owned() };
         let shape = self.body.shapes.get(index).map(describe::shape).unwrap_or_default();
         let from = address.and_then(|address| source(self.lines, address));
-        for part in [shape, format!("L{}", index + 1), from.clone().unwrap_or_default()] {
+        let inner = address.and_then(|address| innermost_user(self.lines, address));
+        let place = match (&from, inner) {
+            (Some(from), Some(inner)) if file_line(&inner) != *from => {
+                format!("{}, inlined at {from}", located(&inner))
+            }
+            (from, _) => from.clone().unwrap_or_default(),
+        };
+        for part in [shape, format!("L{}", index + 1), place] {
             if !part.is_empty() {
                 line.push_str("  ");
                 line.push_str(&part);
@@ -994,16 +1002,9 @@ fn main_loop(body: &Body) -> Option<usize> {
 
 /// `file:line` of the outermost frame that is not in a library.
 fn source(lines: &Lines, address: u64) -> Option<String> {
-    let frames = lines.at(address);
-    let path = |file: Option<usize>| file.and_then(|file| lines.files.get(file));
-    let is_user = |file: &String| {
-        let file = file.replace('\\', "/");
-        !["/rustc/", "/rustlib/", "/.cargo/registry/"].iter().any(|part| file.contains(part))
-    };
-    let frame = frames.iter().rev().find(|frame| path(frame.file).is_some_and(is_user)).or_else(|| frames.last())?;
-    let file = path(frame.file)?;
-    let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
-    (frame.line > 0).then(|| format!("{name}:{}", frame.line))
+    let frames = named_frames(lines, address);
+    let (outer, _) = frames.iter().rev().find(|(_, users)| *users).or_else(|| frames.last())?;
+    Some(file_line(outer))
 }
 
 fn check_word(kind: CheckKind) -> &'static str {
@@ -1213,6 +1214,32 @@ mod tests {
         };
         assert_eq!(source(&lines, 0x10), Some("sum.rs:7".to_owned()));
         assert_eq!(source(&lines, 0x20), None);
+    }
+
+    #[test]
+    fn a_loop_names_its_innermost_line_of_the_user_where_it_differs() {
+        let (image, func, body) = built(|a| {
+            a.nop().unwrap();
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            a.add(rax, 1).unwrap();
+            a.cmp(rax, rdi).unwrap();
+            a.jne(top).unwrap();
+            a.ret().unwrap();
+        });
+        let frame = |file, line, function| Frame { file: Some(file), line, function: Some(function) };
+        let lines = |frames: Vec<Frame>| Lines {
+            ranges: Ranges::of([(0x1001, 0x1008, frames)]),
+            files: vec!["C:\\work\\kernel.rs".to_owned(), "C:\\work\\dispatch.rs".to_owned()],
+            functions: vec!["inner".to_owned(), "dispatch".to_owned()],
+        };
+        let fields = Fields::new();
+        let inlined = lines(vec![frame(0, 5, 0), frame(1, 20, 1)]);
+        let text = show(&image, &func, &body, &inlined, &fields, Detail::Outline);
+        assert!(text.contains("L1  kernel.rs:5 in inner, inlined at dispatch.rs:20"), "{text}");
+        let direct = lines(vec![frame(0, 5, 0)]);
+        let text = show(&image, &func, &body, &direct, &fields, Detail::Outline);
+        assert!(!text.contains(" in inner"), "{text}");
     }
 
     fn built(assemble: impl FnOnce(&mut CodeAssembler)) -> (Image, Function, Body) {

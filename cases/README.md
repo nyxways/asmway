@@ -49,6 +49,7 @@ The table is what the machine code shows with rustc 1.98.1 (LLVM 22.1.8), `-C op
 | `histogram-lanes` | | a loop that adds up the four tables, a second `memset` and a stack probe before the loops |
 | `helper-not-inlined` | the vector loop over the cells | a call for each cell |
 | `c-interval-merge` | nothing | nothing: the same loops, one of them over a pointer in place of an index |
+| `dispatch-two-inlined-loops` | nothing | nothing: the same instructions. Two loops from two inlined functions, called in one line |
 
 `expected.txt` has the findings that `asmway diff` must give for `kernel`, written from the assembly before the tool gave its first answer. For the 13 cases from `arc-clone-in-loop` on, the file was made from the answer of the tool, and then compared with a reading of the assembly by one who did not know that answer. Its first line is the number of instructions on each side that can be reached, the padding inside the function included, but not the `ud2` after a panic call: when that is not right, the compiler makes other code, and the file has to be written again. `sh tools/check.sh` compares them.
 
