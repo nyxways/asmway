@@ -3,6 +3,8 @@ title: Say to a first-time user what to do next
 priority: 2
 kind: feature
 area: read
+owner: Ore U
+branch: feat/first-steps
 ---
 
 ## Why
