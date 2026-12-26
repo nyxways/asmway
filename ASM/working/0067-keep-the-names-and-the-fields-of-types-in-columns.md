@@ -3,6 +3,8 @@ title: Keep the names and the fields of types in columns
 priority: 4
 kind: perf
 area: load
+owner: Ore U
+branch: perf/type-columns
 ---
 
 ## Why
