@@ -27,13 +27,7 @@ pub fn compare(old: &[u64], new: &[u64]) -> Option<Comparison> {
     let new_median = median(&mut new.to_vec())?;
     let ratios: Vec<f64> = old.iter().zip(new).map(|(&before, &after)| ratio(before, after)).collect();
     let change = percent(ratio_median(&mut ratios.clone())?);
-    let unknown = Comparison {
-        old: old_median,
-        new: new_median,
-        change,
-        low: f64::NEG_INFINITY,
-        high: f64::INFINITY,
-    };
+    let unknown = Comparison { old: old_median, new: new_median, change, low: f64::NEG_INFINITY, high: f64::INFINITY };
     if old_median == 0 {
         return Some(unknown);
     }
@@ -252,6 +246,10 @@ mod tests {
         // Ten turns of each ratio: a resampled median is -3.485 %, -3.0 % or -2.515 %, so the range is about -3.5 to -2.5.
         assert!(comparison.low > -4.0 && comparison.high < -2.0, "{comparison:?}");
         assert!(text(&comparison).contains(", 3.0 % fewer ("), "{}", text(&comparison));
+        // The medians of the two sides alone do not show it.
+        let medians = |old: u64, new: u64| percent(ratio(old, new));
+        let (low, high) = range(&old, &new, 0.05, medians).unwrap();
+        assert!(low < 0.0 && high > 0.0, "{low} to {high}");
     }
 
     #[test]

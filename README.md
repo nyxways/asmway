@@ -244,7 +244,7 @@ asmway cycles old/app.exe new/app.exe --runs 30 -- input.bin
 measured: 1,000 -> 900 cycles, 10.0 % fewer (10.0 to 10.0 %)
 ```
 
-Each turn runs both builds once, one after the other, and the build that runs first alternates. The change is the median of the turns' ratios, with a 95 % range from resampling the turns.
+The two builds run in turn, and the change is the median of the ratios of the turns.
 
 `--cores 4-7,12` keeps the program of `profile` or `cycles` on these logical processors, with the numbers that the system gives them. Without it the program stays on the fastest kind of core.
 
