@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Threading::{
 
 use super::etw::Counting;
 use super::process::{Handle, Process, failed};
-use crate::{Counter, Module, Program, Sampled, Seen, Stopped, WatchError};
+use crate::{Counts, Module, Program, Sampled, Seen, Stopped, WatchError};
 
 /// A thread that ran for less than one part in this many of the time since the last tick counts as waiting. Being
 /// stopped costs a thread some cycles itself, so every waiting thread would otherwise look as if it ran.
@@ -110,7 +110,7 @@ pub(crate) fn sample_counted(
     program: &Program,
     interval: Duration,
     seen: &mut dyn FnMut(Seen<'_>),
-) -> Result<(Sampled, Result<Vec<Counter>, WatchError>), WatchError> {
+) -> Result<(Sampled, Result<Counts, WatchError>), WatchError> {
     let process = Process::start(program)?;
     // WHY: on an i9-13900K with Windows 11 the counters of the first core stopped 9 to 520 ms after the start and did not
     // go on, in seven of seven runs that were looked at, and the system said nothing of it. Those of the other cores
@@ -118,7 +118,8 @@ pub(crate) fn sample_counted(
     process.leave_first_core();
     let counting = Counting::start(process.id(), process.main_thread_id());
     let sampled = watch(&process, interval, seen)?;
-    Ok((sampled, counting.and_then(Counting::finish)))
+    let counts = counting.and_then(|counting| counting.finish(sampled.time));
+    Ok((sampled, counts))
 }
 
 /// Lets the started program run, and samples it until it ends.

@@ -35,6 +35,7 @@ Measured and simulated are never mixed in one number. A cache model does not kno
 - The standard output of a watched program is discarded.
 - `profile --counters` reads hardware cache misses and branch mispredictions through ETW. It needs the right to profile the system, and virtual machines often give none; without either, only the time is shown. A hit lands some instructions after the one that missed (skid).
 - With `--counters` the program stays off the first core. On an i9-13900K with Windows 11 the counters of that core stopped 9 to 520 ms after the start, without a word from the system, so that a third of the events was counted. Off it, a loop that has to mispredict 200 million times in the mean gave 200.5 to 202.0 million in three runs.
+- The counters of another core can stop too, so `--counters` says when less than 95 % of the run was counted. `TotalCycles` is counted beside the events, and its hits on the threads of the program, times the median time between two hits on one processor, are compared with the processor time that Windows gives. Runs left to themselves gave 100 %; runs held on the first core gave 0 to 25 %, with as few mispredictions. Windows accepts the sources whose names end in `Fixed`, but on that machine the two that were tried sent nothing. Nothing is said for a run under 100 ms, or where the clock does not go.
 - Cache misses are what the processor asked memory for, also ahead of the program: 10 million loads at random places in 256 MB gave 25 million.
 
 | Need | How | Limit |

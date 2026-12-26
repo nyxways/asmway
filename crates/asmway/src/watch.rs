@@ -180,8 +180,9 @@ pub(crate) fn profile(args: &[String]) -> Result<Answer, String> {
     match counted {
         None => {}
         Some((Err(error), _)) => out.push_str(&counters_left_out(&error)),
-        Some((Ok(counters), modules)) => {
-            let counted: Vec<Counted> = counters
+        Some((Ok(counts), modules)) => {
+            let counted: Vec<Counted> = counts
+                .counters
                 .into_iter()
                 .map(|counter| Counted {
                     event: match counter.event {
@@ -194,7 +195,7 @@ pub(crate) fn profile(args: &[String]) -> Result<Answer, String> {
                 })
                 .collect();
             out.push('\n');
-            out.push_str(&events::text(&image, &counted, FUNCTIONS));
+            out.push_str(&events::text(&image, &counted, counts.share, FUNCTIONS));
         }
     }
     Ok(out.into())

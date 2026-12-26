@@ -45,6 +45,15 @@ pub struct Counter {
     pub lost: u64,
 }
 
+/// What the processor counted while a program ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Counts {
+    pub counters: Vec<Counter>,
+    /// How much of the processor time of the program was counted, in percent. The counters of a core can stop on the way
+    /// without a word from the system. `None`: not known.
+    pub share: Option<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Module {
     pub path: PathBuf,
@@ -132,7 +141,7 @@ pub fn sample_counted(
     program: &Program,
     interval: Duration,
     seen: &mut dyn FnMut(Seen<'_>),
-) -> Result<(Sampled, Result<Vec<Counter>, WatchError>), WatchError> {
+) -> Result<(Sampled, Result<Counts, WatchError>), WatchError> {
     #[cfg(windows)]
     return windows::sample::sample_counted(program, interval, seen);
     #[cfg(not(windows))]

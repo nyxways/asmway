@@ -23,13 +23,22 @@ pub struct Counted {
     pub lost: u64,
 }
 
+/// A share below this many percent is said. The clocks that it comes from do not agree to the last percent.
+const WHOLE: u8 = 95;
+
 /// For each counter, the functions by their share of its hits, each with its loops, as text. At most `limit`
-/// functions for each.
+/// functions for each. `share` is how much of the run was counted, in percent, where that is known.
 #[must_use]
-pub fn text(image: &Image, counted: &[Counted], limit: usize) -> String {
+pub fn text(image: &Image, counted: &[Counted], share: Option<u8>, limit: usize) -> String {
     let mut out = String::new();
-    for counter in counted {
-        if !out.is_empty() {
+    if let Some(share) = share.filter(|&share| share < WHOLE) {
+        let _ = writeln!(
+            out,
+            "The processor stopped counting on the way: only {share} % of the run is in these counts. Run it again."
+        );
+    }
+    for (index, counter) in counted.iter().enumerate() {
+        if index > 0 {
             out.push('\n');
         }
         one(&mut out, image, counter, limit);
@@ -103,7 +112,7 @@ mod tests {
         let shape = describe::shape(diff::body(&image, &image.functions[0]).shapes.first().unwrap());
         let colon = if shape.is_empty() { "" } else { ": " };
         assert_eq!(
-            text(&image, &[counted(Event::CacheMisses, 1000, hits, 0)], 10),
+            text(&image, &[counted(Event::CacheMisses, 1000, hits, 0)], Some(95), 10),
             format!(
                 "measured: about 100,000 cache misses (100 hits, one in 1,000)\n \
                  95.0 %   about 95,000  kernel\n   80.0 %   about 80,000  loop at 0x1002{colon}{shape}\n\
@@ -120,7 +129,7 @@ mod tests {
             counted(Event::BranchMispredictions, 4096, Samples::default(), 2000),
         ];
         assert_eq!(
-            text(&image, &counters, 10),
+            text(&image, &counters, None, 10),
             "measured: about 4,096 cache misses (1 hit, one in 4,096)\n\
              1 hit was lost.\nToo few hits to compare.\n\
              100.0 %  about 4,096  other\n\
@@ -128,14 +137,18 @@ mod tests {
              measured: about 0 branch mispredictions (0 hits, one in 4,096)\n\
              2,000 hits were lost.\nToo few hits to compare.\n"
         );
-        assert_eq!(text(&image, &[], 10), "");
+        assert_eq!(text(&image, &[], None, 10), "");
+        assert_eq!(
+            text(&image, &[], Some(94), 10),
+            "The processor stopped counting on the way: only 94 % of the run is in these counts. Run it again.\n"
+        );
     }
 
     #[test]
     fn huge_numbers_do_not_overflow() {
         let image = image();
         let hits = samples(&[(0x1010, u64::MAX), (0x1009, u64::MAX)], &[("a.dll", u64::MAX)]);
-        let out = text(&image, &[counted(Event::CacheMisses, u64::MAX, hits, u64::MAX)], 1);
+        let out = text(&image, &[counted(Event::CacheMisses, u64::MAX, hits, u64::MAX)], None, 1);
         assert!(out.contains(" 33.3 %  "), "{out}");
     }
 }

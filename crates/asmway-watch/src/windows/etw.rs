@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BAD_LENGTH, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ALL_ASSIGNED,
@@ -32,12 +33,18 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcess
 use windows_sys::core::{BOOL, GUID};
 
 use super::process::{Handle, failed};
-use crate::{Counter, Event, WatchError};
+use crate::{Counter, Counts, Event, WatchError};
 
 const EVENTS: [(Event, &str); 2] =
     [(Event::CacheMisses, "CacheMisses"), (Event::BranchMispredictions, "BranchMispredictions")];
 /// Events between two hits, where the source allows it.
 const EVERY: u32 = 65_536;
+/// Goes on evenly while a thread runs, as long as the counters do.
+const CLOCK: &str = "TotalCycles";
+/// About a millisecond.
+const CLOCK_EVERY: u32 = 1 << 22;
+/// Of a shorter run, the hits of the clock say little.
+const SHORT: Duration = Duration::from_millis(100);
 const PMC_SAMPLE: u8 = 47;
 const THREAD_START: u8 = 1;
 const THREAD_RUNDOWN: u8 = 3;
@@ -50,7 +57,7 @@ const SYSTEM_PROVIDERS_BUILD: u32 = 20_348;
 static RUNNING: AtomicU64 = AtomicU64::new(0);
 
 /// The intervals that were there before, packed, for the same case. 0 for none.
-static BEFORE: [AtomicU64; EVENTS.len()] = [const { AtomicU64::new(0) }; EVENTS.len()];
+static BEFORE: [AtomicU64; EVENTS.len() + 1] = [const { AtomicU64::new(0) }; EVENTS.len() + 1];
 
 /// A running count of the events of one process.
 pub(super) struct Counting {
@@ -82,25 +89,26 @@ impl Counting {
         let intervals = Intervals::new();
         let mut counters = Vec::new();
         for (slot, &(event, source)) in chosen.iter().enumerate() {
-            counters.push((event, u64::from(intervals.set(slot, source)?)));
+            counters.push((event, u64::from(intervals.set(slot, source, EVERY)?)));
         }
-        let ids: Vec<u32> = chosen.iter().map(|(_, source)| source.id).collect();
+        let sources: Vec<u32> = chosen.iter().map(|(_, source)| source.id).collect();
+        let clock = listed.iter().find(|source| source.name.eq_ignore_ascii_case(CLOCK));
+        let clock = clock.filter(|clock| intervals.set(EVENTS.len(), clock, CLOCK_EVERY).is_ok()).map(|clock| clock.id);
         let (session, mut name) = Session::start()?;
-        // SAFETY: the array has the size that is given. The sources are of the whole machine, so no session is named.
-        let code = unsafe {
-            TraceSetInformation(
-                CONTROLTRACE_HANDLE { Value: 0 },
-                TraceProfileSourceConfigInfo,
-                ids.as_ptr().cast(),
-                size_of_val(ids.as_slice()) as u32,
-            )
-        };
-        check("choose the counters", code)?;
+        let with_clock: Vec<u32> = sources.iter().copied().chain(clock).collect();
+        // A processor with few counters may have no room for the clock.
+        let clock = clock.filter(|_| choose(&with_clock) == ERROR_SUCCESS);
+        if clock.is_none() {
+            check("choose the counters", choose(&sources))?;
+        }
         let collected = Collected {
             process,
             threads: BTreeSet::from([main_thread]),
-            hits: vec![Vec::new(); ids.len()],
-            sources: ids,
+            hits: vec![Vec::new(); sources.len()],
+            sources,
+            clock,
+            clock_goes: false,
+            ticks: Vec::new(),
         };
         let consumer = Consumer::start(&mut name, collected)?;
         // WHY: built before the providers are enabled: on a failure the fields are dropped in their order, and the
@@ -111,17 +119,52 @@ impl Counting {
         Ok(counting)
     }
 
-    /// Ends the count, after the process has ended.
-    pub(super) fn finish(mut self) -> Result<Vec<Counter>, WatchError> {
+    /// Ends the count, after the process has ended. `time` is the processor time that it took.
+    pub(super) fn finish(mut self, time: Duration) -> Result<Counts, WatchError> {
         // Stopping delivers what is still buffered, and then the reading returns.
         let lost = self.session.stop()?;
         let collected = self.consumer.finish()?;
-        Ok(self
+        // The system can take a source and send nothing of it.
+        let share = if collected.clock_goes { share(collected.ticks, time) } else { None };
+        let counters = self
             .counters
             .into_iter()
             .zip(collected.hits)
             .map(|((event, interval), hits)| Counter { event, interval, hits, lost })
-            .collect())
+            .collect();
+        Ok(Counts { counters, share })
+    }
+}
+
+/// The part of the processor time, in percent, in which the clock was counted. How fast the clock goes differs from one
+/// processor to another, so its pace is taken from the hits: the median time between two on one processor.
+fn share(mut ticks: Vec<(u16, i64)>, time: Duration) -> Option<u8> {
+    if time < SHORT {
+        return None;
+    }
+    ticks.sort_unstable();
+    let neighbours = ticks.iter().zip(ticks.iter().skip(1));
+    let mut gaps: Vec<i64> = neighbours.filter(|(a, b)| a.0 == b.0).map(|(a, b)| b.1 - a.1).collect();
+    if gaps.is_empty() {
+        return Some(0);
+    }
+    let middle = gaps.len() / 2;
+    let (_, &mut pace, _) = gaps.select_nth_unstable(middle);
+    let counted = u128::try_from(pace).ok()? * ticks.len() as u128;
+    let percent = counted * 100 / (time.as_nanos() / 100).max(1);
+    Some(u8::try_from(percent.min(100)).unwrap_or(100))
+}
+
+/// Has the processor count these sources from now on, and gives the code of the system.
+fn choose(sources: &[u32]) -> u32 {
+    // SAFETY: the array has the size that is given. The sources are of the whole machine, so no session is named.
+    unsafe {
+        TraceSetInformation(
+            CONTROLTRACE_HANDLE { Value: 0 },
+            TraceProfileSourceConfigInfo,
+            sources.as_ptr().cast(),
+            size_of_val(sources) as u32,
+        )
     }
 }
 
@@ -234,8 +277,8 @@ fn parse_sources(mut bytes: &[u8]) -> Vec<Source> {
     }
 }
 
-fn interval_within(least: u32, most: u32) -> u32 {
-    if most > 0 && least <= most { EVERY.clamp(least, most) } else { EVERY }
+fn interval_within(every: u32, least: u32, most: u32) -> u32 {
+    if most > 0 && least <= most { every.clamp(least, most) } else { every }
 }
 
 /// Puts the intervals of the whole machine back, on drop or when the console ends us.
@@ -249,12 +292,13 @@ impl Intervals {
     }
 
     /// Sets the interval of a source and gives the one that the system took.
-    fn set(&self, slot: usize, source: &Source) -> Result<u32, WatchError> {
+    fn set(&self, slot: usize, source: &Source, every: u32) -> Result<u32, WatchError> {
         // Kept before the change, so that there is no moment at which an interrupt leaves it changed.
         if let (Some(before), Some(kept)) = (query_interval(source.id), BEFORE.get(slot)) {
             kept.store(pack(&before), Ordering::SeqCst);
         }
-        let wanted = TRACE_PROFILE_INTERVAL { Source: source.id, Interval: interval_within(source.least, source.most) };
+        let wanted =
+            TRACE_PROFILE_INTERVAL { Source: source.id, Interval: interval_within(every, source.least, source.most) };
         check("set the interval of a counter", set_interval(&wanted))?;
         Ok(query_interval(source.id).map_or(wanted.Interval, |now| now.Interval))
     }
@@ -500,7 +544,10 @@ unsafe extern "system" fn record(event: *mut EVENT_RECORD) {
         // SAFETY: the record has this many bytes of data, valid for this call.
         unsafe { std::slice::from_raw_parts(event.UserData.cast::<u8>(), usize::from(event.UserDataLength)) }
     };
-    collected.record(&event.EventHeader.ProviderId, event.EventHeader.EventDescriptor.Opcode, data);
+    // SAFETY: both forms of the union are plain integers.
+    let processor = unsafe { event.BufferContext.Anonymous.ProcessorIndex };
+    let header = &event.EventHeader;
+    collected.record(&header.ProviderId, header.EventDescriptor.Opcode, (processor, header.TimeStamp), data);
 }
 
 struct Collected {
@@ -510,13 +557,26 @@ struct Collected {
     sources: Vec<u32>,
     /// For each of `sources`.
     hits: Vec<Vec<u64>>,
+    /// The source of the clock, and whether it hit any thread of the machine.
+    clock: Option<u32>,
+    clock_goes: bool,
+    /// On which processor and when it hit a thread of the process, also inside the system. In units of 100 ns.
+    ticks: Vec<(u16, i64)>,
 }
 
 impl Collected {
-    fn record(&mut self, provider: &GUID, opcode: u8, data: &[u8]) {
+    fn record(&mut self, provider: &GUID, opcode: u8, (processor, time): (u16, i64), data: &[u8]) {
         if same(provider, &PerfInfoGuid) && opcode == PMC_SAMPLE {
             let Some((address, thread, source)) = pmc_sample(data) else { return };
-            if address >= SYSTEM_SPACE || !self.threads.contains(&thread) {
+            let clock = self.clock == Some(u32::from(source));
+            self.clock_goes |= clock;
+            if !self.threads.contains(&thread) {
+                return;
+            }
+            if clock {
+                self.ticks.push((processor, time));
+            }
+            if address >= SYSTEM_SPACE {
                 return;
             }
             let at = self.sources.iter().position(|&known| known == u32::from(source));
@@ -579,18 +639,29 @@ mod tests {
 
     #[test]
     fn only_hits_of_the_process_are_kept() {
-        let mut collected =
-            Collected { process: 10, threads: BTreeSet::from([1]), sources: vec![6, 11], hits: vec![Vec::new(); 2] };
-        collected.record(&ThreadGuid, THREAD_START, &started(10, 2));
-        collected.record(&ThreadGuid, THREAD_START, &started(99, 3));
-        for data in [sample(100, 1, 6), sample(200, 2, 11), sample(300, 3, 6), sample(400, 2, 7)] {
-            collected.record(&PerfInfoGuid, PMC_SAMPLE, &data);
+        let mut collected = Collected {
+            process: 10,
+            threads: BTreeSet::from([1]),
+            sources: vec![6, 11],
+            hits: vec![Vec::new(); 2],
+            clock: Some(35),
+            clock_goes: false,
+            ticks: Vec::new(),
+        };
+        for data in [sample(100, 1, 35), sample(SYSTEM_SPACE, 1, 35), sample(100, 9, 35)] {
+            collected.record(&PerfInfoGuid, PMC_SAMPLE, (3, 50), &data);
         }
-        collected.record(&PerfInfoGuid, PMC_SAMPLE, &sample(SYSTEM_SPACE, 1, 6));
-        collected.record(&PerfInfoGuid, 46, &sample(500, 1, 6));
+        assert_eq!((collected.clock_goes, collected.ticks.as_slice()), (true, [(3, 50); 2].as_slice()));
+        collected.record(&ThreadGuid, THREAD_START, (3, 50), &started(10, 2));
+        collected.record(&ThreadGuid, THREAD_START, (3, 50), &started(99, 3));
+        for data in [sample(100, 1, 6), sample(200, 2, 11), sample(300, 3, 6), sample(400, 2, 7)] {
+            collected.record(&PerfInfoGuid, PMC_SAMPLE, (3, 50), &data);
+        }
+        collected.record(&PerfInfoGuid, PMC_SAMPLE, (3, 50), &sample(SYSTEM_SPACE, 1, 6));
+        collected.record(&PerfInfoGuid, 46, (3, 50), &sample(500, 1, 6));
         assert_eq!(collected.hits, [vec![100], vec![200]]);
-        collected.record(&ThreadGuid, THREAD_START, &started(99, 2));
-        collected.record(&PerfInfoGuid, PMC_SAMPLE, &sample(600, 2, 6));
+        collected.record(&ThreadGuid, THREAD_START, (3, 50), &started(99, 2));
+        collected.record(&PerfInfoGuid, PMC_SAMPLE, (3, 50), &sample(600, 2, 6));
         assert_eq!(collected.hits, [vec![100], vec![200]]);
     }
 
@@ -622,11 +693,21 @@ mod tests {
 
     #[test]
     fn the_interval_stays_within_the_source() {
-        assert_eq!(interval_within(4096, 1 << 30), EVERY);
-        assert_eq!(interval_within(100_000, 200_000), 100_000);
-        assert_eq!(interval_within(1, 1000), 1000);
-        assert_eq!(interval_within(0, 0), EVERY);
-        assert_eq!(interval_within(9, 3), EVERY);
+        assert_eq!(interval_within(EVERY, 4096, 1 << 30), EVERY);
+        assert_eq!(interval_within(EVERY, 100_000, 200_000), 100_000);
+        assert_eq!(interval_within(EVERY, 1, 1000), 1000);
+        assert_eq!(interval_within(EVERY, 0, 0), EVERY);
+        assert_eq!(interval_within(EVERY, 9, 3), EVERY);
+    }
+
+    #[test]
+    fn the_share_that_was_counted() {
+        // One each millisecond, on one processor after the other.
+        let ticks = |count: i64| (0..count).map(|at| ((at / 50) as u16, at * 10_000)).collect::<Vec<_>>();
+        let of = |count, time| share(ticks(count), Duration::from_millis(time));
+        assert_eq!((of(100, 100), of(100, 400), of(300, 200)), (Some(100), Some(25), Some(100)));
+        assert_eq!((of(9, 1000), of(1, 1000), of(0, 1000)), (Some(0), Some(0), Some(0)));
+        assert_eq!(of(99, 99), None);
     }
 
     #[test]

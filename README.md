@@ -115,7 +115,7 @@ With what they call:
 
 The files are JSON, with the times of each run in microseconds.
 
-`--counters` adds estimated cache misses and branch mispredictions for each function and loop, where the account may profile the system and the machine counts them. A hit lands some instructions after the one that missed (skid). Cache misses include what the processor fetched ahead, so they can be more than the loads.
+`--counters` adds estimated cache misses and branch mispredictions for each function and loop, where the account may profile the system and the machine counts them. A hit lands some instructions after the one that missed (skid). Cache misses include what the processor fetched ahead, so they can be more than the loads. When the processor stopped counting on the way, the report says how much of the run was counted.
 
 Whether a change made it faster:
 
