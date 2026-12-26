@@ -3,6 +3,8 @@ title: Read the parts of a build at the same time
 priority: 2
 kind: perf
 area: load
+owner: Ore U
+branch: perf/parallel
 ---
 
 ## Why
