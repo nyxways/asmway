@@ -3,6 +3,8 @@ title: show and profile name the source line inside inlined functions
 priority: 2
 kind: feature
 area: read
+owner: Ore U
+branch: feature/inlined-lines
 ---
 
 ## Why
