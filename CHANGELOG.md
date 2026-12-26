@@ -4,6 +4,8 @@ All notable changes to this project are written here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-26
+
 ### Added
 
 - `diff`, which says what appeared in and went away from the functions and loops of two builds: checks, calls, divisions, spills, vector width, unrolling and more, as text or JSON.
