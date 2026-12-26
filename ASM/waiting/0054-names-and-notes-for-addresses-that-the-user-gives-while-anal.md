@@ -3,6 +3,7 @@ title: Names and notes for addresses that the user gives while analyzing
 priority: 3
 kind: feature
 area: read
+waits-on: #ASM-56
 ---
 
 ## Why
