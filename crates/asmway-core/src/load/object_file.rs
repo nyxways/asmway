@@ -271,7 +271,10 @@ pub(super) fn load(file: &[u8], base: u64) -> Result<(Image, u64), LoadError> {
     pointers.retain(|place| !slots.contains(place));
     pointers.sort_unstable();
     pointers.dedup();
-    Ok((Image { arch, segments, functions, names, thread_offsets, variables, pointers, ..Image::default() }, after))
+    let windows = object.format() == object::BinaryFormat::Coff;
+    let image =
+        Image { arch, segments, functions, names, thread_offsets, variables, pointers, windows, ..Image::default() };
+    Ok((image, after))
 }
 
 /// (executable, writable) of a section that is in memory when the program runs. `None` for the others.

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::model::{Body, Function, Image, Lines};
 use crate::reasons::{is_users, normal};
 use crate::types::{self, Types};
-use crate::{describe, diff, show};
+use crate::{describe, diff, fields, show};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextFile {
@@ -181,14 +181,20 @@ fn page(image: &Image, lines: &Lines, types: &Types, entry: &Entry<'_>, body: &B
         plural(body.cfg.insns.len(), "instruction"),
         plural(body.loops.len(), "loop"),
     ));
+    let fields = fields::of(image, function, &body.cfg, types);
     let locals = types::locals(types, function, image.arch);
     if !locals.is_empty() {
         section(&mut text, "Variables", "text", &locals);
     }
     if !body.loops.is_empty() || body.cfg.insns.len() >= MIN_OUTLINE {
-        section(&mut text, "Outline", "text", &show::show(image, function, body, lines, show::Detail::Outline));
+        section(
+            &mut text,
+            "Outline",
+            "text",
+            &show::show(image, function, body, lines, &fields, show::Detail::Outline),
+        );
     }
-    section(&mut text, "Code", "asm", &show::show(image, function, body, lines, show::Detail::Full));
+    section(&mut text, "Code", "asm", &show::show(image, function, body, lines, &fields, show::Detail::Full));
     text
 }
 
@@ -689,6 +695,7 @@ mod tests {
             list,
             locals: [(0x1000, vec![local])].into(),
             globals: [(0x2000, global.clone()), (0x2008, global)].into(),
+            ..Types::default()
         };
         let mut image = image(&[Some("f")]);
         let variable = |address, name: &str| Variable { address, size: Some(8), name: name.to_owned() };

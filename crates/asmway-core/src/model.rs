@@ -28,6 +28,8 @@ pub struct Image {
     pub pointers: Vec<u64>,
     /// What the user calls places of it.
     pub given: crate::given::Given,
+    /// Made for Windows, where a call keeps other registers.
+    pub windows: bool,
     /// What only a WebAssembly module has.
     pub wasm: Option<Wasm>,
 }

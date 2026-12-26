@@ -55,6 +55,12 @@ impl Asked {
         with_legend(text, &self.builds)
     }
 
+    /// Those of each file when one of the symbols is a variable, and else none.
+    fn types(&self, index: &Index<'_>, symbols: &[usize]) -> Vec<Types> {
+        let is_variable = |at: &usize| index.symbols.get(*at).is_some_and(|symbol| symbol.kind == Kind::Variable);
+        if symbols.iter().any(is_variable) { self.builds.iter().map(Build::types).collect() } else { Vec::new() }
+    }
+
     fn limit(&self) -> Option<usize> {
         (!self.args.has("--all")).then_some(SHOWN)
     }
@@ -98,12 +104,7 @@ pub(crate) fn def(args: &[String]) -> Result<String, String> {
     if symbols.is_empty() {
         return Err(format!("{} is in no function and no variable", asked.name));
     }
-    let types: Vec<Types> = if symbols.iter().any(|&at| index.symbols.get(at).is_some_and(|s| s.kind == Kind::Variable))
-    {
-        asked.builds.iter().map(Build::types).collect()
-    } else {
-        Vec::new()
-    };
+    let types = asked.types(&index, &symbols);
     if asked.args.has("--json") {
         return Ok(index::definitions_json(&index, &symbols, &types));
     }
@@ -114,10 +115,11 @@ pub(crate) fn refs(args: &[String]) -> Result<String, String> {
     let asked = Asked::read(parse(args, &["--all", "--json"], &[])?, "refs")?;
     let index = asked.index();
     let sought = index.seek(&asked.name)?;
+    let types = asked.types(&index, &sought.symbols);
     if asked.args.has("--json") {
-        return Ok(index::references_json(&index, &sought));
+        return Ok(index::references_json(&index, &sought, &types));
     }
-    Ok(asked.legend(index::references(&index, &sought, asked.limit())))
+    Ok(asked.legend(index::references(&index, &sought, &types, asked.limit())))
 }
 
 pub(crate) fn calls(args: &[String]) -> Result<String, String> {

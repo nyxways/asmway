@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::ErrorKind;
 
+use asmway_core::fields::Fields;
 use asmway_core::given::{self, Edit, Spot};
 use asmway_core::index::{Index, Source};
 use asmway_core::show::{self, Detail};
@@ -65,7 +66,8 @@ fn exists(build: &Build, spot: &Spot) -> Result<(), String> {
         // Without the names that the slots have already.
         let mut plain = image.clone();
         plain.given = given::Given::default();
-        let text = show::show(&plain, function, &diff::body(&plain, function), &build.lines, Detail::Full);
+        let text =
+            show::show(&plain, function, &diff::body(&plain, function), &build.lines, &Fields::new(), Detail::Full);
         return if text.contains(slot) { Ok(()) } else { Err(format!("show --full of the function has no {slot}")) };
     }
     let starts = |at: u64| diff::body(image, function).cfg.insns.iter().any(|insn| insn.address == at);

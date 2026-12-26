@@ -3,8 +3,9 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::fields::{Fields, beside};
 use crate::given::Label;
-use crate::model::{Body, Check, CheckKind, Class, Flow, Function, Image, Insn, Lines, Mem, Reg, Shape};
+use crate::model::{Arch, Body, Check, CheckKind, Class, Flow, Function, Image, Insn, Lines, Mem, Reg, Shape};
 use crate::structure::{self, Node};
 use crate::values::{self, Carried, Holder, LoopValues, Turn};
 use crate::{describe, isa, names};
@@ -21,6 +22,8 @@ const WHY_LEVELS: usize = 3;
 const REPEATED_LINES: usize = 6;
 /// How many memory operands of a loop are named.
 const OPERANDS: usize = 6;
+/// How many fields of one of them.
+const FIELDS: usize = 3;
 
 /// How much is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,19 +35,26 @@ pub enum Detail {
 }
 
 #[must_use]
-pub fn show(image: &Image, function: &Function, body: &Body, lines: &Lines, detail: Detail) -> String {
+pub fn show(image: &Image, function: &Function, body: &Body, lines: &Lines, fields: &Fields, detail: Detail) -> String {
     let nodes = structure::of(&body.cfg, &body.loops);
     let values = values::of_loops(&body.cfg, &body.loops);
-    Printer::new(image, function, body, lines, detail).print(&nodes, &values)
+    Printer::new(image, function, body, lines, fields, detail).print(&nodes, &values)
 }
 
 /// Where the values come from that the instruction at `address` reads. `None`: no instruction starts there.
 #[must_use]
-pub fn why(image: &Image, function: &Function, body: &Body, lines: &Lines, address: u64) -> Option<String> {
+pub fn why(
+    image: &Image,
+    function: &Function,
+    body: &Body,
+    lines: &Lines,
+    fields: &Fields,
+    address: u64,
+) -> Option<String> {
     let at = body.cfg.insns.binary_search_by_key(&address, |insn| insn.address).ok()?;
     let insn = body.cfg.insns.get(at)?;
-    let printer = Printer::new(image, function, body, lines, Detail::Full);
-    let mut first = printer.with_offset(printer.text(insn), address);
+    let printer = Printer::new(image, function, body, lines, fields, Detail::Full);
+    let mut first = printer.with_offset(printer.said(insn), address);
     if let Some(source) = source(lines, address) {
         first.push_str("  ");
         first.push_str(&source);
@@ -89,6 +99,7 @@ struct Printer<'a> {
     function: &'a Function,
     body: &'a Body,
     lines: &'a Lines,
+    fields: &'a Fields,
     detail: Detail,
     /// Of the blocks that a `goto` goes to.
     labels: BTreeMap<usize, String>,
@@ -104,7 +115,14 @@ struct Printer<'a> {
 }
 
 impl<'a> Printer<'a> {
-    fn new(image: &'a Image, function: &'a Function, body: &'a Body, lines: &'a Lines, detail: Detail) -> Self {
+    fn new(
+        image: &'a Image,
+        function: &'a Function,
+        body: &'a Body,
+        lines: &'a Lines,
+        fields: &'a Fields,
+        detail: Detail,
+    ) -> Self {
         let checks = body
             .shapes
             .iter()
@@ -117,6 +135,7 @@ impl<'a> Printer<'a> {
             function,
             body,
             lines,
+            fields,
             detail,
             labels: BTreeMap::new(),
             addresses: BTreeMap::new(),
@@ -278,6 +297,21 @@ impl<'a> Printer<'a> {
         isa::text(self.image, self.function, insn, &self.addresses)
     }
 
+    /// The text with the name of the memory operand in it.
+    fn said(&self, insn: &Insn) -> String {
+        self.named(self.text(insn), insn)
+    }
+
+    fn named(&self, text: String, insn: &Insn) -> String {
+        match self.fields.get(&insn.address) {
+            // The name that the user gave a slot is put there instead.
+            Some(name) if !self.slots().any(|(slot, label)| label.name.is_some() && text.contains(slot)) => {
+                beside(text, name)
+            }
+            _ => text,
+        }
+    }
+
     fn with_offset(&self, line: String, address: u64) -> String {
         let note = self.note(address).map(|note| format!("  ; {note}")).unwrap_or_default();
         format!("{line:<OFFSET_COLUMN$} @{:x}{note}", address.wrapping_sub(self.function.address))
@@ -403,7 +437,14 @@ impl<'a> Printer<'a> {
         let shown: Vec<(&Insn, Option<String>)> = if full {
             let lines = isa::lines(self.image, self.function, insns, &self.addresses).into_iter();
             let of = |address: u64| insns.binary_search_by_key(&address, |insn| insn.address).ok();
-            lines.filter_map(|(address, line)| Some((insns.get(of(address)?)?, Some(line)))).collect()
+            let mut next = 0;
+            let mut line = |(address, line): (u64, String)| {
+                let at = of(address)?;
+                let insn = insns.get(at)?;
+                let folded = insns.get(std::mem::replace(&mut next, at + 1)..=at).unwrap_or_default();
+                Some((insn, Some(self.with_fields(line, insn, folded))))
+            };
+            lines.filter_map(&mut line).collect()
         } else {
             insns.iter().map(|insn| (insn, None)).collect()
         };
@@ -440,6 +481,20 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// The line of an instruction with the fields that it uses. In WebAssembly it is the line of those `folded` into it too.
+    fn with_fields(&self, line: String, insn: &Insn, folded: &[Insn]) -> String {
+        if self.image.arch != Arch::Wasm {
+            return self.named(line, insn);
+        }
+        let mut names: Vec<&str> = Vec::new();
+        for name in folded.iter().filter_map(|insn| self.fields.get(&insn.address)) {
+            if !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+        if names.is_empty() { line } else { format!("{line}  ; {}", names.join(", ")) }
+    }
+
     fn callee(&self, target: Option<u64>) -> String {
         match target {
             Some(address) => self.image.label(address).unwrap_or_else(|| "a function without a name".to_owned()),
@@ -471,7 +526,10 @@ impl<'a> Printer<'a> {
         let Some(jump) = self.last(block) else { return Default::default() };
         let setter = self.flags_before(block, cfg.blocks.get(block).map_or(0, |b| b.end.saturating_sub(1)));
         let insn = setter.and_then(|at| cfg.insns.get(at));
-        let (yes, no) = isa::condition(self.image, self.function, jump, insn, &self.addresses);
+        let (mut yes, mut no) = isa::condition(self.image, self.function, jump, insn, &self.addresses);
+        if let Some(insn) = insn.filter(|_| self.image.arch != Arch::Wasm) {
+            (yes, no) = (self.named(yes, insn), self.named(no, insn));
+        }
         let origin = setter.filter(|_| self.detail == Detail::Outline).and_then(|at| self.origin(at, &yes));
         match origin {
             Some(origin) => (format!("{yes}{origin}"), format!("{no}{origin}")),
@@ -495,7 +553,7 @@ impl<'a> Printer<'a> {
             let loads = writer.facts.mem.is_some_and(|mem| mem.read);
             let extracts = writer.facts.vectors_read.0 != 0;
             (writer.flow == Flow::Next && (loads || extracts))
-                .then(|| format!(" ({word} from `{}`)", self.text(writer)))
+                .then(|| format!(" ({word} from `{}`)", self.said(writer)))
         })
     }
 
@@ -573,11 +631,12 @@ impl<'a> Printer<'a> {
                 }
                 let (place, disp) = self.operand(mem);
                 let place = format!("{} [{place}", count(mem.size.into(), "byte"));
+                let field = self.fields.get(&insn.address).map(String::as_str);
                 if mem.read {
-                    loads.add(&place, disp);
+                    loads.add(&place, disp, field);
                 }
                 if mem.write {
-                    stores.add(&place, disp);
+                    stores.add(&place, disp, field);
                 }
             }
         }
@@ -699,7 +758,7 @@ impl<'a> Printer<'a> {
                     out.push(indented(level, &format!("{name}: from the start of the function")));
                     continue;
                 };
-                let value = indented(level, &format!("{name}: {}", self.text(writer)));
+                let value = indented(level, &format!("{name}: {}", self.said(writer)));
                 let mut line = self.with_offset(value, writer.address);
                 if let Some(number) = self.earlier_turn(from, at) {
                     line.push_str(&format!("  from the last turn of L{number}"));
@@ -765,29 +824,35 @@ fn grouped(carried: Vec<(String, String)>) -> Vec<String> {
     groups.into_iter().map(|(words, names)| format!("{}{words}", names.join(", "))).collect()
 }
 
+/// A place, the range of its displacements, and the fields that it is.
+type Operand<'f> = (String, Option<(i64, i64)>, Vec<Option<&'f str>>);
+
 /// Memory operands, each place once with the range of its displacements.
 #[derive(Default)]
-struct Operands {
-    list: Vec<(String, Option<(i64, i64)>)>,
+struct Operands<'f> {
+    list: Vec<Operand<'f>>,
     places: BTreeMap<String, usize>,
 }
 
-impl Operands {
-    fn add(&mut self, place: &str, disp: Option<i64>) {
+impl<'f> Operands<'f> {
+    fn add(&mut self, place: &str, disp: Option<i64>, field: Option<&'f str>) {
         let at = *self.places.entry(place.to_owned()).or_insert(self.list.len());
         match self.list.get_mut(at) {
-            Some((_, range)) => {
+            Some((_, range, fields)) => {
+                if !fields.contains(&field) {
+                    fields.push(field);
+                }
                 if let (Some((low, high)), Some(disp)) = (range, disp) {
                     *low = (*low).min(disp);
                     *high = (*high).max(disp);
                 }
             }
-            None => self.list.push((place.to_owned(), disp.map(|disp| (disp, disp)))),
+            None => self.list.push((place.to_owned(), disp.map(|disp| (disp, disp)), vec![field])),
         }
     }
 
     fn text(&self) -> String {
-        let one = |(place, range): &(String, Option<(i64, i64)>)| {
+        let one = |(place, range, fields): &Operand<'_>| {
             let disp = match *range {
                 None | Some((0, 0)) => String::new(),
                 Some((low, high)) => {
@@ -796,7 +861,10 @@ impl Operands {
                     format!("{sign}{}{end}", hex(low))
                 }
             };
-            format!("{place}{disp}]")
+            // As long as all are known, and few enough to read.
+            let fields = fields.iter().copied().collect::<Option<Vec<_>>>().filter(|fields| fields.len() <= FIELDS);
+            let fields = fields.map(|fields| format!("={}", fields.join(", "))).unwrap_or_default();
+            format!("{place}{disp}{fields}]")
         };
         let mut text = self.list.iter().take(OPERANDS).map(one).collect::<Vec<_>>().join(", ");
         let more = self.list.len().saturating_sub(OPERANDS);
@@ -1020,22 +1088,44 @@ mod tests {
             a.jb(top).unwrap();
             a.ret().unwrap();
         });
-        let text = show(&image, &function, &body, &Lines::default(), Detail::Outline);
+        let text = show(&image, &function, &body, &Lines::default(), &Fields::new(), Detail::Outline);
         let carried = "    carried:\n      rcx +1\n      rbx: 1 instruction (imul)\n      rsi +8\n";
         assert!(text.contains(carried), "{text}");
         let memory = "    memory: loads 8 bytes [rdi+rcx*4+0x0..0x20]; stores 8 bytes [rsi+rcx*4]\n";
         assert!(text.contains(memory), "{text}");
-        let full = show(&image, &function, &body, &Lines::default(), Detail::Full);
+        let full = show(&image, &function, &body, &Lines::default(), &Fields::new(), Detail::Full);
         assert!(!full.contains("memory:"), "{full}");
+    }
+
+    #[test]
+    fn fields_stand_in_the_operands() {
+        let (image, function, body) = built(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            a.mov(rax, qword_ptr(rdi + 8)).unwrap();
+            a.mov(rdi, qword_ptr(rdi)).unwrap();
+            a.test(rax, rax).unwrap();
+            a.jne(top).unwrap();
+            a.ret().unwrap();
+        });
+        let at = function.address;
+        let fields: Fields = [(at, "n.id".to_owned()), (at + 4, "n.next".to_owned())].into();
+        let show = |detail| show(&image, &function, &body, &Lines::default(), &fields, detail);
+        let full = show(Detail::Full);
+        assert!(full.contains("mov rax, [rdi+8=n.id] ") && full.contains("mov rdi, [rdi=n.next] "), "{full}");
+        let outline = show(Detail::Outline);
+        assert!(outline.contains("memory: loads 8 bytes [rdi+0x0..0x8=n.id, n.next]\n"), "{outline}");
+        let why = why(&image, &function, &body, &Lines::default(), &fields, at + 7).unwrap();
+        assert!(why.contains("rax: mov rax, [rdi+8=n.id]"), "{why}");
     }
 
     #[test]
     fn many_operands_are_cut_short() {
         let mut operands = Operands::default();
         for place in ["a", "b", "c", "d", "e", "f", "g", "h"] {
-            operands.add(place, Some(-8));
+            operands.add(place, Some(-8), None);
         }
-        operands.add("a", Some(0x10));
+        operands.add("a", Some(0x10), None);
         assert_eq!(operands.text(), "a-0x8..0x10], b-0x8], c-0x8], d-0x8], e-0x8], f-0x8] and 2 more");
     }
 
@@ -1053,7 +1143,7 @@ mod tests {
             a.jne(top).unwrap();
             a.ret().unwrap();
         });
-        let text = show(&image, &function, &body, &Lines::default(), Detail::Outline);
+        let text = show(&image, &function, &body, &Lines::default(), &Fields::new(), Detail::Outline);
         for line in ["rax from 0: 1 instruction (imul)", "rcx +4\n", "r10 +1 from 7\n"] {
             assert!(text.contains(line), "{text}");
         }
@@ -1070,9 +1160,9 @@ mod tests {
             a.set_label(&mut skip).unwrap();
             a.ret().unwrap();
         });
-        let text = show(&image, &function, &body, &Lines::default(), Detail::Outline);
+        let text = show(&image, &function, &body, &Lines::default(), &Fields::new(), Detail::Outline);
         assert!(text.contains("(r10b from `mov r10d, [rdi]`)"), "{text}");
-        let full = show(&image, &function, &body, &Lines::default(), Detail::Full);
+        let full = show(&image, &function, &body, &Lines::default(), &Fields::new(), Detail::Full);
         assert!(!full.contains(" from `"), "{full}");
     }
 
@@ -1092,7 +1182,8 @@ mod tests {
             a.jmp(0x5000u64).unwrap();
         });
         let lines = Lines::default();
-        let printer = Printer::new(&image, &function, &body, &lines, Detail::Outline);
+        let fields = Fields::new();
+        let printer = Printer::new(&image, &function, &body, &lines, &fields, Detail::Outline);
         let nodes = [Node::Block(0), Node::Return];
         assert_eq!(printer.print(&nodes, &[]), "kernel  1 instruction\n  tail call: a function without a name\n");
     }
@@ -1141,7 +1232,8 @@ mod tests {
             a.ret().unwrap();
         });
         let lines = Lines::default();
-        let printer = Printer::new(&image, &function, &body, &lines, Detail::Outline);
+        let fields = Fields::new();
+        let printer = Printer::new(&image, &function, &body, &lines, &fields, Detail::Outline);
         let nodes = [Node::Switch { block: 0, arms: vec![vec![Node::Goto(0)], vec![Node::Block(0), Node::Return]] }];
         assert_eq!(
             printer.print(&nodes, &[]),
@@ -1156,15 +1248,15 @@ mod tests {
             a.ret().unwrap();
         });
         let lines = Lines::default();
-        assert_eq!(why(&image, &function, &body, &lines, 0x1001), None);
-        assert_eq!(why(&image, &function, &body, &lines, 0), None);
-        assert!(why(&image, &function, &body, &lines, 0x1000).is_some_and(|text| text.contains("@0")));
+        assert_eq!(why(&image, &function, &body, &lines, &Fields::new(), 0x1001), None);
+        assert_eq!(why(&image, &function, &body, &lines, &Fields::new(), 0), None);
+        assert!(why(&image, &function, &body, &lines, &Fields::new(), 0x1000).is_some_and(|text| text.contains("@0")));
     }
 
     #[test]
     fn nothing_decoded_is_only_the_head() {
         let (image, function) = (Image::default(), Function { address: 0, size: 0, name: None });
-        let text = show(&image, &function, &Body::default(), &Lines::default(), Detail::Full);
+        let text = show(&image, &function, &Body::default(), &Lines::default(), &Fields::new(), Detail::Full);
         assert_eq!(text, "function  0 instructions\n");
     }
 }

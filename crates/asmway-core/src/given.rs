@@ -421,6 +421,7 @@ fn speaks_of(text: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fields::Fields;
     use crate::index::tests::program;
     use crate::index::{definitions, references};
     use crate::show::{Detail, show, why};
@@ -480,7 +481,7 @@ mod tests {
         );
         let lines = Lines::default();
         let index = index(&image, &lines);
-        let refs = |text| references(&index, &index.seek(text).unwrap(), None);
+        let refs = |text| references(&index, &index.seek(text).unwrap(), &[], None);
         for name in ["read_all", "app::parse", "parse"] {
             assert_eq!(refs(name), "read_all: 2 references\ncall  app::main\ncall  app::main+0x5\n", "{name}");
         }
@@ -497,12 +498,12 @@ mod tests {
 
         let read = &image.functions[2];
         let body = crate::diff::body(&image, read);
-        let full = show(&image, read, &body, &lines, Detail::Full);
+        let full = show(&image, read, &body, &lines, &Fields::new(), Detail::Full);
         assert!(full.contains("mov eax, [limit]"), "{full}");
         assert!(full.contains("@8  ; the limit\n"), "{full}");
-        let outline = show(&image, read, &body, &lines, Detail::Outline);
+        let outline = show(&image, read, &body, &lines, &Fields::new(), Detail::Outline);
         assert!(outline.contains("\n  @8  the limit\n"), "{outline}");
-        assert!(why(&image, read, &body, &lines, 0x40_1088).unwrap().contains("; the limit"));
+        assert!(why(&image, read, &body, &lines, &Fields::new(), 0x40_1088).unwrap().contains("; the limit"));
     }
 
     #[test]
@@ -516,7 +517,7 @@ mod tests {
         };
         let text = |image: &Image| {
             let function = &image.functions[0];
-            show(image, function, &crate::diff::body(image, function), &Lines::default(), Detail::Full)
+            show(image, function, &crate::diff::body(image, function), &Lines::default(), &Fields::new(), Detail::Full)
         };
         let plain = text(&image);
         let lines = format!("build {}\nf[rsp+0x20]  length  in bytes", build_id(&image));

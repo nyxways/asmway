@@ -152,7 +152,7 @@ fn more(text: &mut String, count: usize) {
 
 /// Everything that uses what was asked for, at most `limit` lines.
 #[must_use]
-pub fn references(index: &Index<'_>, sought: &Sought, limit: Option<usize>) -> String {
+pub fn references(index: &Index<'_>, sought: &Sought, types: &[Types], limit: Option<usize>) -> String {
     let uses = index.uses_of(sought);
     let limit = limit.unwrap_or(usize::MAX);
     let mut text = format!("{}: {}\n", index.title(sought), plural(uses.len(), "reference"));
@@ -161,6 +161,9 @@ pub fn references(index: &Index<'_>, sought: &Sought, limit: Option<usize>) -> S
         let inside = index.at(one.file, one.target).map_or(0, |(_, offset)| offset);
         if sought.place.is_none() && one.kind != UseKind::Inlined && inside > 0 {
             kind.push_str(&format!(" +0x{inside:x}"));
+            if let Some(field) = field(types, one, inside) {
+                kind.push_str(&format!(" {field}"));
+            }
         }
         let mut cells = vec![kind, index.place(one.file, one.address)];
         cells.extend(index.file(one.file));
@@ -175,6 +178,13 @@ pub fn references(index: &Index<'_>, sought: &Sought, limit: Option<usize>) -> S
         text.push_str(&format!("{calls} a target that is not known and may be to it\n"));
     }
     text
+}
+
+/// The field of a variable that is used, by its offset.
+fn field(types: &[Types], one: &Use, inside: u64) -> Option<String> {
+    let types = types.get(one.file).filter(|_| inside > 0)?;
+    let global = types.globals.get(&one.target.checked_sub(inside)?)?;
+    types.field_from(global.of?, inside)
 }
 
 /// The type of a variable, and where it is declared. `types` are those of each file, or none.
@@ -418,6 +428,9 @@ struct UseRow {
     address: String,
     /// How far into what was asked for.
     offset: u64,
+    /// What is there, such as `.name.len`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<String>,
     source: Option<SourceRow>,
 }
 
@@ -482,7 +495,7 @@ pub fn definitions_json(index: &Index<'_>, symbols: &[usize], types: &[Types]) -
 }
 
 #[must_use]
-pub fn references_json(index: &Index<'_>, sought: &Sought) -> String {
+pub fn references_json(index: &Index<'_>, sought: &Sought, types: &[Types]) -> String {
     #[derive(Serialize)]
     struct References {
         name: String,
@@ -500,6 +513,7 @@ pub fn references_json(index: &Index<'_>, sought: &Sought) -> String {
             UseKind::Inlined => 0,
             _ => index.at(one.file, one.target).map_or(0, |(_, offset)| offset),
         },
+        field: index.at(one.file, one.target).and_then(|(_, inside)| field(types, one, inside)),
         source: source_row(index.source(one)),
     };
     json(References {

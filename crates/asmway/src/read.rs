@@ -5,10 +5,11 @@ use std::path::Path;
 use std::thread;
 
 use asmway_core::index::{self, Index, Source};
-use asmway_core::model::{Evidence, Image};
+use asmway_core::model::{Evidence, Function, Image};
 use asmway_core::show::Detail;
+use asmway_core::types::Types;
 use asmway_core::{
-    chart, diff as stages, export as tree, given, names, rank, reasons, remarks, report, show as view, types,
+    chart, diff as stages, export as tree, fields, given, names, rank, reasons, remarks, report, show as view, types,
 };
 
 use crate::Answer;
@@ -77,23 +78,36 @@ fn decode(bytes: &[u8]) -> String {
     char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
 }
 
+/// Both take long for a large build, so they are read at once.
+fn with_types<'a>(build: &'a Build, name: &str) -> Result<(&'a Function, Types), String> {
+    thread::scope(|scope| {
+        let types = scope.spawn(|| build.types());
+        let function = function(build, name)?;
+        Ok((function, types.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))))
+    })
+}
+
 pub(crate) fn show(args: &[String]) -> Result<String, String> {
     let args = parse(args, &["--full", "--chart"], &[])?;
     let [file, name] = args.plain.as_slice() else { return Err("asmway show needs a file and a function".to_owned()) };
     let build = open(file)?;
-    let function = function(&build, name)?;
     let Build { image, lines, .. } = &build;
-    let mut body = stages::body(image, function);
-    image.label_body(&mut body);
     if args.has("--chart") {
+        let function = function(&build, name)?;
+        let mut body = stages::body(image, function);
+        image.label_body(&mut body);
         return Ok(with_legend(chart::chart(image, function, &body), [&build]));
     }
+    let (function, types) = with_types(&build, name)?;
+    let mut body = stages::body(image, function);
+    image.label_body(&mut body);
+    let fields = fields::of(image, function, &body.cfg, &types);
     if !args.has("--full") {
-        return Ok(with_legend(view::show(image, function, &body, lines, Detail::Outline), [&build]));
+        return Ok(with_legend(view::show(image, function, &body, lines, &fields, Detail::Outline), [&build]));
     }
-    let locals = types::locals(&build.types(), function, image.arch);
+    let locals = types::locals(&types, function, image.arch);
     let between = if locals.is_empty() { "" } else { "\n" };
-    let code = view::show(image, function, &body, lines, Detail::Full);
+    let code = view::show(image, function, &body, lines, &fields, Detail::Full);
     Ok(with_legend(format!("{locals}{between}{code}"), [&build]))
 }
 
@@ -105,11 +119,12 @@ pub(crate) fn why(args: &[String]) -> Result<String, String> {
     let digits = offset.trim_start_matches('@').trim_start_matches("0x");
     let offset = u64::from_str_radix(digits, 16).map_err(|_| format!("{offset} is no offset such as @1f"))?;
     let build = open(file)?;
-    let function = function(&build, name)?;
+    let (function, types) = with_types(&build, name)?;
     let Build { image, lines, .. } = &build;
     let mut body = stages::body(image, function);
     image.label_body(&mut body);
-    view::why(image, function, &body, lines, function.address.wrapping_add(offset))
+    let fields = fields::of(image, function, &body.cfg, &types);
+    view::why(image, function, &body, lines, &fields, function.address.wrapping_add(offset))
         .map(|text| with_legend(text, [&build]))
         .ok_or_else(|| format!("no instruction starts at @{offset:x}"))
 }

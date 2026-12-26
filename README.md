@@ -118,6 +118,13 @@ app::Item+0x4  flag  bool
 app::Item+0x8  at  app::Point
 ```
 
+Where debug information gives the type of a pointer, `show`, `why` and `export` name the field that an instruction uses, and `refs` the field of a variable:
+
+```text
+mov rax, [rcx+0x10=store.items.len]
+mov edx, [rax+rdx=store.items.buf.ptr[].id]
+```
+
 What each pass of the compiler did to a function. Give the raw symbol name and a command that compiles the file again; `rustc`, `cargo rustc`, `clang`, `opt` and `llc` work. `--save <file>` keeps the output, `--old <file>` compares with a kept one:
 
 ```sh

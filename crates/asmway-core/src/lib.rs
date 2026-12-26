@@ -6,6 +6,7 @@ pub mod chart;
 pub mod describe;
 pub mod diff;
 pub mod export;
+pub mod fields;
 pub mod find;
 pub mod given;
 pub mod index;

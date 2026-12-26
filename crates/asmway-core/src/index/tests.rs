@@ -79,7 +79,7 @@ pub(crate) fn program() -> Image {
 }
 
 fn refs(index: &Index<'_>, text: &str) -> String {
-    references(index, &index.seek(text).unwrap(), None)
+    references(index, &index.seek(text).unwrap(), &[], None)
 }
 
 fn limits(up: Option<u32>, down: Option<u32>) -> Limits {
@@ -327,7 +327,7 @@ fn json_has_the_same_answers() {
     let index = Index::new(vec![Source { name: "app.exe", image: &image, lines: &lines }]);
     let read = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
     let sought = index.seek("count").unwrap();
-    let value = read(&references_json(&index, &sought));
+    let value = read(&references_json(&index, &sought, &[]));
     assert_eq!((&value["format"], &value["name"]), (&1.into(), &"app::count".into()));
     assert_eq!(value["references"][0]["kind"], "write");
     assert_eq!((&value["references"][0]["from"], &value["references"][0]["offset"]), (&"app::parse".into(), &8.into()));
@@ -346,7 +346,7 @@ fn a_limit_says_what_it_left_out() {
     let image = program();
     let index_lines = Lines::default();
     let index = Index::new(vec![Source { name: "app.exe", image: &image, lines: &index_lines }]);
-    let text = references(&index, &index.seek("count").unwrap(), Some(1));
+    let text = references(&index, &index.seek("count").unwrap(), &[], Some(1));
     assert_eq!(text, "app::count: 3 references\nwrite +0x8  app::parse+0xb\n2 more; --all shows them\n");
 }
 

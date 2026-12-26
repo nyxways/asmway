@@ -20,7 +20,7 @@ pub(super) fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError
     let header = parsed.nt_headers().optional_header();
     let base = header.image_base();
     let arch = if parsed.architecture() == Architecture::Aarch64 { Arch::Aarch64 } else { Arch::X86_64 };
-    let mut image = Image { arch, base, segments: segments(&parsed, file, base)?, ..Image::default() };
+    let mut image = Image { arch, base, segments: segments(&parsed, file, base)?, windows: true, ..Image::default() };
 
     let mut budget = MAX_NAMES;
     let exports = exports(&parsed, base, &mut budget)?;

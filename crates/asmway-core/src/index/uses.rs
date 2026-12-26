@@ -129,7 +129,7 @@ fn unreached(image: &Image, function: &Function, reached: &[Insn]) -> Vec<Insn> 
 }
 
 /// The address in the data or the code that the instruction uses, where it is the same in every run.
-fn target(image: &Image, function: &Function, insn: &Insn) -> Option<u64> {
+pub(crate) fn target(image: &Image, function: &Function, insn: &Insn) -> Option<u64> {
     let target = match image.arch {
         Arch::Wasm => return None,
         Arch::Aarch64 => a64::address_of(image, function, insn.address)?,

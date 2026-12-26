@@ -7,6 +7,8 @@ mod uses;
 
 use std::collections::HashMap;
 
+pub(crate) use uses::target;
+
 pub use calls::{Limits, Path, Tree};
 pub use query::{Place, Sought, is_like};
 pub use report::{calls, definitions, definitions_json, path, path_chart, path_json, references, references_json};

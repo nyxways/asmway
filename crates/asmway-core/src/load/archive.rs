@@ -38,6 +38,7 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
     let mut all = Image::default();
     for (_, image) in objects(file)? {
         all.arch = image.arch;
+        all.windows = image.windows;
         all.segments.extend(image.segments);
         all.functions.extend(image.functions);
         all.names.extend(image.names);

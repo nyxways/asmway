@@ -119,6 +119,8 @@ Header+0x18  length  u64
 
 - `export` writes `types.txt` with the types that the written functions and the user's variables are made of, and `globals.txt`; `--all` adds the rest. The file of a function, and `show --full`, start with its parameters and variables: the type, the register or the stack slot, and from which offset to which.
 - The variables of an inlined function are left out, and so is a place that takes a calculation. `not kept` is said for a variable without a place.
+- `fields.rs` names the memory operand of an instruction. It starts from the variables that a register, the stack or a global holds, and follows a pointer through copies, sums, loads and indexes. Where two paths bring different pointers of one type, the type names them (`node.next`); where they differ in more, there is no name. An index is `[]` only when its step fits the element. Where a `union` or an `enum` can have several things at a place, the path stops before them.
+- What a register holds is lost at a call that may overwrite it. A name can be missing where the debug information is wrong or silent; names given with `name` have no type, so no field comes from them.
 - Formats that say less: a PDB has no line for the declaration of a variable, and that of rustc has no number for the forms of an `enum`. CodeView does not say when a constant is true, so the text says `at times`. The variables of WebAssembly that are in memory are not listed.
 
 ## Passes
@@ -144,7 +146,6 @@ Only passes that change something worth saying get a line. With two builds, they
 
 ## Not built
 
-- Watching programs on Linux. It has the same split: `ptrace` for the trace, and `perf_event_open` where the system allows it.
 - Which load missed in hardware (Intel PEBS, AMD IBS) is not looked into.
 
 ## Not read

@@ -362,6 +362,22 @@ fn entry_states(cfg: &Cfg) -> Vec<Option<State>> {
     states
 }
 
+/// The stack pointer and the frame pointer before each instruction, less the stack pointer at the entry. `None`: not known, or
+/// no stack address.
+pub(crate) fn frames(cfg: &Cfg) -> Vec<[Option<i64>; 2]> {
+    let mut frames = vec![[None; 2]; cfg.insns.len()];
+    for (block, state) in cfg.blocks.iter().zip(entry_states(cfg)) {
+        let Some(mut state) = state else { continue };
+        let own = cfg.insns.get(block.first..block.end).unwrap_or_default();
+        for (insn, slot) in own.iter().zip(frames.iter_mut().skip(block.first)) {
+            let frame = if let Frame::At(at) = state.frame { Some(at) } else { None };
+            *slot = [state.sp, frame];
+            state = state.after(&insn.facts);
+        }
+    }
+    frames
+}
+
 #[must_use]
 pub fn spills(cfg: &Cfg) -> Spills {
     let mut accesses = Accesses {

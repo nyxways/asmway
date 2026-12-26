@@ -1,9 +1,12 @@
 //! The types and the variables that debug information describes.
 
+mod path;
 mod text;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 
+pub(crate) use path::{Inside, Pointee};
 pub(crate) use text::own_globals;
 pub use text::{globals, list, locals, used};
 
@@ -20,6 +23,8 @@ pub struct Types {
     pub locals: BTreeMap<u64, Vec<Local>>,
     /// By address.
     pub globals: BTreeMap<u64, Global>,
+    /// Where the type with a name is in `list`. Made at the first question.
+    pub(crate) by_name: OnceLock<HashMap<String, TypeId>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -146,6 +151,7 @@ impl Types {
 
     /// Adds those of the next object of an archive.
     pub(crate) fn add(&mut self, more: Self) {
+        self.by_name = OnceLock::new();
         let first = self.list.len();
         let moved = |of: &mut Option<TypeId>| *of = of.map(|of| of + first);
         self.list.extend(more.list.into_iter().map(|mut one| {
