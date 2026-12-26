@@ -276,10 +276,16 @@ pub(crate) fn cycles(args: &Args) -> Result<String, String> {
     let runs = runs(args, RUNS)?;
     let (old, new) = (program(old, args)?, program(new, args)?);
     let (mut old_cycles, mut new_cycles) = (Vec::new(), Vec::new());
-    // In turn, so that a machine that gets warmer or busier does not favour one side.
-    for _ in 0..runs {
-        old_cycles.push(asmway_watch::cycles(&old).map_err(|e| explain(&e))?);
-        new_cycles.push(asmway_watch::cycles(&new).map_err(|e| explain(&e))?);
+    // The two runs of a turn follow each other, so that a slowdown of the machine hits both. The build that runs first
+    // changes from turn to turn, so that a cost that only the first run pays falls on both builds alike.
+    for turn in 0..runs {
+        let old_first = turn.is_multiple_of(2);
+        let (first, second) = if old_first { (&old, &new) } else { (&new, &old) };
+        let first_cycles = asmway_watch::cycles(first).map_err(|e| explain(&e))?;
+        let second_cycles = asmway_watch::cycles(second).map_err(|e| explain(&e))?;
+        let (old_run, new_run) = if old_first { (first_cycles, second_cycles) } else { (second_cycles, first_cycles) };
+        old_cycles.push(old_run);
+        new_cycles.push(new_run);
     }
     counts::compare(&old_cycles, &new_cycles).map(|c| counts::text(&c)).ok_or_else(|| "no runs".to_owned())
 }

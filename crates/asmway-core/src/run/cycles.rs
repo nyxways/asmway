@@ -7,27 +7,90 @@ const SEED: u64 = 0x5EED;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Comparison {
-    /// Medians.
+    /// Medians of the runs.
     pub old: u64,
     pub new: u64,
-    /// The range that holds the change of the median, in percent of the old one, with 95 % confidence.
+    /// The median of the ratios of the turns, in percent of the old one.
+    pub change: f64,
+    /// The range that holds the change, with 95 % confidence.
     pub low: f64,
     pub high: f64,
 }
 
-/// Each value is the cycles of one run. `None`: a side has no runs.
+/// The i-th run of each side is one turn: the two runs that were made one after the other. `None`: a side has no
+/// turns.
 ///
-/// The range is from minus to plus infinity when a side has fewer than 5 runs or the old median is 0.
+/// The range is from minus to plus infinity when there are fewer than 5 turns or the old median is 0.
 #[must_use]
 pub fn compare(old: &[u64], new: &[u64]) -> Option<Comparison> {
     let old_median = median(&mut old.to_vec())?;
     let new_median = median(&mut new.to_vec())?;
-    let unknown = Comparison { old: old_median, new: new_median, low: f64::NEG_INFINITY, high: f64::INFINITY };
+    let ratios: Vec<f64> = old.iter().zip(new).map(|(&before, &after)| ratio(before, after)).collect();
+    let change = percent(ratio_median(&mut ratios.clone())?);
+    let unknown = Comparison {
+        old: old_median,
+        new: new_median,
+        change,
+        low: f64::NEG_INFINITY,
+        high: f64::INFINITY,
+    };
     if old_median == 0 {
         return Some(unknown);
     }
-    let (low, high) = range(old, new, 0.05, change).unwrap_or((unknown.low, unknown.high));
+    let (low, high) = turn_range(&ratios, 0.05).unwrap_or((unknown.low, unknown.high));
     Some(Comparison { low, high, ..unknown })
+}
+
+/// The new cycles of a turn in relation to its old ones, which counts an old of 0 as 1. Both runs of a turn come from
+/// the same stretch of the machine, so a slowdown that hits both cancels out in the ratio.
+fn ratio(old: u64, new: u64) -> f64 {
+    new as f64 / old.max(1) as f64
+}
+
+/// In percent of the old one.
+fn percent(value: f64) -> f64 {
+    (value - 1.0) * 100.0
+}
+
+/// The middle ratio, or the mean of the two middle ones. Reorders the values.
+///
+/// The median and not the mean, so that one turn that another program disturbed does not move it. Hodges-Lehmann on
+/// the log ratios is more efficient, but takes n² averages in each of the resampled rounds.
+fn ratio_median(values: &mut [f64]) -> Option<f64> {
+    values.sort_unstable_by(f64::total_cmp);
+    let count = values.len();
+    let upper = *values.get(count / 2)?;
+    if !count.is_multiple_of(2) {
+        return Some(upper);
+    }
+    Some((*values.get(count / 2 - 1)? + upper) / 2.0)
+}
+
+/// The range of the change of the median ratio, in percent, which is outside of it with the chance `outside`. The turns
+/// are resampled whole: the two runs of a turn stay together, so a drift that slows both of them moves neither ratio.
+/// `None` when there are too few turns.
+fn turn_range(ratios: &[f64], outside: f64) -> Option<(f64, f64)> {
+    if ratios.len() < FEWEST_RUNS {
+        return None;
+    }
+    // Sorted, so that the result does not depend on the order of the turns.
+    let mut sorted = ratios.to_vec();
+    sorted.sort_unstable_by(f64::total_cmp);
+    // Percentile bootstrap, as in `range`.
+    let mut state = SEED;
+    let mut drawn = Vec::with_capacity(sorted.len());
+    let mut changes = Vec::with_capacity(ROUNDS);
+    for _ in 0..ROUNDS {
+        resample(sorted.as_slice(), &mut drawn, &mut state);
+        changes.push(percent(ratio_median(&mut drawn)?));
+    }
+    changes.sort_unstable_by(f64::total_cmp);
+    let tail = (ROUNDS as f64 * outside / 2.0) as usize;
+    let point = percent(ratio_median(&mut sorted)?);
+    // The range takes in the measured change, so that the two never point in different directions.
+    let low = changes.get(tail)?.min(point);
+    let high = changes.get(ROUNDS - 1 - tail)?.max(point);
+    Some((low, high))
 }
 
 /// The range of the change of the median, which is outside of it with the chance `outside`. `change` takes the old and
@@ -61,7 +124,7 @@ pub(super) fn range(old: &[u64], new: &[u64], outside: f64, change: fn(u64, u64)
 /// One or two lines. Says that there is no difference to be seen when zero is in the range.
 #[must_use]
 pub fn text(comparison: &Comparison) -> String {
-    let Comparison { old, new, low, high } = *comparison;
+    let Comparison { old, new, change, low, high } = *comparison;
     let medians = format!("measured: {} -> {} cycles", grouped(old.into()), grouped(new.into()));
     if old == 0 {
         return format!("{medians}, no cycles counted for the old build\n");
@@ -75,7 +138,7 @@ pub fn text(comparison: &Comparison) -> String {
         return format!("measured: no difference that can be told from noise ({low:+.1} to {high:+.1} %)\n");
     }
     let (word, near, far) = if high < 0.0 { ("fewer", -high, -low) } else { ("more", low, high) };
-    format!("{medians}, {:.1} % {word} ({near:.1} to {far:.1} %)\n", change(old, new).abs())
+    format!("{medians}, {:.1} % {word} ({near:.1} to {far:.1} %)\n", change.abs())
 }
 
 /// With a comma after every third digit from the right.
@@ -89,12 +152,6 @@ pub(crate) fn grouped(number: u128) -> String {
         out.push(digit);
     }
     out
-}
-
-/// In percent of `old`, which counts as 1 when it is 0.
-fn change(old: u64, new: u64) -> f64 {
-    let old = old.max(1) as f64;
-    (new as f64 - old) / old * 100.0
 }
 
 /// Reorders the values.
@@ -113,7 +170,7 @@ pub(super) fn median(values: &mut [u64]) -> Option<u64> {
 }
 
 /// As many values as there are, each drawn from all of them.
-fn resample(from: &[u64], into: &mut Vec<u64>, state: &mut u64) {
+fn resample<T: Copy>(from: &[T], into: &mut Vec<T>, state: &mut u64) {
     into.clear();
     for _ in 0..from.len() {
         // The high half of the product is below the length.
@@ -155,7 +212,7 @@ mod tests {
     #[test]
     fn says_how_many_fewer_or_more() {
         let fewer = compare(&[1000; 5], &[900; 5]).unwrap();
-        assert_eq!((fewer.low, fewer.high), (-10.0, -10.0));
+        assert!((fewer.low + 10.0).abs() < 1e-9 && (fewer.high + 10.0).abs() < 1e-9, "{fewer:?}");
         assert_eq!(text(&fewer), "measured: 1,000 -> 900 cycles, 10.0 % fewer (10.0 to 10.0 %)\n");
         let more = compare(&[2_000_000; 7], &[2_500_000; 7]).unwrap();
         assert_eq!(text(&more), "measured: 2,000,000 -> 2,500,000 cycles, 25.0 % more (25.0 to 25.0 %)\n");
@@ -168,13 +225,38 @@ mod tests {
         let comparison = compare(&old, &new).unwrap();
         assert!(comparison.low < 0.0 && comparison.high > 0.0, "{comparison:?}");
         assert!(text(&comparison).starts_with("measured: no difference that can be told from noise (-"));
-        let same = compare(&[100; 5], &[100; 5]).unwrap();
-        assert_eq!(text(&same), "measured: no difference that can be told from noise (+0.0 to +0.0 %)\n");
     }
 
     #[test]
-    fn the_order_of_the_runs_does_not_matter() {
-        assert_eq!(compare(&[5, 9, 7, 6, 8], &[4, 1, 3, 5, 2]), compare(&[9, 8, 7, 6, 5], &[1, 2, 3, 4, 5]));
+    fn a_program_compared_with_itself_has_no_difference() {
+        let runs = [1_000, 1_030, 990, 1_010, 1_005, 995, 1_020];
+        let comparison = compare(&runs, &runs).unwrap();
+        assert_eq!(text(&comparison), "measured: no difference that can be told from noise (+0.0 to +0.0 %)\n");
+    }
+
+    #[test]
+    fn a_drift_that_slows_both_runs_of_each_turn_does_not_hide_a_change() {
+        // The machine gets 2 % busier from turn to turn. In each turn the new build takes 97 % of the old one's
+        // cycles, with 0.5 % of noise that goes one way and then the other. The ratios are 0.96515 and 0.97485.
+        let old: Vec<u64> = (0..20u64).map(|turn| 10_000 * (100 + 2 * turn)).collect();
+        let new: Vec<u64> = old
+            .iter()
+            .enumerate()
+            .map(|(turn, &cycles)| {
+                let noise = if turn % 2 == 0 { 1005 } else { 995 };
+                cycles * 97 * noise / 100_000
+            })
+            .collect();
+        let comparison = compare(&old, &new).unwrap();
+        assert!((comparison.change + 3.0).abs() < 0.1, "{comparison:?}");
+        // Ten turns of each ratio: a resampled median is -3.485 %, -3.0 % or -2.515 %, so the range is about -3.5 to -2.5.
+        assert!(comparison.low > -4.0 && comparison.high < -2.0, "{comparison:?}");
+        assert!(text(&comparison).contains(", 3.0 % fewer ("), "{}", text(&comparison));
+    }
+
+    #[test]
+    fn the_order_of_the_turns_does_not_matter() {
+        assert_eq!(compare(&[5, 9, 7, 6, 8], &[4, 1, 3, 5, 2]), compare(&[9, 8, 7, 6, 5], &[1, 2, 3, 5, 4]));
     }
 
     #[test]

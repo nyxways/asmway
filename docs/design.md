@@ -68,7 +68,7 @@ Measured and simulated are never mixed in one number. A cache model does not kno
 
 Cycles are those of the clock of the processor that goes at one pace: Windows counts them for each process, and on Linux they are the processor time at the pace of that clock.
 
-The two builds run in turn, 15 times each unless `--runs` says otherwise, so that a machine that gets warmer or busier favours neither. The result is the change of the median and a 95 % range from resampling. Below 5 runs there is no comparison. Where the processor has kinds of cores, the program stays on the fastest; so it does in `profile` and `cache`. `--cores` replaces every choice that asmway makes itself, also that of leaving the first core.
+The two builds run in turn, one after the other, in 15 turns unless `--runs` says otherwise; the build that runs first changes from turn to turn. The two runs of a turn are paired: the ratio of new to old cycles of a turn cancels a slowdown that hits both, such as a busier machine. The result is the median of the ratios and a 95 % range from resampling the turns, each with its two runs. The median, not the mean, so that one disturbed turn does not move it. Below 5 turns there is no comparison. Where the processor has kinds of cores, the program stays on the fastest; so it does in `profile` and `cache`. `--cores` replaces every choice that asmway makes itself, also that of leaving the first core.
 
 ## Definitions, references and calls
 
