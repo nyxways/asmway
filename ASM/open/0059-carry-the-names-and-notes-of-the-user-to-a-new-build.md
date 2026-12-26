@@ -4,7 +4,6 @@ priority: 2
 kind: feature
 area: read
 parent: #ASM-55
-waits-on: #ASM-54
 ---
 
 ## Why
