@@ -1,0 +1,15 @@
+# Changelog
+
+All notable changes to this project are written here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- `diff`, which says what appeared in and went away from the functions and loops of two builds: checks, calls, divisions, spills, vector width, unrolling and more, as text or JSON.
+- `show`, `why` and `export`, which show a function as loops and branches, where its values come from, and a whole build as a folder of files.
+- `passes`, which shows what each LLVM pass did to a function, for `rustc`, `cargo rustc`, `clang`, `opt` and `llc`.
+- `profile`, which puts the time of a run on functions, loops and their callers without administrator rights, and compares saved profiles; `--counters` adds cache misses and branch mispredictions. Windows only.
+- `cycles`, which compares the cycles of two builds. Windows only.
+- `cache`, which follows one call of a function and simulates its cache misses. Windows only.
+- x86-64 and AArch64 PE, COFF and ELF files, archives of objects, and WebAssembly modules.

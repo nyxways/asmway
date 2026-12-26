@@ -12,19 +12,33 @@ __way_fn_044b196fdb49d25c v::main
 
 Design: [`docs/design.md`](docs/design.md). How to get faster code with it: [`docs/reading.md`](docs/reading.md).
 
-## Build
+## Install
+
+Linux and macOS:
 
 ```sh
-cargo build --release
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/NyxWays/asmway/releases/latest/download/asmway-installer.sh | sh
 ```
 
-The program is `target/release/asmway`. The examples below use the builds of [`cases/`](cases/README.md):
+Windows (PowerShell):
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/NyxWays/asmway/releases/latest/download/asmway-installer.ps1 | iex"
+```
+
+Or take an archive for your system from the [releases](https://github.com/NyxWays/asmway/releases) and put `asmway` on your `PATH`.
+
+With Rust:
 
 ```sh
-sh tools/build-cases.sh
+cargo install --git https://github.com/NyxWays/asmway --locked asmway
 ```
+
+`profile`, `cycles` and `cache` run a program and work on x64 Windows only. The other commands work on every system.
 
 ## Commands
+
+The examples use the builds of [`cases/`](cases/README.md). In a clone, on Windows with clang, `sh tools/build-cases.sh` makes them.
 
 What two builds differ in:
 
@@ -74,7 +88,7 @@ asmway passes kernel -- opt -O3 -mcpu=x86-64-v3 -o target/kernel.bc kernel.ll
 asmway passes kernel -- llc -O3 -mcpu=x86-64-v3 -filetype=obj -o target/kernel.o target/kernel.bc
 ```
 
-The next three run a program, on Windows; `cache` needs x86-64. `app.exe` stands for yours; arguments go after `--`.
+The next three run a program, on Windows. `app.exe` stands for yours; arguments go after `--`.
 
 Where the time of a run goes, and who called the functions that took it:
 
@@ -123,11 +137,11 @@ Whether a change made it faster:
 asmway cycles old/app.exe new/app.exe --runs 30 -- input.bin
 ```
 
-`--cores 4-7,12` keeps the program of `profile` or `cycles` on these logical processors, with the numbers of the Task Manager. Without it the program stays on the fastest kind of core.
-
 ```text
 measured: 1,000 -> 900 cycles, 10.0 % fewer (10.0 to 10.0 %)
 ```
+
+`--cores 4-7,12` keeps the program of `profile` or `cycles` on these logical processors, with the numbers of the Task Manager. Without it the program stays on the fastest kind of core.
 
 The path of one call of a function and its simulated cache misses:
 
@@ -143,3 +157,7 @@ asmway cache app.exe kernel -- input.bin
 | 1 | `diff` has findings; `profile` of two files found something slower |
 | 2 | the command failed |
 | 3 | `diff` found nothing, but most functions of a build have no name to compare by; `profile` of two files has too few runs |
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

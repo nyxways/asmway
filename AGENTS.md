@@ -9,7 +9,8 @@ Compares the machine code of two builds and says what the source change did to i
 - A case of [`cases/`](cases/README.md) states what the machine code shows, checked by reading the assembly, never what the source was meant to do.
 - Text a user reads says only what they need for the next step.
 - Comments state reasons.
-- Commit messages follow Conventional Commits.
+- A change a user notices adds a line to `CHANGELOG.md` under `[Unreleased]` in the same commit.
+- Commit messages follow Conventional Commits ([`CONTRIBUTING.md`](CONTRIBUTING.md)).
 
 ## Issues
 
