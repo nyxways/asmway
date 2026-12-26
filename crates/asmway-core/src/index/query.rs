@@ -85,7 +85,10 @@ impl Index<'_> {
                 1 => return Ok(found),
                 count => {
                     let list: Vec<&str> = names.into_iter().take(LISTED).collect();
-                    return Err(format!("{count} names have {text} in them, such as\n  {}", list.join("\n  ")));
+                    return Err(format!(
+                        "{count} names have {text} in them, give the whole name of one\n  {}",
+                        list.join("\n  ")
+                    ));
                 }
             }
         }
@@ -100,7 +103,7 @@ impl Index<'_> {
             let name = name.to_lowercase();
             if text.contains('*') { is_like(&name, &text) } else { name.contains(&text) }
         };
-        let mut found: Vec<(&str, usize)> = (0..)
+        let mut found: Vec<(bool, &str, usize)> = (0..)
             .zip(&self.symbols)
             .filter(|(_, symbol)| {
                 [Some(&symbol.name), symbol.plain.as_ref(), symbol.raw.as_ref()]
@@ -108,10 +111,11 @@ impl Index<'_> {
                     .flatten()
                     .any(|name| fits(name))
             })
-            .map(|(at, symbol)| (symbol.name.as_str(), at))
+            // Those that are only an address come last.
+            .map(|(at, symbol)| (symbol.name.starts_with("0x"), symbol.name.as_str(), at))
             .collect();
         found.sort_unstable();
-        found.into_iter().map(|(_, at)| at).collect()
+        found.into_iter().map(|(.., at)| at).collect()
     }
 }
 
@@ -131,6 +135,18 @@ pub fn is_like(name: &str, pattern: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::is_like;
+    use crate::index::{Index, Source};
+    use crate::model::{Function, Image, Lines};
+
+    #[test]
+    fn functions_without_a_name_come_last() {
+        let function = |address, name: Option<&str>| Function { address, size: 1, name: name.map(str::to_owned) };
+        let image = Image { functions: vec![function(0x10, None), function(0x20, Some("b"))], ..Image::default() };
+        let lines = Lines::default();
+        let index = Index::new(vec![Source { name: "app.exe", image: &image, lines: &lines }]);
+        let names: Vec<&str> = index.find("*").into_iter().map(|at| index.symbols[at].name.as_str()).collect();
+        assert_eq!(names, ["b", "0x10"]);
+    }
 
     #[test]
     fn stars() {

@@ -36,6 +36,18 @@ cargo install --git https://github.com/NyxWays/asmway --locked asmway
 
 `profile`, `cycles` and `cache` run a program and work on x86-64 Windows and Linux. The other commands work on every system.
 
+## First steps
+
+Build with debug information, or most functions have no name. Then:
+
+```sh
+asmway find app.exe parse         # names with parse in them
+asmway show app.exe parse_header  # one function, as loops and branches
+asmway diff old.exe new.exe       # what differs between two builds
+```
+
+`asmway help` lists the commands, and `asmway help show` has the options of one and an example.
+
 ## Commands
 
 The examples use the builds of [`cases/`](cases/README.md). In a clone, on Windows with clang, `sh tools/build-cases.sh` makes them.

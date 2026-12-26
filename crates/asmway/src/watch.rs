@@ -21,8 +21,8 @@ use asmway_core::run::{cache as caches, counters as events, cycles as counts, pr
 use asmway_watch::{CacheLevel, Module, Program, Seen, Stopped, WatchError};
 
 use crate::Answer;
-use crate::args::{Args, parse};
-use crate::files::{Build, function, open, with_legend};
+use crate::args::Args;
+use crate::files::{Build, function, open, unread, which, with_legend};
 
 const INTERVAL: Duration = Duration::from_millis(1);
 const FUNCTIONS: usize = 20;
@@ -56,6 +56,7 @@ fn cores(text: &str) -> Result<u64, String> {
 fn program(path: &str, args: &Args) -> Result<Program, String> {
     // The system searches for a relative path with `/` in it and does not find it.
     let path = std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path));
+    fs::metadata(&path).map_err(|e| unread(&path, &e))?;
     let cores = args.value("--cores").map(cores).transpose()?;
     Ok(Program { path, args: args.after.iter().map(OsString::from).collect(), cores })
 }
@@ -163,13 +164,12 @@ fn runs(args: &Args, without: usize) -> Result<usize, String> {
 }
 
 fn saved(path: &str) -> Result<Saved, String> {
-    let text = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let text = fs::read(path).map_err(|e| unread(Path::new(path), &e))?;
     Saved::read(&String::from_utf8_lossy(&text)).ok_or_else(|| format!("{path}: not a file of asmway profile --save"))
 }
 
-pub(crate) fn profile(args: &[String]) -> Result<Answer, String> {
-    let args = parse(args, &["--counters"], &["--runs", "--save", "--cores"])?;
-    let runs = runs(&args, 1)?;
+pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
+    let runs = runs(args, 1)?;
     let path = match args.plain.as_slice() {
         [path] => path,
         [old, new] => {
@@ -177,7 +177,7 @@ pub(crate) fn profile(args: &[String]) -> Result<Answer, String> {
             let code = verdict.slower.map_or(3, u8::from);
             return Ok(Answer { text: verdict.text, code });
         }
-        _ => return Err("asmway profile needs a program, or two saved profiles".to_owned()),
+        _ => return Err(args.needs("a program, or two saved files")),
     };
     if args.has("--counters") && runs > 1 {
         return Err("--counters goes with one run".to_owned());
@@ -186,7 +186,7 @@ pub(crate) fn profile(args: &[String]) -> Result<Answer, String> {
     let Build { image, lines, .. } = &build;
     // Two saved profiles are compared by the names of the file, which both have.
     let plain = Image { given: Given::default(), ..image.clone() };
-    let program = program(path, &args)?;
+    let program = program(path, args)?;
     let own = own_name(path);
     let (mut samples, mut each, mut time, mut counted) = (Samples::default(), Vec::new(), Duration::ZERO, None);
     let mut all = Paths::default();
@@ -235,11 +235,10 @@ pub(crate) fn profile(args: &[String]) -> Result<Answer, String> {
     Ok(with_legend(out, [&build]).into())
 }
 
-pub(crate) fn cycles(args: &[String]) -> Result<String, String> {
-    let args = parse(args, &[], &["--runs", "--cores"])?;
-    let [old, new] = args.plain.as_slice() else { return Err("asmway cycles needs two programs".to_owned()) };
-    let runs = runs(&args, RUNS)?;
-    let (old, new) = (program(old, &args)?, program(new, &args)?);
+pub(crate) fn cycles(args: &Args) -> Result<String, String> {
+    let [old, new] = args.plain.as_slice() else { return Err(args.needs("two programs")) };
+    let runs = runs(args, RUNS)?;
+    let (old, new) = (program(old, args)?, program(new, args)?);
     let (mut old_cycles, mut new_cycles) = (Vec::new(), Vec::new());
     // In turn, so that a machine that gets warmer or busier does not favour one side.
     for _ in 0..runs {
@@ -273,11 +272,10 @@ fn not_traced(error: &WatchError, call: u64) -> String {
     }
 }
 
-pub(crate) fn cache(args: &[String]) -> Result<String, String> {
-    let args = parse(args, &[], &["--call"])?;
+pub(crate) fn cache(args: &Args) -> Result<String, String> {
     let call = call_number(args.value("--call"))?;
     let [path, name] = args.plain.as_slice() else {
-        return Err("asmway cache needs a program and a function".to_owned());
+        return Err(which(args, "function"));
     };
     let build = open(path)?;
     let image = &build.image;
@@ -288,7 +286,7 @@ pub(crate) fn cache(args: &[String]) -> Result<String, String> {
     let module = own_name(path);
     let offset = function.address.wrapping_sub(image.base);
     let run =
-        asmway_watch::trace(&program(path, &args)?, &module, offset, call, STEPS).map_err(|e| not_traced(&e, call))?;
+        asmway_watch::trace(&program(path, args)?, &module, offset, call, STEPS).map_err(|e| not_traced(&e, call))?;
     let moments: Vec<Moment> = run
         .steps
         .iter()

@@ -7,13 +7,12 @@ use std::process::Command;
 use asmway_core::passes::dump::{self, Step};
 use asmway_core::passes::{history, named};
 
-use crate::args::parse;
+use crate::args::Args;
 use crate::read::text_of;
 
-pub(crate) fn passes(args: &[String]) -> Result<String, String> {
-    let args = parse(args, &[], &["--save", "--old"])?;
+pub(crate) fn passes(args: &Args) -> Result<String, String> {
     let ([symbol], Some((compiler, rest))) = (args.plain.as_slice(), args.after.split_first()) else {
-        return Err("asmway passes needs a function name, then -- and the compile command".to_owned());
+        return Err(args.needs("a function, then -- and the compile command"));
     };
     // Read before the compiler runs: `--save` may name the same file.
     let old = match args.value("--old") {

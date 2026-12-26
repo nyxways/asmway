@@ -12,9 +12,11 @@ All notable changes to this project are written here. The format follows [Keep a
 - Types and variables from debug information: `types.txt` and `globals.txt` in the folder of `export`, the parameters and variables of a function in its file and in `show --full`, and the type of a variable in `def`.
 - The field that an instruction uses, such as `store.items.len`, in `show`, `why` and `export`, and that of a variable in `refs`, where debug information gives the type.
 - `show`, `why` and `cache` take the address of a function that has no name.
+- `asmway help <command>`, `--help` after a command, and `--version`.
 
 ### Changed
 
+- `asmway` alone shows what to start with, and an error says what to write instead, such as a name or a command that is close to a mistyped one.
 - `show` and `why` name the variables that only the debug information names.
 
 ## [0.1.0] - 2026-12-26

@@ -57,7 +57,7 @@ pub fn text(diffs: &[FunctionDiff], limit: Option<usize>) -> String {
     if old > 0 || new > 0 {
         let _ = writeln!(
             out,
-            "Not compared, for want of a name: {} of the old build, {new} of the new",
+            "Not compared, because they have no name: {} of the old build, {new} of the new",
             counted(old, "function")
         );
     }
@@ -488,7 +488,7 @@ mod tests {
         assert!(unknown_mostly(&diffs));
         assert_eq!(
             text(&diffs, None),
-            "Compared only 1 function.\nNot compared, for want of a name: 2 functions of the old build, 0 of the new\n"
+            "Compared only 1 function.\nNot compared, because they have no name: 2 functions of the old build, 0 of the new\n"
         );
     }
 
@@ -524,7 +524,7 @@ mod tests {
         assert_eq!(
             text(&diffs, None),
             "kernel\n  - 1 division in the main loop  old 0x10 and 1 more\n\nOnly in the old build: 1 function\n\
-             Not compared, for want of a name: 0 functions of the old build, 1 of the new\n"
+             Not compared, because they have no name: 0 functions of the old build, 1 of the new\n"
         );
         let json: serde_json::Value = serde_json::from_str(&json(&diffs)).unwrap();
         assert_eq!(json["functions"][0]["findings"][0]["old_at"][1], "0x20");

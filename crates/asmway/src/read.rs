@@ -13,15 +13,14 @@ use asmway_core::{
 };
 
 use crate::Answer;
-use crate::args::parse;
-use crate::files::{Build, function, open, with_legend};
+use crate::args::Args;
+use crate::files::{Build, function, open, quoted, unread, which, with_legend};
 
 /// Functions with findings that are shown without `--all`.
 const SHOWN: usize = 20;
 
-pub(crate) fn diff(args: &[String]) -> Result<Answer, String> {
-    let args = parse(args, &["--all", "--json"], &["--function", "--old-remarks", "--new-remarks"])?;
-    let [old, new] = args.plain.as_slice() else { return Err("asmway diff needs two files".to_owned()) };
+pub(crate) fn diff(args: &Args) -> Result<Answer, String> {
+    let [old, new] = args.plain.as_slice() else { return Err(args.needs("two files")) };
     let (old, new) = thread::scope(|scope| {
         let old = scope.spawn(|| open(old));
         let new = open(new);
@@ -68,7 +67,7 @@ pub(crate) fn diff(args: &[String]) -> Result<Answer, String> {
 }
 
 pub(crate) fn text_of(path: &str) -> Result<String, String> {
-    fs::read(path).map(|bytes| decode(&bytes)).map_err(|e| format!("{path}: {e}"))
+    fs::read(path).map(|bytes| decode(&bytes)).map_err(|e| unread(Path::new(path), &e))
 }
 
 /// A compiler's output can hold bytes of source files in any encoding. Windows PowerShell redirects to UTF-16.
@@ -87,9 +86,8 @@ fn with_types<'a>(build: &'a Build, name: &str) -> Result<(&'a Function, Types),
     })
 }
 
-pub(crate) fn show(args: &[String]) -> Result<String, String> {
-    let args = parse(args, &["--full", "--chart"], &[])?;
-    let [file, name] = args.plain.as_slice() else { return Err("asmway show needs a file and a function".to_owned()) };
+pub(crate) fn show(args: &Args) -> Result<String, String> {
+    let [file, name] = args.plain.as_slice() else { return Err(which(args, "function")) };
     let build = open(file)?;
     let Build { image, lines, .. } = &build;
     if args.has("--chart") {
@@ -111,13 +109,17 @@ pub(crate) fn show(args: &[String]) -> Result<String, String> {
     Ok(with_legend(format!("{locals}{between}{code}"), [&build]))
 }
 
-pub(crate) fn why(args: &[String]) -> Result<String, String> {
-    let args = parse(args, &[], &[])?;
+fn offsets(file: &str, name: &str) -> String {
+    format!("asmway show {} {} --full writes them", quoted(file), quoted(name))
+}
+
+pub(crate) fn why(args: &Args) -> Result<String, String> {
     let [file, name, offset] = args.plain.as_slice() else {
-        return Err("asmway why needs a file, a function and an offset as show --full writes it".to_owned());
+        return Err(args.needs("a file, a function and an offset"));
     };
     let digits = offset.trim_start_matches('@').trim_start_matches("0x");
-    let offset = u64::from_str_radix(digits, 16).map_err(|_| format!("{offset} is no offset such as @1f"))?;
+    let offset = u64::from_str_radix(digits, 16)
+        .map_err(|_| format!("{offset} is not an offset such as @1f\n{}", offsets(file, name)))?;
     let build = open(file)?;
     let (function, types) = with_types(&build, name)?;
     let Build { image, lines, .. } = &build;
@@ -126,18 +128,17 @@ pub(crate) fn why(args: &[String]) -> Result<String, String> {
     let fields = fields::of(image, function, &body.cfg, &types);
     view::why(image, function, &body, lines, &fields, function.address.wrapping_add(offset))
         .map(|text| with_legend(text, [&build]))
-        .ok_or_else(|| format!("no instruction starts at @{offset:x}"))
+        .ok_or_else(|| format!("no instruction starts at @{offset:x}\n{}", offsets(file, name)))
 }
 
-pub(crate) fn export(args: &[String]) -> Result<String, String> {
-    let args = parse(args, &["--all"], &[])?;
+pub(crate) fn export(args: &Args) -> Result<String, String> {
     let [file, folder] = args.plain.as_slice() else {
-        return Err("asmway export needs a file and a folder".to_owned());
+        return Err(args.needs("a file and a new folder"));
     };
     let root = Path::new(folder);
     // Files of an earlier export would stay among the new ones.
     if fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_some()) {
-        return Err(format!("{folder}: is not empty"));
+        return Err(format!("{folder}: is not empty, give a new folder"));
     }
     let build = open(file)?;
     let Build { image, lines, .. } = &build;

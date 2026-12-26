@@ -122,7 +122,7 @@ fn what_a_text_names() {
     assert_eq!(name("parse"), Ok("a::parse".to_owned()));
     assert_eq!(name("header"), Ok("a::parse_header".to_owned()));
     assert_eq!(name("0x401080"), Ok("0x401080".to_owned()));
-    let several = "2 names have pars in them, such as\n  a::parse\n  a::parse_header";
+    let several = "2 names have pars in them, give the whole name of one\n  a::parse\n  a::parse_header";
     assert_eq!(name("pars"), Err(several.to_owned()));
     assert_eq!(name("nobody"), Err("nothing has nobody in its name".to_owned()));
     assert_eq!(name("nobody+0x8"), Err("nothing has nobody in its name".to_owned()));

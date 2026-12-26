@@ -1,7 +1,7 @@
 //! Built files, with what stands beside them.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use asmway_core::given::{self, Left};
@@ -10,6 +10,8 @@ use asmway_core::model::{Function, Image, Lines};
 use asmway_core::names;
 use asmway_core::renames::Renames;
 use asmway_core::types::Types;
+
+use crate::args::Args;
 
 pub(crate) struct Build {
     pub(crate) image: Image,
@@ -31,13 +33,16 @@ pub(crate) fn read(path: &str) -> Result<Option<Build>, String> {
     let path = Path::new(path);
     let shown = path.display();
     let explain = |e| match e {
-        LoadError::Format => format!("{shown}: not a PE, COFF, ELF or WebAssembly file, nor an archive of objects"),
+        LoadError::Format => format!("{shown}: not a built program, library or object file that asmway reads"),
         LoadError::NoCode => format!("{shown}: has no functions"),
         LoadError::Machine => format!("{shown}: not x86-64 or AArch64"),
         LoadError::Damaged(what) => format!("{shown}: damaged {what}"),
         LoadError::OtherBuild => format!("{shown}: is of another build"),
     };
-    let file = fs::read(path).map_err(|e| format!("{shown}: {e}"))?;
+    let file = fs::read(path).map_err(|e| unread(path, &e))?;
+    if is_mach_o(&file) {
+        return Err(format!("{shown}: a macOS file, which asmway does not read yet"));
+    }
     let debug_path = path.with_extension("pdb");
     let mut debug = if debug_path == path { None } else { fs::read(&debug_path).ok() };
     let mut image = match load(&file, debug.as_deref()) {
@@ -69,6 +74,64 @@ pub(crate) fn read(path: &str) -> Result<Option<Build>, String> {
     }
     let debug = debug.map(|_| debug_path);
     Ok(Some(Build { image, lines, renames, path: path.to_owned(), debug, notes }))
+}
+
+/// Why a file cannot be read, and what could be meant.
+pub(crate) fn unread(path: &Path, error: &io::Error) -> String {
+    let shown = path.display();
+    let program = path.with_extension("exe");
+    match error.kind() {
+        _ if path.is_dir() => format!("{shown}: a folder, give a file in it"),
+        ErrorKind::NotFound if program != path && program.is_file() => {
+            format!("{shown}: no such file, did you mean {}?", program.display())
+        }
+        ErrorKind::NotFound => format!("{shown}: no such file"),
+        _ => format!("{shown}: {error}"),
+    }
+}
+
+/// Of one or of several instruction sets.
+fn is_mach_o(file: &[u8]) -> bool {
+    // A class of Java starts as the second one does, with a version where this has a small count.
+    file.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+        || file.starts_with(&[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0]) && file.get(7).is_some_and(|&count| count < 20)
+}
+
+/// As it is written for a shell.
+pub(crate) fn quoted(text: &str) -> String {
+    if text.contains([' ', '*', '<', '>', '&', '(', '$', '\'', '|']) { format!("\"{text}\"") } else { text.to_owned() }
+}
+
+/// The error for a command that got no function: how to find one, when the file is there.
+pub(crate) fn which(args: &Args, what: &str) -> String {
+    match args.plain.as_slice() {
+        [file] if Path::new(file).is_file() => {
+            format!("which {what}?\nasmway find {} \"*\" lists them", quoted(file))
+        }
+        _ => args.needs(&format!("a file and a {what}")),
+    }
+}
+
+/// The error for a name that nothing has, with what could be meant.
+pub(crate) fn not_found<'a>(
+    error: &str,
+    text: &str,
+    known: impl Iterator<Item = &'a str>,
+    path: &str,
+    images: impl IntoIterator<Item = &'a Image>,
+) -> String {
+    let close = names::similar(text, known);
+    if !close.is_empty() {
+        return format!("{error}, did you mean\n  {}", close.join("\n  "));
+    }
+    let functions: Vec<&Function> = images.into_iter().flat_map(|image| &image.functions).collect();
+    let nameless = functions.iter().filter(|function| function.name.is_none()).count();
+    if nameless * 2 > functions.len() {
+        return format!(
+            "{error}\nmost functions here have no name: build with debug information, and keep a .pdb beside its file"
+        );
+    }
+    format!("{error}\nasmway find {} \"*\" lists the names", quoted(path))
 }
 
 fn notes_path(path: &Path) -> PathBuf {
@@ -151,12 +214,38 @@ pub(crate) fn function<'a>(build: &'a Build, text: &str) -> Result<&'a Function,
             several => {
                 let list: Vec<&str> = several.iter().take(10).map(|(_, shown)| shown.as_str()).collect();
                 return Err(format!(
-                    "{} functions have {text} in their name, such as\n  {}",
+                    "{} functions have {text} in their name, give the whole name of one\n  {}",
                     several.len(),
                     list.join("\n  ")
                 ));
             }
         }
     }
-    Err(format!("no function has {text} in its name"))
+    let error = format!("no function has {text} in its name");
+    let path = build.path.to_string_lossy();
+    Err(not_found(&error, text, named.iter().map(|(_, shown)| shown.as_str()), &path, [image]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_that_nothing_has() {
+        let function = |name: Option<&str>| Function { address: 1, size: 1, name: name.map(str::to_owned) };
+        let image = |functions| Image { functions, ..Image::default() };
+        let named = image(vec![function(Some("app::parse")), function(None)]);
+        let error = |text, image| not_found("none", text, ["app::parse"].into_iter(), "my app.exe", [image]);
+        assert_eq!(error("prase", &named), "none, did you mean\n  app::parse");
+        assert_eq!(error("zzz", &named), "none\nasmway find \"my app.exe\" \"*\" lists the names");
+        assert!(error("zzz", &image(vec![function(None)])).contains("build with debug information"));
+    }
+
+    #[test]
+    fn files_of_macos() {
+        assert!(is_mach_o(b"\xcf\xfa\xed\xfe\x07"));
+        assert!(is_mach_o(b"\xca\xfe\xba\xbe\0\0\0\x02"));
+        assert!(!is_mach_o(b"\xca\xfe\xba\xbe\0\0\0\x41"));
+        assert!(!is_mach_o(b"MZ"));
+    }
 }

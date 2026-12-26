@@ -8,6 +8,53 @@ const MAX_DEPTH: usize = 64;
 
 const GLOBAL: &str = "alloc::alloc::Global";
 
+/// Up to three of the names that `text` could be meant as, the closest first. Only the last part of a path counts.
+#[must_use]
+pub fn similar<'a>(text: &str, names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let last = |name: &str| {
+        let plain = name.split_once('<').map_or(name, |(before, _)| if before.is_empty() { name } else { before });
+        let plain = plain.trim_end_matches(':');
+        plain.rsplit("::").next().unwrap_or(plain).to_lowercase().chars().collect::<Vec<char>>()
+    };
+    let wanted = last(text);
+    let limit = (wanted.len() / 3).clamp(1, 3);
+    let mut found: Vec<(usize, &str)> = Vec::new();
+    for name in names {
+        let part = last(name);
+        if part.len().abs_diff(wanted.len()) <= limit {
+            let distance = distance(&wanted, &part);
+            if distance <= limit && distance < wanted.len() {
+                found.push((distance, name));
+            }
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found.into_iter().take(3).map(|(_, name)| name.to_owned()).collect()
+}
+
+/// How many letters have to be put in, taken out, changed or swapped with the next one.
+fn distance(one: &[char], other: &[char]) -> usize {
+    let of = |list: &[usize], at: usize| list.get(at).copied().unwrap_or(usize::MAX - 1);
+    let mut before = Vec::new();
+    let mut above: Vec<usize> = (0..=other.len()).collect();
+    let mut previous = None;
+    for (row, letter) in (1..).zip(one) {
+        let mut here = vec![row];
+        for (at, against) in other.iter().enumerate() {
+            let changed = of(&above, at) + usize::from(letter != against);
+            let mut least = changed.min(of(&above, at + 1) + 1).min(of(&here, at) + 1);
+            if at > 0 && previous == Some(against) && other.get(at - 1) == Some(letter) {
+                least = least.min(of(&before, at - 1) + 1);
+            }
+            here.push(least);
+        }
+        before = std::mem::replace(&mut above, here);
+        previous = Some(letter);
+    }
+    of(&above, other.len())
+}
+
 /// For people: demangled, without hashes. Rust names from a PDB are shown as Rust writes them.
 #[must_use]
 pub fn display(raw: &str) -> String {
@@ -779,5 +826,17 @@ mod tests {
         ] {
             assert_eq!(check_kind(name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn similar_names() {
+        let names = ["app::parse_header", "app::Parser::parse", "app::write", "Vec<app::prase>::push"];
+        assert_eq!(similar("prase_header", names), ["app::parse_header"]);
+        assert_eq!(similar("Parse", names), ["app::Parser::parse"]);
+        assert_eq!(similar("x", names), [""; 0]);
+        assert_eq!(similar("", names), [""; 0]);
+        let far =
+            |one: &str, other: &str| distance(&one.chars().collect::<Vec<_>>(), &other.chars().collect::<Vec<_>>());
+        assert_eq!((far("kitten", "sitting"), far("ab", "ba"), far("", "abc"), far("abc", "abc")), (3, 1, 3, 0));
     }
 }

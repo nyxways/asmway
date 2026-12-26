@@ -1,12 +1,13 @@
 //! The commands that go from a name to where it is defined and used, in one or more files.
 
 use std::fs;
+use std::path::Path;
 
-use asmway_core::index::{self, Index, Kind, Limits, Source};
+use asmway_core::index::{self, Index, Kind, Limits, Sought, Source};
 use asmway_core::types::Types;
 
-use crate::args::{Args, parse};
-use crate::files::{Build, read, with_legend};
+use crate::args::Args;
+use crate::files::{Build, not_found, read, unread, which, with_legend};
 
 /// Lines that are shown without `--all`.
 const SHOWN: usize = 100;
@@ -14,17 +15,17 @@ const SHOWN: usize = 100;
 const ROWS: usize = 500;
 
 /// The files of a command and the name after them.
-struct Asked {
-    args: Args,
+struct Asked<'a> {
+    args: &'a Args,
     paths: Vec<String>,
     builds: Vec<Build>,
     name: String,
 }
 
-impl Asked {
-    fn read(args: Args, command: &str) -> Result<Self, String> {
+impl<'a> Asked<'a> {
+    fn read(args: &'a Args) -> Result<Self, String> {
         let Some((name, given)) = args.plain.split_last().filter(|(_, given)| !given.is_empty()) else {
-            return Err(format!("asmway {command} needs a file and a name"));
+            return Err(which(args, "name"));
         };
         let mut paths = Vec::new();
         let mut builds = Vec::new();
@@ -50,6 +51,20 @@ impl Asked {
         )
     }
 
+    fn seek(&self, index: &Index<'_>, name: &str) -> Result<Sought, String> {
+        index.seek(name).map_err(|error| self.not_found(index, name, error))
+    }
+
+    /// The error with what could be meant, where nothing has the name.
+    fn not_found(&self, index: &Index<'_>, name: &str, error: String) -> String {
+        if name.starts_with("0x") || !index.find(name).is_empty() {
+            return error;
+        }
+        let path = self.paths.first().map_or("", String::as_str);
+        let names = index.symbols.iter().map(|symbol| symbol.name.as_str());
+        not_found(&error, name, names, path, self.builds.iter().map(|build| &build.image))
+    }
+
     /// The answer with what the user gave the places in it.
     fn legend(&self, text: String) -> String {
         with_legend(text, &self.builds)
@@ -72,7 +87,8 @@ fn expand(path: &str) -> Result<Vec<String>, String> {
     if !pattern.contains('*') {
         return Ok(vec![path.to_owned()]);
     }
-    let entries = fs::read_dir(if folder.is_empty() { "." } else { folder }).map_err(|e| format!("{path}: {e}"))?;
+    let entries =
+        fs::read_dir(if folder.is_empty() { "." } else { folder }).map_err(|e| unread(Path::new(folder), &e))?;
     let names = entries.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
     let mut found: Vec<String> =
         names.filter(|name| index::is_like(name, pattern)).map(|name| format!("{folder}{name}")).collect();
@@ -84,23 +100,23 @@ fn renamed(builds: &[Build], name: &str) -> String {
     builds.iter().find_map(|build| build.renamed(name)).unwrap_or_else(|| name.to_owned())
 }
 
-pub(crate) fn find(args: &[String]) -> Result<String, String> {
-    let asked = Asked::read(parse(args, &["--all", "--json"], &[])?, "find")?;
+pub(crate) fn find(args: &Args) -> Result<String, String> {
+    let asked = Asked::read(args)?;
     let index = asked.index();
     let found = index.find(&asked.name);
     if asked.args.has("--json") {
         return Ok(index::definitions_json(&index, &found, &[]));
     }
     if found.is_empty() {
-        return Err(format!("nothing has {} in its name", asked.name));
+        return Err(asked.not_found(&index, &asked.name, format!("nothing has {} in its name", asked.name)));
     }
     Ok(asked.legend(index::definitions(&index, &found, &[], asked.limit())))
 }
 
-pub(crate) fn def(args: &[String]) -> Result<String, String> {
-    let asked = Asked::read(parse(args, &["--json"], &[])?, "def")?;
+pub(crate) fn def(args: &Args) -> Result<String, String> {
+    let asked = Asked::read(args)?;
     let index = asked.index();
-    let symbols = index.seek(&asked.name)?.symbols;
+    let symbols = asked.seek(&index, &asked.name)?.symbols;
     if symbols.is_empty() {
         return Err(format!("{} is in no function and no variable", asked.name));
     }
@@ -111,10 +127,10 @@ pub(crate) fn def(args: &[String]) -> Result<String, String> {
     Ok(asked.legend(index::definitions(&index, &symbols, &types, None)))
 }
 
-pub(crate) fn refs(args: &[String]) -> Result<String, String> {
-    let asked = Asked::read(parse(args, &["--all", "--json"], &[])?, "refs")?;
+pub(crate) fn refs(args: &Args) -> Result<String, String> {
+    let asked = Asked::read(args)?;
     let index = asked.index();
-    let sought = index.seek(&asked.name)?;
+    let sought = asked.seek(&index, &asked.name)?;
     let types = asked.types(&index, &sought.symbols);
     if asked.args.has("--json") {
         return Ok(index::references_json(&index, &sought, &types));
@@ -122,8 +138,7 @@ pub(crate) fn refs(args: &[String]) -> Result<String, String> {
     Ok(asked.legend(index::references(&index, &sought, &types, asked.limit())))
 }
 
-pub(crate) fn calls(args: &[String]) -> Result<String, String> {
-    let args = parse(args, &["--chart", "--json"], &["--up", "--down", "--to"])?;
+pub(crate) fn calls(args: &Args) -> Result<String, String> {
     let steps = |option: &str| {
         let number = |text: &str| text.parse().map_err(|_| format!("{option} needs a number, not {text}"));
         args.value(option).map(number).transpose()
@@ -134,12 +149,12 @@ pub(crate) fn calls(args: &[String]) -> Result<String, String> {
     }
     // Without a wish, one step each way.
     let (up, down) = if up.is_none() && down.is_none() { (Some(1), Some(1)) } else { (up, down) };
-    let asked = Asked::read(args, "calls")?;
+    let asked = Asked::read(args)?;
     let index = asked.index();
-    let symbols = index.seek(&asked.name)?.symbols;
+    let symbols = asked.seek(&index, &asked.name)?.symbols;
     let (chart, json) = (asked.args.has("--chart"), asked.args.has("--json"));
     if let Some(to) = asked.args.value("--to") {
-        let path = index.path(&symbols, &index.seek(&renamed(&asked.builds, to))?.symbols);
+        let path = index.path(&symbols, &asked.seek(&index, &renamed(&asked.builds, to))?.symbols);
         return Ok(match () {
             () if json => index::path_json(&index, &path),
             () if chart && !path.steps.is_empty() => asked.legend(index::path_chart(&index, &path)),

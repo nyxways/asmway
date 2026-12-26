@@ -1,0 +1,329 @@
+//! The commands, and the help that is made from the same table as the reading of their options.
+
+use crate::args::Args;
+use crate::{Answer, compile, note, read, refer, watch};
+
+pub(crate) struct Command {
+    pub(crate) name: &'static str,
+    group: &'static str,
+    /// What it shows, in a few words.
+    what: &'static str,
+    /// What follows the name, in each of its forms.
+    forms: &'static [&'static str],
+    /// An option with `<` in it takes a value.
+    pub(crate) options: &'static [(&'static str, &'static str)],
+    /// A title and its rows.
+    more: Option<(&'static str, &'static [(&'static str, &'static str)])>,
+    example: &'static str,
+    pub(crate) run: fn(&Args) -> Result<Answer, String>,
+}
+
+const READ: &str = "Read a build:";
+const COMPARE: &str = "Compare two builds:";
+const RUN: &str = "Run a program:";
+const COMPILE: &str = "Watch the compiler:";
+
+const ALL: (&str, &str) = ("--all", "all of them");
+const JSON: (&str, &str) = ("--json", "for programs");
+const CORES: (&str, &str) = ("--cores <list>", "only on these logical processors, such as 4-7,12");
+
+pub(crate) const COMMANDS: [Command; 13] = [
+    Command {
+        name: "find",
+        group: READ,
+        what: "the functions and variables with a text in their name",
+        forms: &["<file>... <text> [options]"],
+        options: &[ALL, JSON],
+        more: None,
+        example: "find app.exe \"parse*\"",
+        run: |args| refer::find(args).map(Answer::from),
+    },
+    Command {
+        name: "show",
+        group: READ,
+        what: "one function, as loops and branches",
+        forms: &["<file> <function> [options]"],
+        options: &[("--full", "with the instructions"), ("--chart", "as a Mermaid flowchart")],
+        more: None,
+        example: "show app.exe parse_header --full",
+        run: |args| read::show(args).map(Answer::from),
+    },
+    Command {
+        name: "why",
+        group: READ,
+        what: "where the values that an instruction reads come from",
+        forms: &["<file> <function> <offset>"],
+        options: &[],
+        more: Some(("arguments:", &[("<offset>", "as show --full writes it, such as @1f")])),
+        example: "why app.exe parse_header @1f",
+        run: |args| read::why(args).map(Answer::from),
+    },
+    Command {
+        name: "def",
+        group: READ,
+        what: "where a function or variable is defined",
+        forms: &["<file>... <name> [options]"],
+        options: &[JSON],
+        more: None,
+        example: "def app.exe parse_header",
+        run: |args| refer::def(args).map(Answer::from),
+    },
+    Command {
+        name: "refs",
+        group: READ,
+        what: "who calls a function, or reads and writes a variable",
+        forms: &["<file>... <name> [options]"],
+        options: &[ALL, JSON],
+        more: None,
+        example: "refs app.exe token_count",
+        run: |args| refer::refs(args).map(Answer::from),
+    },
+    Command {
+        name: "calls",
+        group: READ,
+        what: "the callers and callees of a function",
+        forms: &["<file>... <function> [options]"],
+        options: &[
+            ("--up <steps>", "callers of callers, so many steps"),
+            ("--down <steps>", "callees of callees, so many steps"),
+            ("--to <function>", "a way from the function to this one"),
+            ("--chart", "as a Mermaid flowchart"),
+            JSON,
+        ],
+        more: None,
+        example: "calls app.exe parse_header --up 3",
+        run: |args| refer::calls(args).map(Answer::from),
+    },
+    Command {
+        name: "name",
+        group: READ,
+        what: "give a place a name or a note, or list them",
+        forms: &["<file>", "<file> <place> [<name>] [options]"],
+        options: &[("--note <text>", "a note for the place"), ("--remove", "take the name and the note away")],
+        more: Some((
+            "places:",
+            &[
+                ("0x140001320", "an address"),
+                ("token_count+0x8", "in a variable"),
+                ("parse_header@50", "an instruction"),
+                ("\"parse_header[rsp+0x28]\"", "a stack slot"),
+            ],
+        )),
+        example: "name app.exe 0x140001320 hash_block --note \"FNV over one block\"",
+        run: |args| note::name(args).map(Answer::from),
+    },
+    Command {
+        name: "export",
+        group: READ,
+        what: "the whole build as a folder of text files",
+        forms: &["<file> <new folder> [options]"],
+        options: &[("--all", "with the functions and types of libraries")],
+        more: None,
+        example: "export app.exe app-asm",
+        run: |args| read::export(args).map(Answer::from),
+    },
+    Command {
+        name: "diff",
+        group: COMPARE,
+        what: "what a change did to the machine code",
+        forms: &["<old file> <new file> [options]"],
+        options: &[
+            ("--function <text>", "only functions with this in their name"),
+            ("--old-remarks <file>", "what the compiler said about the old build"),
+            ("--new-remarks <file>", "the same for the new build"),
+            ALL,
+            JSON,
+        ],
+        more: Some((
+            "exit code:",
+            &[
+                ("0", "no findings"),
+                ("1", "findings"),
+                ("2", "the command failed"),
+                ("3", "most functions have no name to compare by"),
+            ],
+        )),
+        example: "diff old/app.exe new/app.exe",
+        run: read::diff,
+    },
+    Command {
+        name: "cycles",
+        group: COMPARE,
+        what: "which of two programs runs faster",
+        forms: &["<old program> <new program> [options] [-- <arguments>]"],
+        options: &[("--runs <number>", "how often each runs, 15 times without it"), CORES],
+        more: None,
+        example: "cycles old/app.exe new/app.exe -- input.bin",
+        run: |args| watch::cycles(args).map(Answer::from),
+    },
+    Command {
+        name: "profile",
+        group: RUN,
+        what: "which functions and loops take the time",
+        forms: &["<program> [options] [-- <arguments>]", "<old saved file> <new saved file>"],
+        options: &[
+            ("--runs <number>", "how often it runs, once without it"),
+            ("--save <file>", "keep the times, to compare them with those of another build"),
+            ("--counters", "with cache misses and branch mispredictions"),
+            CORES,
+        ],
+        more: Some((
+            "exit code with two files:",
+            &[
+                ("0", "nothing slower"),
+                ("1", "something slower"),
+                ("2", "the command failed"),
+                ("3", "too few runs to tell"),
+            ],
+        )),
+        example: "profile app.exe -- input.bin",
+        run: watch::profile,
+    },
+    Command {
+        name: "cache",
+        group: RUN,
+        what: "the path of one call, and its simulated cache misses",
+        forms: &["<program> <function> [options] [-- <arguments>]"],
+        options: &[("--call <number>", "which call of the function, the first without it")],
+        more: None,
+        example: "cache app.exe parse_header -- input.bin",
+        run: |args| watch::cache(args).map(Answer::from),
+    },
+    Command {
+        name: "passes",
+        group: COMPILE,
+        what: "what each LLVM pass did to a function",
+        forms: &["<function> [options] -- <compile command>"],
+        options: &[("--save <file>", "keep what the compiler printed"), ("--old <file>", "compare with what was kept")],
+        more: None,
+        example: "passes kernel -- clang -O3 -c kernel.c",
+        run: |args| compile::passes(args).map(Answer::from),
+    },
+];
+
+/// For one who has not used it before.
+pub(crate) const START: &str = "\
+Shows what the machine code of a program does, and what a change did to it.
+
+Start with:
+  asmway find app.exe parse         names with parse in them
+  asmway show app.exe parse_header  one function, as loops and branches
+  asmway diff old.exe new.exe       what differs between two builds
+
+All commands: asmway help
+One command:  asmway help show
+";
+
+pub(crate) fn command(name: &str) -> Result<&'static Command, String> {
+    COMMANDS.iter().find(|command| command.name == name).ok_or_else(|| {
+        let close = asmway_core::names::similar(name, COMMANDS.iter().map(|command| command.name));
+        let meant = close.first().map_or_else(String::new, |close| format!(", did you mean {close}?"));
+        format!("no command {name}{meant}\nasmway help lists the commands")
+    })
+}
+
+pub(crate) fn overview() -> String {
+    let mut text = String::new();
+    let mut group = "";
+    for command in &COMMANDS {
+        if command.group != group {
+            group = command.group;
+            text.push_str(&format!("{group}\n"));
+        }
+        text.push_str(&format!("  {:<8} {}\n", command.name, command.what));
+    }
+    text + "\nOne command, with its options and an example: asmway help <command>\n"
+}
+
+impl Command {
+    pub(crate) fn example(&self) -> String {
+        format!("  asmway {}", self.example)
+    }
+
+    pub(crate) fn help(&self) -> String {
+        let mut text = format!("{}\n\nusage:\n", self.what);
+        for form in self.forms {
+            text.push_str(&format!("  asmway {} {form}\n", self.name));
+        }
+        if !self.options.is_empty() {
+            text.push_str(&rows("options:", self.options));
+        }
+        if let Some((title, list)) = self.more {
+            text.push_str(&rows(title, list));
+        }
+        text + "\nexample:\n" + &self.example() + "\n"
+    }
+}
+
+fn rows(title: &str, rows: &[(&str, &str)]) -> String {
+    let width = rows.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
+    let mut text = format!("\n{title}\n");
+    for (name, meaning) in rows {
+        text.push_str(&format!("  {name:<width$}  {meaning}\n"));
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::args::parse;
+
+    /// As a shell takes it apart.
+    fn words(line: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        for (at, part) in line.split('"').enumerate() {
+            if at % 2 == 1 {
+                words.push(part.to_owned());
+            } else {
+                words.extend(part.split_whitespace().map(str::to_owned));
+            }
+        }
+        words
+    }
+
+    #[test]
+    fn each_example_is_one_that_its_command_takes() {
+        for command in &COMMANDS {
+            let words = words(command.example);
+            assert_eq!(words[0], command.name);
+            let args = parse(&words[1..], command).unwrap();
+            assert!(!args.plain.is_empty(), "{}", command.example);
+            assert_eq!(command.options.is_empty(), !command.forms.iter().any(|form| form.contains("[options]")));
+            // The files are not there, and nothing else is wrong.
+            if command.name != "passes" {
+                let error = (command.run)(&args).err().unwrap();
+                assert!(error.contains("no such file"), "{}: {error}", command.name);
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_commands_are_real() {
+        for line in START.lines().filter_map(|line| line.strip_prefix("  asmway ")) {
+            assert!(command(line.split(' ').next().unwrap()).is_ok(), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_help_of_a_command() {
+        let help = |name| command(name).unwrap().help();
+        assert_eq!(
+            help("cache"),
+            "the path of one call, and its simulated cache misses\n\n\
+             usage:\n  asmway cache <program> <function> [options] [-- <arguments>]\n\n\
+             options:\n  --call <number>  which call of the function, the first without it\n\n\
+             example:\n  asmway cache app.exe parse_header -- input.bin\n"
+        );
+        assert!(help("passes").contains("  asmway passes <function> [options] -- <compile command>\n"));
+        assert!(help("why").contains("  asmway why <file> <function> <offset>\n"));
+        assert!(overview().contains("Compare two builds:\n  diff     what a change did to the machine code\n"));
+    }
+
+    #[test]
+    fn a_mistyped_command() {
+        let error = |name| command(name).err().unwrap();
+        assert_eq!(error("shwo"), "no command shwo, did you mean show?\nasmway help lists the commands");
+        assert_eq!(error("explode"), "no command explode\nasmway help lists the commands");
+    }
+}

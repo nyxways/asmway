@@ -9,22 +9,26 @@ use asmway_core::index::{Index, Source};
 use asmway_core::show::{self, Detail};
 use asmway_core::{diff, names};
 
-use crate::args::{Args, parse};
-use crate::files::{Build, open};
+use crate::args::Args;
+use crate::files::{Build, not_found, open, unread};
 
-pub(crate) fn name(args: &[String]) -> Result<String, String> {
-    let args = parse(args, &["--remove"], &["--note"])?;
-    let wrong = || "asmway name needs a file, a place, and a name, --note or --remove".to_owned();
+pub(crate) fn name(args: &Args) -> Result<String, String> {
+    let wrong = || args.needs("a place, and a name, --note or --remove");
     let (file, place, name) = match args.plain.as_slice() {
         [file] if !args.has("--note") && !args.has("--remove") => return Ok(list(&open(file)?)),
         [file, place] => (file, place, None),
         [file, place, name] => (file, place, Some(name)),
         _ => return Err(wrong()),
     };
-    let edit = edit(&args, name).ok_or_else(wrong)?;
+    let edit = edit(args, name).ok_or_else(wrong)?;
     let build = open(file)?;
     let index = Index::of_names(vec![Source { name: file, image: &build.image, lines: &build.lines }]);
-    let spot = given::spot(&index, place)?;
+    let spot = given::spot(&index, place).map_err(|error| {
+        if !error.starts_with("nothing has") {
+            return error;
+        }
+        not_found(&error, place, index.symbols.iter().map(|symbol| symbol.name.as_str()), file, [&build.image])
+    })?;
     if edit != Edit::Remove {
         exists(&build, &spot)?;
     }
@@ -39,7 +43,7 @@ pub(crate) fn name(args: &[String]) -> Result<String, String> {
     let path = &build.notes;
     let text = match fs::read_to_string(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-        other => other.map_err(|e| format!("{}: {e}", path.display()))?,
+        other => other.map_err(|e| unread(path, &e))?,
     };
     let text = given::edit(&text, &spot, &given::build_id(&build.image), &edit)
         .ok_or_else(|| format!("{} has no name and no note", spot.text))?;
@@ -101,5 +105,5 @@ fn list(build: &Build) -> String {
         let note = label.note.as_ref().map(|note| format!("  {note}")).unwrap_or_default();
         text.push_str(&format!("{name}{}{note}\n", label.place));
     }
-    if text.is_empty() { "no names and no notes\n".to_owned() } else { text }
+    if text.is_empty() { "no names and no notes\nasmway help name says how to give one\n".to_owned() } else { text }
 }
