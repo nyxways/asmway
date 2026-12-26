@@ -175,6 +175,25 @@ With what they call:
 
 `total` is the time of a function with all that it calls. Inlined functions are found with debug information.
 
+Where the time of one function comes from, up to the start of the program. A caller without a share brought all that the one above it did. It takes the name of a module too, and a file of `--save` in place of the program:
+
+```sh
+asmway profile app.exe --callers p::hash -- input.bin
+```
+
+```text
+95.9 %  3,635 ms  p::hash
+   46 %  p::Segment::open
+         p::load
+         p::main
+   19 %  p::Segment::inlined
+         p::main
+   16 %  p::store
+     12 %  p::save
+      4 %  p::main
+   19 %  others
+```
+
 Which functions got slower, between two builds or two inputs. Use 5 runs or more:
 
 ```sh

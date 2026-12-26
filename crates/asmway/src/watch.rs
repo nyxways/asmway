@@ -2,22 +2,24 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
-use asmway_core::diff;
 use asmway_core::given::Given;
 use asmway_core::model::{Arch, Image};
 use asmway_core::run::cache::{Caches, Level};
-use asmway_core::run::calls::{Paths, times};
+use asmway_core::run::calls::{Paths, stacks, times};
 use asmway_core::run::counters::{Counted, Event};
 use asmway_core::run::profile::Samples;
 use asmway_core::run::saved::{Saved, compare};
+use asmway_core::run::stacks::Stacks;
 use asmway_core::run::trace::Moment;
 use asmway_core::run::unwind::{Table, Thread, Unwinder};
 use asmway_core::run::{cache as caches, counters as events, cycles as counts, profile as places, trace as paths};
+use asmway_core::{diff, names};
 use asmway_watch::{CacheLevel, Module, Program, Seen, Stopped, WatchError};
 
 use crate::Answer;
@@ -168,9 +170,32 @@ fn saved(path: &str) -> Result<Saved, String> {
     Saved::read(&String::from_utf8_lossy(&text)).ok_or_else(|| format!("{path}: not a file of asmway profile --save"))
 }
 
+/// Whether it is a file of `--save` and not a program.
+fn is_saved(path: &str) -> bool {
+    let mut first = [0];
+    fs::File::open(path).and_then(|mut file| file.read_exact(&mut first)).is_ok() && first == *b"{"
+}
+
+fn nothing_named(stacks: &Stacks, name: &str) -> String {
+    let error = format!("no time in a function with {name} in its name");
+    let close = names::similar(name, stacks.names());
+    if close.is_empty() { error } else { format!("{error}, did you mean\n  {}", close.join("\n  ")) }
+}
+
+/// The callers of a function in a file of `--save`.
+fn saved_callers(path: &str, args: &Args) -> Result<String, String> {
+    let saved = saved(path)?;
+    let name = args
+        .value("--callers")
+        .ok_or_else(|| format!("{path}: give --callers <function>, or a second saved file to compare with"))?;
+    let stacks = saved.stacks().ok_or_else(|| format!("{path}: has no callers, save it again with this asmway"))?;
+    saved.callers(name).ok_or_else(|| nothing_named(stacks, name))
+}
+
 pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
     let runs = runs(args, 1)?;
     let path = match args.plain.as_slice() {
+        [path] if is_saved(path) => return saved_callers(path, args).map(Answer::from),
         [path] => path,
         [old, new] => {
             let verdict = compare(&saved(old)?, &saved(new)?);
@@ -181,6 +206,9 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
     };
     if args.has("--counters") && runs > 1 {
         return Err("--counters goes with one run".to_owned());
+    }
+    if args.has("--counters") && args.has("--callers") {
+        return Err("--counters goes without --callers".to_owned());
     }
     let build = open(path)?;
     let Build { image, lines, .. } = &build;
@@ -203,12 +231,20 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
             (watched.map_err(|e| explain(&e))?, paths)
         };
         samples.add(&placed(&run.hits, &run.modules, &own, image.base));
-        each.push((times(&plain, lines, &paths), run.time));
+        if args.has("--save") {
+            each.push((times(&plain, lines, &paths), stacks(&plain, lines, &paths), run.time));
+        }
         all.merge(&paths);
         time += run.time;
     }
     if let Some(file) = args.value("--save") {
         fs::write(file, Saved::new(&each).json()).map_err(|e| format!("{file}: {e}"))?;
+    }
+    if let Some(name) = args.value("--callers") {
+        let micros = u64::try_from(time.as_micros()).unwrap_or(u64::MAX);
+        let stacks = stacks(image, lines, &all);
+        let text = stacks.callers(name, micros).ok_or_else(|| nothing_named(&stacks, name))?;
+        return Ok(with_legend(places::measured(&samples, time) + &text, [&build]).into());
     }
     let mut out = places::text(image, &samples, &times(image, lines, &all), time, FUNCTIONS);
     match counted {

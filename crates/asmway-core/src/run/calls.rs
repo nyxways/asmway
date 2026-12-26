@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::model::{Image, Lines};
 use crate::reasons::{is_users, normal};
 use crate::run::profile::{function_of, shown};
+use crate::run::stacks::{Builder, Stacks};
 use crate::run::unwind::Path;
 
 pub(super) const NO_FUNCTION: &str = "(no function)";
@@ -170,7 +171,12 @@ struct Finder<'a> {
     names: Names,
 }
 
-impl Finder<'_> {
+impl<'a> Finder<'a> {
+    fn new(image: &'a Image, lines: &'a Lines) -> Self {
+        let users = lines.files.iter().map(|file| is_users(&normal(file))).collect();
+        Self { image, lines, users, known: HashMap::new(), names: Names::default() }
+    }
+
     fn steps(&mut self, address: u64) -> &[Step] {
         if !self.known.contains_key(&address) {
             let steps = self.find(address);
@@ -205,10 +211,42 @@ impl Finder<'_> {
     }
 }
 
+/// The paths by the names of the functions. As in `times`, inlined functions of libraries are left out.
+#[must_use]
+pub fn stacks(image: &Image, lines: &Lines, paths: &Paths) -> Stacks {
+    let mut finder = Finder::new(image, lines);
+    let mut out = Builder::default();
+    // By the index in `paths`. A parent stands before its children.
+    let mut placed: Vec<Option<usize>> = Vec::with_capacity(paths.nodes.len());
+    for node in &paths.nodes {
+        let mut at = node.parent.and_then(|parent| placed.get(parent)).copied().flatten();
+        match node.place {
+            Place::Cut => at = Some(out.node(at, None, node.count)),
+            Place::Code(address) => {
+                let steps = finder.steps(address).to_vec();
+                for step in steps.iter().filter(|step| step.users || !step.inlined) {
+                    let name = out.name(&finder.names.text(step.name), !step.users);
+                    at = Some(out.node(at, Some(name), 0));
+                }
+                if let Some(at) = at {
+                    out.time(at, node.count);
+                }
+            }
+            // What it calls back was called by what called it.
+            Place::Module(module) if node.count > 0 => {
+                let name = out.name(paths.modules.get(module).map_or("", String::as_str), true);
+                out.node(at, Some(name), node.count);
+            }
+            Place::Module(_) => {}
+        }
+        placed.push(at);
+    }
+    out.finish()
+}
+
 #[must_use]
 pub fn times(image: &Image, lines: &Lines, paths: &Paths) -> Times {
-    let users = lines.files.iter().map(|file| is_users(&normal(file))).collect();
-    let mut finder = Finder { image, lines, users, known: HashMap::new(), names: Names::default() };
+    let mut finder = Finder::new(image, lines);
     let mut out = Times::default();
     // By the indexes of the names, which are cheaper to compare than the names.
     let mut functions: HashMap<usize, (Time, HashMap<CallerIndex, u64>)> = HashMap::new();
@@ -368,6 +406,21 @@ mod tests {
         let times = super::times(&image, &library, &paths(&[(&[KERNEL, OTHER, (0, 0xe)], true, 1)]));
         assert_eq!(times.functions["kernel"].callers, [(from(Some("start"), Some("insert")), 1)].into());
         assert!(!times.functions["insert"].users);
+    }
+
+    #[test]
+    fn stacks_have_the_names_of_the_paths() {
+        // `kernel` is called by the system, which `other` called.
+        let paths = paths(&[(&[SYSTEM, KERNEL, SYSTEM, OTHER], true, 3), (&[KERNEL], false, 1)]);
+        let stacks = stacks(&image(), &Lines::default(), &paths);
+        assert_eq!(
+            stacks.callers("ntdll.dll", 4_000).unwrap(),
+            "75.0 %  3 ms  ntdll.dll\n  100 %  kernel\n         other\n"
+        );
+        assert_eq!(
+            stacks.callers("kernel", 4_000).unwrap(),
+            "100.0 %  4 ms  kernel\n   75 %  other\n   25 %  an unknown function\n"
+        );
     }
 
     #[test]

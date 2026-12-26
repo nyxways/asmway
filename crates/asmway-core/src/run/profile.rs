@@ -90,17 +90,21 @@ fn callers(time: &Time) -> Vec<String> {
     callers.into_iter().take(CALLERS).map(line).collect()
 }
 
+/// How much was measured: the first lines of a text.
+#[must_use]
+pub fn measured(samples: &Samples, time: Duration) -> String {
+    let total = total(samples);
+    let s = if total == 1 { "" } else { "s" };
+    let few = if total < FEW { "Too few samples to compare.\n" } else { "" };
+    format!("measured: {} sample{s}, {} ms of processor time\n{few}", grouped(total), grouped(time.as_millis()))
+}
+
 /// The functions by their share of the samples, each with its loops and who called it, then the functions that take
 /// time in what they call, as text. At most `limit` functions in each list.
 #[must_use]
 pub fn text(image: &Image, samples: &Samples, times: &Times, time: Duration, limit: usize) -> String {
     let total = total(samples);
-    let s = if total == 1 { "" } else { "s" };
-    let mut out =
-        format!("measured: {} sample{s}, {} ms of processor time\n", grouped(total), grouped(time.as_millis()));
-    if total < FEW {
-        out.push_str("Too few samples to compare.\n");
-    }
+    let mut out = measured(samples, time);
     if times.cut.saturating_mul(100) >= times.samples && times.cut > 0 {
         let share = percent(times.cut.into(), times.samples.into());
         let _ = writeln!(out, "The calls of {} of the samples are known in part only.", share.trim_start());

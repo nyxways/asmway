@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::run::calls::{Caller, Time, Times};
 use crate::run::cycles::{FEWEST_RUNS, grouped, median, range};
+use crate::run::stacks::{Builder, Stacks};
 
 /// Raised when a program that reads the file would have to change.
 const FORMAT: u32 = 1;
@@ -30,6 +31,9 @@ pub struct Saved {
     functions: BTreeMap<String, Row>,
     /// Other modules, by file name.
     modules: BTreeMap<String, Row>,
+    /// Who called whom, over all runs. A file of an earlier version has none.
+    #[serde(default)]
+    stacks: Stacks,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,15 +66,23 @@ struct CallerRow {
 impl Saved {
     /// One item for each run.
     #[must_use]
-    pub fn new(runs: &[(Times, Duration)]) -> Self {
-        let mut out = Self { format: FORMAT, runs: Vec::new(), functions: BTreeMap::new(), modules: BTreeMap::new() };
+    pub fn new(runs: &[(Times, Stacks, Duration)]) -> Self {
+        let mut out = Self {
+            format: FORMAT,
+            runs: Vec::new(),
+            functions: BTreeMap::new(),
+            modules: BTreeMap::new(),
+            stacks: Stacks::default(),
+        };
+        let mut all = Builder::default();
         let mut callers = [BTreeMap::new(), BTreeMap::new()];
-        for (at, (times, time)) in runs.iter().enumerate() {
+        for (at, (times, stacks, time)) in runs.iter().enumerate() {
             let time = u64::try_from(time.as_micros()).unwrap_or(u64::MAX);
             let of = |count: u64| {
                 let part = u128::from(count) * u128::from(time) / u128::from(times.samples.max(1));
                 u64::try_from(part).unwrap_or(u64::MAX)
             };
+            all.add(stacks, of);
             out.runs.push(Run { time, samples: times.samples, cut: times.cut });
             let lists = [(&times.functions, &mut out.functions), (&times.modules, &mut out.modules)];
             for ((from, into), callers) in lists.into_iter().zip(&mut callers) {
@@ -100,6 +112,7 @@ impl Saved {
                 row.callers.sort_by_key(|caller| std::cmp::Reverse(caller.time));
             }
         }
+        out.stacks = all.finish();
         out
     }
 
@@ -111,7 +124,28 @@ impl Saved {
 
     fn is_whole(&self) -> bool {
         let runs = self.runs.len();
-        self.functions.values().chain(self.modules.values()).all(|row| row.own.len() == runs && row.total.len() == runs)
+        self.stacks.is_whole()
+            && self
+                .functions
+                .values()
+                .chain(self.modules.values())
+                .all(|row| row.own.len() == runs && row.total.len() == runs)
+    }
+
+    /// `None`: a file of an earlier version.
+    #[must_use]
+    pub fn stacks(&self) -> Option<&Stacks> {
+        (self.stacks != Stacks::default()).then_some(&self.stacks)
+    }
+
+    /// The callers of a function, as `Stacks::callers` gives them, below what was measured.
+    #[must_use]
+    pub fn callers(&self, name: &str) -> Option<String> {
+        let micros = self.times().into_iter().fold(0_u64, u64::saturating_add);
+        let runs = self.runs.len();
+        let s = if runs == 1 { "" } else { "s" };
+        let measured = format!("measured: {runs} run{s}, {} ms of processor time\n", milliseconds(micros));
+        Some(measured + &self.stacks.callers(name, micros)?)
     }
 
     #[must_use]
@@ -266,7 +300,7 @@ mod tests {
                 ("main".to_owned(), time(1000 - count, 1000, true)),
             ];
             let times = Times { samples: 1000, cut: 1, functions: functions.into(), modules: BTreeMap::new() };
-            (times, Duration::from_secs(1))
+            (times, Stacks::default(), Duration::from_secs(1))
         };
         Saved::new(&runs.iter().map(run).collect::<Vec<_>>())
     }
@@ -338,5 +372,25 @@ mod tests {
         let verdict = compare(&saved(&[100; 4]), &saved(&[300; 9]));
         assert_eq!(verdict.slower, None);
         assert_eq!(verdict.text, "too few runs to compare\nProfile each build with --runs 5 or more.\n");
+    }
+
+    #[test]
+    fn callers_over_all_runs() {
+        let stacks = |time| {
+            let mut one = Builder::default();
+            let main = one.name("main", false);
+            let hash = one.name("hash", false);
+            let at = one.node(None, Some(main), 100 - time);
+            one.node(Some(at), Some(hash), time);
+            one.finish()
+        };
+        let run = |time| (Times { samples: 100, ..Times::default() }, stacks(time), Duration::from_secs(1));
+        let saved = Saved::read(&Saved::new(&[run(10), run(30)]).json()).unwrap();
+        let text = "measured: 2 runs, 2,000 ms of processor time\n20.0 %  400 ms  hash\n  100 %  main\n";
+        assert_eq!(saved.callers("hash").as_deref(), Some(text));
+        assert_eq!(saved.callers("nobody"), None);
+        // One that an earlier version wrote.
+        let old = saved.json().replace("\"stacks\"", "\"other\"");
+        assert!(Saved::read(&old).unwrap().stacks().is_none());
     }
 }

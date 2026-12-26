@@ -160,9 +160,14 @@ pub(crate) const COMMANDS: [Command; 13] = [
         name: "profile",
         group: RUN,
         what: "which functions and loops take the time",
-        forms: &["<program> [options] [-- <arguments>]", "<old saved file> <new saved file>"],
+        forms: &[
+            "<program> [options] [-- <arguments>]",
+            "<saved file> --callers <function>",
+            "<old saved file> <new saved file>",
+        ],
         options: &[
             ("--runs <number>", "how often it runs, once without it"),
+            ("--callers <function>", "who called it, who called those, and so on"),
             ("--save <file>", "keep the times, to compare them with those of another build"),
             ("--counters", "with cache misses and branch mispredictions"),
             CORES,
