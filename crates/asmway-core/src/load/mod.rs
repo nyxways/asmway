@@ -5,6 +5,7 @@ mod codeview_types;
 mod coff_lines;
 mod dwarf;
 mod dwarf_types;
+pub(crate) mod eh_frame;
 mod elf;
 mod hidden;
 mod msf;

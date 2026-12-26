@@ -1,14 +1,15 @@
 //! ELF executables and shared libraries.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use object::{
     Architecture, Object, ObjectKind, ObjectSection, ObjectSymbol, ObjectSymbolTable, RelocationFlags,
     RelocationTarget, SectionFlags, SymbolKind, elf,
 };
 
-use super::{Known, LoadError, MAX_NAMES, a64_stubs};
-use crate::model::{Arch, Image, Segment};
+use super::{Known, LoadError, MAX_NAMES, a64_stubs, eh_frame};
+use crate::model::{Arch, Function, Image, Segment};
 
 /// A section header can claim any size for memory that the file does not hold.
 const ZERO_LIMIT: usize = 64 << 20;
@@ -37,8 +38,9 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
         known(object.symbols(), SymbolKind::Data, &mut budget)?,
         known(object.dynamic_symbols(), SymbolKind::Data, &mut budget)?,
     ];
+    let mut lists = vec![symbols, dynamic];
     let mut names = BTreeMap::new();
-    for known in symbols.iter().chain(&dynamic) {
+    for known in lists.iter().flatten() {
         if let Some(name) = &known.name {
             names.entry(known.address).or_insert_with(|| name.clone());
         }
@@ -64,8 +66,11 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
     }
 
     let entry = Some(object.entry()).filter(|&address| address != 0);
-    let entry = entry.map(|address| Known { address, size: None, name: None }).into_iter().collect();
-    let functions = super::functions(&segments, &[symbols, dynamic, entry]);
+    let entry: Vec<Known> = entry.map(|address| Known { address, size: None, name: None }).into_iter().collect();
+    // The frame entries come after the symbols: they only add the functions that no symbol names.
+    let named = super::functions(&segments, &lists);
+    lists.extend([frame_functions(&object, &named), entry]);
+    let functions = super::functions(&segments, &lists);
     let variables = super::variables(&segments, &data);
     let mut pointers = relocate(&object, arch, &mut segments, file.len())?;
     if object.kind() == ObjectKind::Executable {
@@ -167,6 +172,30 @@ fn segments(object: &object::File<'_>, mut budget: usize) -> Result<Vec<Segment>
     Ok(segments)
 }
 
+/// The functions that `.eh_frame` starts, with the size of each entry. An entry that starts inside a function
+/// of `named` is a part of it, and `.plt` has one entry for its whole section, which holds stubs.
+fn frame_functions(object: &object::File<'_>, named: &[Function]) -> Vec<Known> {
+    let Some((bytes, bases)) = eh_frame::section(object) else { return Vec::new() };
+    let plt: Vec<Range<u64>> = object
+        .sections()
+        .filter(|section| matches!(section.name_bytes(), Ok(b".plt" | b".plt.sec" | b".plt.got")))
+        .map(|section| section.address()..section.address().saturating_add(section.size()))
+        .collect();
+    eh_frame::entries(bytes, &bases)
+        .into_iter()
+        .filter(|fde| fde.end > fde.start && !plt.iter().any(|range| range.contains(&fde.start)))
+        .filter(|fde| !inside(named, fde.start))
+        .map(|fde| Known { address: fde.start, size: Some(fde.end - fde.start), name: None })
+        .collect()
+}
+
+/// Whether a function of `named` starts before `address` and goes past it.
+fn inside(named: &[Function], address: u64) -> bool {
+    let before = named.partition_point(|function| function.address < address).checked_sub(1);
+    let Some(function) = before.and_then(|at| named.get(at)) else { return false };
+    address < function.address.saturating_add(function.size)
+}
+
 fn name_of<'data>(symbol: &impl ObjectSymbol<'data>, budget: &mut usize) -> Result<Option<String>, LoadError> {
     let name = symbol.name_bytes().ok().filter(|name| !name.is_empty());
     name.map(|name| super::name(name, budget)).transpose()
@@ -249,7 +278,7 @@ fn name_stubs(address: u64, code: &[u8], slots: &BTreeMap<u64, String>, names: &
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::model::{Function, Variable};
+    use crate::model::Variable;
 
     pub(crate) const PROGBITS: u32 = 1;
     pub(crate) const SYMTAB: u32 = 2;
@@ -499,5 +528,138 @@ pub(super) mod tests {
         bytes[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
         let image = load(&bytes).unwrap();
         assert_eq!(image.segments[0].bytes.len(), length + ZERO_LIMIT);
+    }
+
+    /// A `.eh_frame` with one CIE without augmentation, and for each (start, length) an entry with absolute addresses.
+    fn frame_entries(list: &[(u64, u64)]) -> Vec<u8> {
+        let cie: [u8; 14] = [0, 0, 0, 0, 1, 0, 1, 0x78, 16, 0x0c, 7, 8, 0x90, 1];
+        let mut bytes = (cie.len() as u32).to_le_bytes().to_vec();
+        bytes.extend(cie);
+        for &(start, length) in list {
+            // The CIE pointer counts back from its own place to the CIE, at 0.
+            let pointer = bytes.len() as u32 + 4;
+            bytes.extend(20u32.to_le_bytes());
+            bytes.extend(pointer.to_le_bytes());
+            bytes.extend(start.to_le_bytes());
+            bytes.extend(length.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_stripped_file_has_the_functions_of_its_frames() {
+        // Two functions with entries, and between them a leaf without one, which only the call at 0x1000 reaches.
+        let mut text = vec![0xcc; 0x30];
+        text[..6].copy_from_slice(&[0xe8, 0x1b, 0, 0, 0, 0xc3]);
+        text[0x10..0x13].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+        text[0x20..0x23].copy_from_slice(&[0x89, 0xc8, 0xc3]);
+        let bytes = file(
+            3,
+            62,
+            0x1000,
+            &[
+                section(".text", PROGBITS, 6, 0x1000, text, 0),
+                section(".eh_frame", PROGBITS, 2, 0x2000, frame_entries(&[(0x1000, 0x10), (0x1010, 0x10)]), 0),
+            ],
+        );
+        let image = load(&bytes).unwrap();
+        assert_eq!(
+            image.functions,
+            [
+                Function { address: 0x1000, size: 0x10, name: None },
+                Function { address: 0x1010, size: 0x10, name: None },
+                Function { address: 0x1020, size: 3, name: None },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_entry_inside_a_named_function_is_a_part_of_it() {
+        let (symtab, strtab) = symbols(&[("big", 0x12, 1, 0x1000, 0x30)]);
+        let bytes = file(
+            3,
+            62,
+            0,
+            &[
+                section(".text", PROGBITS, 6, 0x1000, vec![0xcc; 0x40], 0),
+                section(".eh_frame", PROGBITS, 2, 0x2000, frame_entries(&[(0x1010, 0x10), (0x1030, 0x10)]), 0),
+                section(".symtab", SYMTAB, 0, 0, symtab, 4),
+                section(".strtab", STRTAB, 0, 0, strtab, 0),
+            ],
+        );
+        let image = load(&bytes).unwrap();
+        assert_eq!(
+            image.functions,
+            [
+                Function { address: 0x1000, size: 0x30, name: Some("big".into()) },
+                Function { address: 0x1030, size: 0x10, name: None },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_entry_of_plt_covers_stubs_and_is_no_function() {
+        let bytes = file(
+            3,
+            62,
+            0,
+            &[
+                section(".text", PROGBITS, 6, 0x1000, vec![0xc3], 0),
+                section(".plt", PROGBITS, 6, 0x2000, vec![0xcc; 0x20], 0),
+                section(".eh_frame", PROGBITS, 2, 0x3000, frame_entries(&[(0x1000, 1), (0x2000, 0x20)]), 0),
+            ],
+        );
+        let image = load(&bytes).unwrap();
+        assert_eq!(image.functions, [Function { address: 0x1000, size: 1, name: None }]);
+    }
+
+    #[test]
+    fn damaged_frames_give_fewer_functions() {
+        let whole = frame_entries(&[(0x1000, 8), (0x1008, 8)]);
+        let mut damaged = Vec::new();
+        for cut in 0..whole.len() {
+            damaged.push(whole[..cut].to_vec());
+        }
+        for at in 0..whole.len() {
+            for bit in 0..8 {
+                let mut bytes = whole.clone();
+                bytes[at] ^= 1 << bit;
+                damaged.push(bytes);
+            }
+        }
+        for frames in damaged {
+            let bytes = file(
+                3,
+                62,
+                0,
+                &[
+                    section(".text", PROGBITS, 6, 0x1000, vec![0xc3; 16], 0),
+                    section(".eh_frame", PROGBITS, 2, 0x2000, frames, 0),
+                ],
+            );
+            let image = load(&bytes).unwrap();
+            assert!(image.functions.iter().all(|function| (0x1000..0x1010).contains(&function.address)));
+        }
+    }
+
+    #[test]
+    fn aarch64_frames_give_the_functions() {
+        let words = [0xd65f_03c0_u32; 3];
+        let text: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let bytes = file(
+            3,
+            183,
+            0,
+            &[
+                section(".text", PROGBITS, 6, 0x1000, text, 0),
+                section(".eh_frame", PROGBITS, 2, 0x2000, frame_entries(&[(0x1000, 8), (0x1008, 4)]), 0),
+            ],
+        );
+        let image = load(&bytes).unwrap();
+        assert_eq!(image.arch, Arch::Aarch64);
+        assert_eq!(
+            image.functions,
+            [Function { address: 0x1000, size: 8, name: None }, Function { address: 0x1008, size: 4, name: None }]
+        );
     }
 }

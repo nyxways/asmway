@@ -3,12 +3,13 @@
 //! The format: the "DWARF Extensions" of the Linux Standard Base, and the register numbers of the System V ABI for AMD64.
 
 use addr2line::gimli::{
-    BaseAddresses, CfaRule, CieOrFde, EhFrame, EhFrameOffset, Encoding, EndianSlice, EvaluationResult, Format,
-    LittleEndian, Register, RegisterRule, UnwindContext, UnwindExpression, UnwindSection, Value,
+    BaseAddresses, CfaRule, EhFrame, EhFrameOffset, Encoding, EndianSlice, EvaluationResult, Format, LittleEndian,
+    Register, RegisterRule, UnwindContext, UnwindExpression, UnwindSection, Value,
 };
-use object::{Architecture, BinaryFormat, Object, ObjectSection};
+use object::{Architecture, BinaryFormat, Object};
 
 use super::unwind::{RSP, State};
+use crate::load::eh_frame::{self, Fde};
 
 /// `model::Reg` by the number that DWARF gives a register.
 const REGISTERS: [usize; 16] = [0, 2, 1, 3, 6, 7, 5, 4, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -23,15 +24,7 @@ pub(super) struct Frames {
     bytes: Vec<u8>,
     bases: BaseAddresses,
     /// Sorted.
-    entries: Vec<Entry>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Entry {
-    start: u64,
-    end: u64,
-    /// Of its data in `bytes`.
-    data: usize,
+    entries: Vec<Fde>,
 }
 
 impl Frames {
@@ -41,26 +34,13 @@ impl Frames {
         if object.format() != BinaryFormat::Elf || object.architecture() != Architecture::X86_64 {
             return None;
         }
-        let section = object.section_by_name(".eh_frame")?;
-        let mut bases = BaseAddresses::default().set_eh_frame(section.address());
-        if let Some(text) = object.section_by_name(".text") {
-            bases = bases.set_text(text.address());
-        }
-        Some(Self::new(section.data().ok()?.to_vec(), bases))
+        let (bytes, bases) = eh_frame::section(&object)?;
+        Some(Self::new(bytes.to_vec(), bases))
     }
 
     fn new(bytes: Vec<u8>, bases: BaseAddresses) -> Self {
-        let section = EhFrame::new(&bytes, LittleEndian);
-        let mut found = Vec::new();
-        let mut entries = section.entries(&bases);
-        while let Ok(Some(entry)) = entries.next() {
-            let CieOrFde::Fde(partial) = entry else { continue };
-            let Ok(entry) = partial.parse(Section::cie_from_offset) else { continue };
-            let start = entry.initial_address();
-            found.push(Entry { start, end: start.saturating_add(entry.len()), data: entry.offset() });
-        }
-        found.sort_unstable();
-        Self { bytes, bases, entries: found }
+        let entries = eh_frame::entries(&bytes, &bases);
+        Self { bytes, bases, entries }
     }
 
     /// Goes from a function to its caller. `offset` is the place in the file's own addresses. An address of 0 says that
@@ -73,7 +53,7 @@ impl Frames {
             return None;
         }
         let section = EhFrame::new(&self.bytes, LittleEndian);
-        let entry = section.fde_from_offset(&self.bases, EhFrameOffset(entry.data), Section::cie_from_offset).ok()?;
+        let entry = section.fde_from_offset(&self.bases, EhFrameOffset(entry.offset), Section::cie_from_offset).ok()?;
         let mut context = UnwindContext::new();
         let row = entry.unwind_info_for_address(&section, &self.bases, &mut context, at).ok()?;
         let encoding = Encoding { address_size: 8, format: Format::Dwarf32, version: entry.cie().version().into() };
