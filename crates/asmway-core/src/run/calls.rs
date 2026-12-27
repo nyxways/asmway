@@ -1,6 +1,6 @@
 //! Who called the functions that took the time, and the time of a function with all that it calls.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::model::{Image, Lines};
 use crate::reasons::{is_users, normal};
@@ -16,6 +16,8 @@ enum Place {
     Code(u64),
     /// Another module, by its index in `Paths::modules`.
     Module(usize),
+    /// A call in the module where the thread was stopped, by the offset from the start of the module.
+    Inside(usize, u64),
     /// What called the next one is not known.
     Cut,
 }
@@ -36,6 +38,8 @@ pub struct Paths {
     nodes: Vec<Node>,
     known: HashMap<(Option<usize>, Place), usize>,
     modules: Vec<String>,
+    /// The names of the functions at the places in other modules.
+    functions: HashMap<(usize, u64), String>,
 }
 
 impl Paths {
@@ -58,8 +62,39 @@ impl Paths {
                 at = Some(self.child(at, place));
             }
         }
+        if let Some(last) = path.places.first().map(|place| place.module).filter(|&module| Some(module) != own) {
+            let module = self.module(modules.get(last).map_or("", String::as_str));
+            let inside = path.places.iter().take_while(|place| place.module == last).count();
+            for place in path.places.iter().take(inside).rev() {
+                at = Some(self.child(at, Place::Inside(module, place.offset)));
+            }
+        }
         if let Some(node) = at.and_then(|at| self.nodes.get_mut(at)) {
             node.count += 1;
+        }
+    }
+
+    /// The other modules that a thread was stopped in, by file name.
+    #[must_use]
+    pub fn stopped_in(&self) -> BTreeSet<String> {
+        let inside = self.nodes.iter().filter_map(|node| match node.place {
+            Place::Inside(module, _) => self.modules.get(module).cloned(),
+            _ => None,
+        });
+        inside.collect()
+    }
+
+    /// Names the functions of the module `name`, whose file is `image`.
+    pub fn name_functions(&mut self, name: &str, image: &Image) {
+        for node in &self.nodes {
+            let Place::Inside(module, offset) = node.place else { continue };
+            if self.modules.get(module).is_none_or(|known| known != name) {
+                continue;
+            }
+            let function = function_of(image, image.base.wrapping_add(offset));
+            if let Some(function) = function.and_then(|index| image.functions.get(index)) {
+                self.functions.entry((module, offset)).or_insert_with(|| shown(image, function));
+            }
         }
     }
 
@@ -67,11 +102,15 @@ impl Paths {
     pub fn merge(&mut self, other: &Self) {
         // By index. A parent stands before its children.
         let mut placed: Vec<usize> = Vec::with_capacity(other.nodes.len());
+        let modules: Vec<usize> = other.modules.iter().map(|name| self.module(name)).collect();
+        let module_here = |module: usize| modules.get(module).copied().unwrap_or_default();
+        for (&(module, offset), name) in &other.functions {
+            self.functions.entry((module_here(module), offset)).or_insert_with(|| name.clone());
+        }
         for node in &other.nodes {
             let place = match node.place {
-                Place::Module(module) => {
-                    Place::Module(self.module(other.modules.get(module).map_or("", String::as_str)))
-                }
+                Place::Module(module) => Place::Module(module_here(module)),
+                Place::Inside(module, offset) => Place::Inside(module_here(module), offset),
                 place => place,
             };
             let parent = node.parent.and_then(|parent| placed.get(parent)).copied();
@@ -129,6 +168,8 @@ pub struct Times {
     pub functions: BTreeMap<String, Time>,
     /// Only what was stopped in them.
     pub modules: BTreeMap<String, Time>,
+    /// The samples of each other module by the function that the calls entered it with, where its name is known.
+    pub entered: BTreeMap<String, BTreeMap<String, u64>>,
 }
 
 /// The names of a caller and of what it went through, by their indexes.
@@ -233,11 +274,21 @@ pub fn stacks(image: &Image, lines: &Lines, paths: &Paths) -> Stacks {
                 }
             }
             // What it calls back was called by what called it.
-            Place::Module(module) if node.count > 0 => {
-                let name = out.name(paths.modules.get(module).map_or("", String::as_str), true);
-                out.node(at, Some(name), node.count);
-            }
             Place::Module(_) => {}
+            Place::Inside(module, offset) => {
+                let parent = node.parent.and_then(|parent| paths.nodes.get(parent));
+                if !parent.is_some_and(|parent| matches!(parent.place, Place::Inside(..))) {
+                    let name = out.name(paths.modules.get(module).map_or("", String::as_str), true);
+                    at = Some(out.node(at, Some(name), 0));
+                }
+                if let Some(name) = paths.functions.get(&(module, offset)) {
+                    let name = out.name(name, true);
+                    at = Some(out.node(at, Some(name), 0));
+                }
+                if let Some(at) = at {
+                    out.time(at, node.count);
+                }
+            }
         }
         placed.push(at);
     }
@@ -284,8 +335,15 @@ pub fn times(image: &Image, lines: &Lines, paths: &Paths) -> Times {
                     functions.entry(step.name).or_default().0.own += node.count;
                 }
             }
-            Place::Module(module) => {
+            Place::Inside(module, _) => {
                 let name = paths.modules.get(module).cloned().unwrap_or_default();
+                let entry = places.iter().rev().find_map(|place| match *place {
+                    Place::Inside(module, offset) => Some((module, offset)),
+                    _ => None,
+                });
+                if let Some(function) = entry.and_then(|entry| paths.functions.get(&entry)) {
+                    *out.entered.entry(name.clone()).or_default().entry(function.clone()).or_default() += node.count;
+                }
                 let time = out.modules.entry(name).or_default();
                 time.own += node.count;
                 time.total += node.count;
@@ -295,7 +353,7 @@ pub fn times(image: &Image, lines: &Lines, paths: &Paths) -> Times {
                     *time.callers.entry(caller).or_default() += node.count;
                 }
             }
-            Place::Cut => {}
+            Place::Module(_) | Place::Cut => {}
         }
     }
     let text = |index: Option<usize>| index.map(|index| finder.names.text(index));
@@ -415,6 +473,43 @@ mod tests {
         assert_eq!(
             stacks.callers("kernel", 4_000).unwrap(),
             "100.0 %  4 ms  kernel\n   75 %  other\n   25 %  an unknown function\n"
+        );
+    }
+
+    /// A module with `Alloc` at 0 and a function without a name at 0x10.
+    fn module() -> Image {
+        let mut module = image();
+        module.base = 0x1000;
+        module.functions[0].name = Some("Alloc".to_owned());
+        module.functions[1].name = None;
+        module
+    }
+
+    #[test]
+    fn functions_that_a_module_is_entered_by() {
+        // `kernel` calls `Alloc`, which calls a function without a name.
+        let mut one = paths(&[(&[(1, 0x10), (1, 3), KERNEL], true, 3), (&[(1, 4), OTHER], true, 1)]);
+        assert_eq!(one.stopped_in(), ["ntdll.dll".to_owned()].into());
+        one.name_functions("other.dll", &module());
+        assert!(times(&image(), &Lines::default(), &one).entered.is_empty());
+        one.name_functions("ntdll.dll", &module());
+        // The names go along into another list of modules.
+        let mut both = Paths::default();
+        both.module("first.dll");
+        both.merge(&one);
+        let found = times(&image(), &Lines::default(), &both);
+        assert_eq!(found.entered, [("ntdll.dll".to_owned(), [("Alloc".to_owned(), 4)].into())].into());
+        assert_eq!((found.modules["ntdll.dll"].own, found.functions["kernel"].total), (4, 3));
+
+        let stacks = stacks(&image(), &Lines::default(), &both);
+        assert_eq!(
+            stacks.callers("Alloc", 4_000).unwrap(),
+            "100.0 %  4 ms  Alloc\n   75 %  kernel, through ntdll.dll\n   25 %  other, through ntdll.dll\n"
+        );
+        assert_eq!(stacks.callers("0x1010", 4_000).unwrap(), "75.0 %  3 ms  0x1010\n  100 %  kernel, through Alloc\n");
+        assert_eq!(
+            stacks.callers("ntdll.dll", 4_000).unwrap(),
+            "100.0 %  4 ms  ntdll.dll\n   75 %  kernel\n   25 %  other\n"
         );
     }
 

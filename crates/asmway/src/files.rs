@@ -5,7 +5,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use asmway_core::given::{self, Left};
-use asmway_core::load::{LoadError, Loaded, parts, types};
+use asmway_core::load::{LoadError, Loaded, load, parts, types};
 use asmway_core::model::{Function, Image, Lines};
 use asmway_core::names;
 use asmway_core::parallel;
@@ -84,6 +84,13 @@ fn read_parts(path: &str, with_types: bool) -> Result<Option<(Build, Types)>, St
     }
     let types = types.map_or_else(Types::default, |types| types_or_none(types, path));
     Ok(Some((Build { image, lines, renames, path: path.to_owned(), file, debug, notes }, types)))
+}
+
+/// The functions of a file that the user did not name, for more detail: without them the rest is still true.
+pub(crate) fn functions_of(path: &Path) -> Option<Image> {
+    let file = fs::read(path).ok()?;
+    let debug = fs::read(path.with_extension("pdb")).ok();
+    load(&file, debug.as_deref()).or_else(|_| load(&file, None)).ok()
 }
 
 /// Why a file cannot be read, and what could be meant.

@@ -33,7 +33,8 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
 
     let mut budget = MAX_NAMES;
     let symbols = known(object.symbols(), SymbolKind::Text, &mut budget)?;
-    let dynamic = known(object.dynamic_symbols(), SymbolKind::Text, &mut budget)?;
+    let mut dynamic = known(object.dynamic_symbols(), SymbolKind::Text, &mut budget)?;
+    usual_names_first(&mut dynamic);
     let data = [
         known(object.symbols(), SymbolKind::Data, &mut budget)?,
         known(object.dynamic_symbols(), SymbolKind::Data, &mut budget)?,
@@ -216,6 +217,15 @@ fn known<'data, S: ObjectSymbol<'data>>(
             })
         })
         .collect()
+}
+
+/// A C library exports a function under several names, such as `free`, `cfree` and `__libc_free`, in the order of a hash
+/// table. The first one in the list is shown.
+fn usual_names_first(known: &mut [Known]) {
+    known.sort_by_cached_key(|known| {
+        let name = known.name.clone().unwrap_or_default();
+        (name.starts_with('_'), name.len(), name)
+    });
 }
 
 /// The GOT slots that the dynamic linker fills, each with the name of what it puts there.
@@ -404,6 +414,14 @@ pub(super) mod tests {
                 section(".strtab", STRTAB, 0, 0, strtab, 0),
             ],
         )
+    }
+
+    #[test]
+    fn a_function_has_the_name_that_programs_call() {
+        let named = |name: &str| Known { address: 1, size: None, name: Some(name.to_owned()) };
+        let mut list = ["__libc_free", "cfree", "free", "_ZN1aC2Ev", "_ZN1aC1Ev"].map(named);
+        usual_names_first(&mut list);
+        assert_eq!(list, ["free", "cfree", "_ZN1aC1Ev", "_ZN1aC2Ev", "__libc_free"].map(named));
     }
 
     #[test]

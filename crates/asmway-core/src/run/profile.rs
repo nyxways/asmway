@@ -54,6 +54,8 @@ pub(super) trait Columns {
 const CALLERS: usize = 3;
 /// A caller is shown from this share of the time of the function on, in percent.
 const CALLER_SHARE: u64 = 10;
+/// The most functions that are shown of another module.
+const ENTERED: usize = 5;
 
 struct Shares<'a> {
     total: u128,
@@ -74,6 +76,13 @@ impl Columns for Shares<'_> {
         let list = if module { &self.times.modules } else { &self.times.functions };
         for line in list.get(name).map(callers).unwrap_or_default() {
             let _ = writeln!(out, "    {line}");
+        }
+        let Some(entered) = self.times.entered.get(name).filter(|_| module) else { return };
+        let mut entered: Vec<_> = entered.iter().map(|(name, count)| (name, u128::from(*count))).collect();
+        entered.retain(|(_, count)| count.saturating_mul(100) >= self.total);
+        entered.sort_by_key(|(name, count)| (Reverse(*count), *name));
+        for (name, count) in entered.into_iter().take(ENTERED) {
+            let _ = writeln!(out, "  {}  {name}", self.part(count));
         }
     }
 }
@@ -369,6 +378,7 @@ pub(super) mod tests {
                 time(40, 40, callers(&[(caller(Some("open"), None), 37), (caller(Some("main"), None), 3)])),
             )]
             .into(),
+            entered: [("a.dll".to_owned(), [("Free".to_owned(), 9), ("Alloc".to_owned(), 31)].into())].into(),
         };
         assert_eq!(
             text(
@@ -382,7 +392,7 @@ pub(super) mod tests {
             "measured: 100 samples, 1,234 ms of processor time\n\
              The calls of 5.0 % of the samples are known in part only.\n   self    total\n 60.0 %   80.0 %  other\n    \
              80 % of it called from open, through insert\n    20 % of it called from an unknown function\n\
-             Other modules:\n 40.0 %  a.dll\n    93 % of it called from open\n\
+             Other modules:\n 40.0 %  a.dll\n    93 % of it called from open\n   31.0 %  Alloc\n    9.0 %  Free\n\
              With what they call:\n 64.0 %  open\n"
         );
     }

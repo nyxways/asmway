@@ -1,5 +1,6 @@
 //! The commands that run a program.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read as _;
@@ -25,7 +26,7 @@ use asmway_watch::{CacheLevel, Module, Program, Seen, Stopped, WatchError};
 
 use crate::Answer;
 use crate::args::Args;
-use crate::files::{Build, function, open, unread, which, with_legend};
+use crate::files::{Build, function, functions_of, open, unread, which, with_legend};
 
 const INTERVAL: Duration = Duration::from_millis(1);
 const FUNCTIONS: usize = 20;
@@ -159,6 +160,19 @@ fn with_paths<T>(own: &str, base: u64, watch: impl FnOnce(&mut dyn FnMut(Seen<'_
     })
 }
 
+/// Names the functions of the other modules that the program was stopped in. `read` has the files of earlier runs.
+fn name_functions(paths: &mut Paths, modules: &[Module], read: &mut BTreeMap<String, Option<Image>>) {
+    for name in paths.stopped_in() {
+        let image = read.entry(name.clone()).or_insert_with(|| {
+            let module = modules.iter().find(|module| file_name(&module.path) == name)?;
+            functions_of(&module.path)
+        });
+        if let Some(image) = image {
+            paths.name_functions(&name, image);
+        }
+    }
+}
+
 fn runs(args: &Args, without: usize) -> Result<usize, String> {
     match args.value("--runs") {
         Some(text) => text.parse().ok().filter(|&n| n > 0).ok_or_else(|| "--runs needs a number above 0".to_owned()),
@@ -227,9 +241,9 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
     let program = program(path, args)?;
     let own = own_name(path);
     let (mut samples, mut each, mut time, mut counted) = (Samples::default(), Vec::new(), Duration::ZERO, None);
-    let mut all = Paths::default();
+    let (mut all, mut read) = (Paths::default(), BTreeMap::new());
     for _ in 0..runs {
-        let (run, paths) = if args.has("--counters") {
+        let (run, mut paths) = if args.has("--counters") {
             let watch = |seen: &mut dyn FnMut(Seen<'_>)| asmway_watch::sample_counted(&program, INTERVAL, seen);
             let (watched, paths) = with_paths(&own, image.base, watch);
             let (run, counters) = watched.map_err(|e| explain(&e))?;
@@ -240,6 +254,7 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
             let (watched, paths) = with_paths(&own, image.base, watch);
             (watched.map_err(|e| explain(&e))?, paths)
         };
+        name_functions(&mut paths, &run.modules, &mut read);
         let hits = placed(&run.hits, &run.modules, &own, image.base);
         samples.add(&hits);
         if args.has("--save") {
@@ -356,6 +371,9 @@ pub(crate) fn cache(args: &Args) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    use asmway_core::model::Lines;
+
     use super::*;
 
     #[test]
@@ -388,6 +406,22 @@ mod tests {
         let samples = placed(&[0x5010, 0x5010, 0x50ff, 0x9000, 0x5100, 0], &modules, "app.exe", 0x1000);
         assert_eq!(samples.at, [(0x1010, 2), (0x10ff, 1)].into());
         assert_eq!(samples.elsewhere, [("no module".to_owned(), 2), ("other.dll".to_owned(), 1)].into());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn functions_of_the_system_have_their_names() {
+        use asmway_core::run::unwind::{At, Path as Calls};
+
+        let path = PathBuf::from("C:\\Windows\\System32\\ntdll.dll");
+        let image = functions_of(&path).unwrap();
+        let heap = image.functions.iter().find(|f| f.name.as_deref() == Some("RtlAllocateHeap")).unwrap();
+        let calls = Calls { places: vec![At { module: 0, offset: heap.address - image.base + 1 }], whole: true };
+        let mut paths = Paths::default();
+        paths.add(&calls, None, 0, &["ntdll.dll".to_owned()]);
+        name_functions(&mut paths, &[Module { path, base: 0, size: 1 }], &mut BTreeMap::new());
+        let times = times(&Image::default(), &Lines::default(), &paths);
+        assert_eq!(times.entered["ntdll.dll"], [("RtlAllocateHeap".to_owned(), 1)].into());
     }
 
     #[test]

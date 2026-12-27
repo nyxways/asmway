@@ -340,7 +340,7 @@ mod tests {
                 ("std::start".to_owned(), time(0, count + 100, false)),
                 ("main".to_owned(), time(1000 - count, 1000, true)),
             ];
-            let times = Times { samples: 1000, cut: 1, functions: functions.into(), modules: BTreeMap::new() };
+            let times = Times { samples: 1000, cut: 1, functions: functions.into(), ..Times::default() };
             (times, Stacks::default(), Duration::from_secs(1), Samples::default())
         };
         Saved::new("build", 0, &runs.iter().map(run).collect::<Vec<_>>())

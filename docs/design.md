@@ -56,6 +56,7 @@ Measured and simulated are never mixed in one number. A cache model does not kno
 - On Linux a program is told that it ended before its last stretch is in its processor time, so asmway waits a millisecond. Without that, 768 of 1,000 short runs read too little.
 - On Windows, threads are listed with `NtGetNextThread`: the documented way reads those of the whole system, which can take longer than many ticks. New ones are asked for at every tick, so that a thread that lives shortly is seen.
 - Modules are listed while the program runs, again when an address is in none of them: once it has ended they cannot be listed.
+- The time in another module is put on the function that the calls entered it by, not on the one that ran: what is called from outside is exported, so it has a name without a PDB, and it is what the user can change. `--callers` finds the inner ones too, by name or by address.
 
 ### Calls
 

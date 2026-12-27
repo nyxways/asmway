@@ -4,6 +4,14 @@ All notable changes to this project are written here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+
+- `profile` names the functions of other modules that take the time, such as `RtlAllocateHeap` in `ntdll.dll`, and `--callers` takes their names.
+
+### Changed
+
+- An exported function of an ELF file with several names has the one that programs call, such as `free` and not `__libc_free`.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

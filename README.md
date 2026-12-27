@@ -193,9 +193,9 @@ With what they call:
  12.9 %  p::by_map
 ```
 
-`total` is the time of a function with all that it calls. Inlined functions are found with debug information.
+`total` is the time of a function with all that it calls. Inlined functions are found with debug information. Below another module, such as `ntdll.dll`, are its functions that the program called, with the time of all that they call in it.
 
-Where the time of one function comes from, up to the start of the program. A caller without a share brought all that the one above it did. It takes the name of a module too, and a file of `--save` in place of the program:
+Where the time of one function comes from, up to the start of the program. A caller without a share brought all that the one above it did. It takes the name of a module or of a function in it too, and a file of `--save` in place of the program:
 
 ```sh
 asmway profile app.exe --callers p::hash -- input.bin
