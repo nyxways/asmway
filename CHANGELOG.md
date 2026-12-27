@@ -4,6 +4,8 @@ All notable changes to this project are written here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
 ### Added
 
 - `--profile <file>` for `show` and `diff`, which puts the share of the time of a saved profile beside loops, branches and findings. `diff` then has the findings with the most time first.
