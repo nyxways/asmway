@@ -24,11 +24,38 @@ pub(crate) struct Moved {
     pub to: Option<Span>,
 }
 
+/// A move between memory and a vector of only the elements whose bits a mask register has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Masked {
+    /// The number of the mask register.
+    pub by: usize,
+    /// The bytes of an element.
+    element: u64,
+    pub vector: Span,
+    pub to_memory: bool,
+    /// Registers of the address.
+    pub uses: Vec<Span>,
+}
+
+/// Where the new value of a mask register comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bits {
+    Unknown,
+    /// The low bits, so many.
+    Ones(u32),
+    /// Of a general register, by its number.
+    General(usize, u32),
+    Mask(usize, u32),
+}
+
 /// What is known of an instruction without the registers.
 pub(crate) struct Running {
     instruction: Instruction,
     used: Vec<UsedMemory>,
     pub moved: Option<Moved>,
+    pub masked: Option<Masked>,
+    /// Mask registers that have a new value after it.
+    masks: Vec<(usize, Bits)>,
     /// Registers whose values it works with. One that it only moves is none of them.
     pub uses: Vec<Span>,
     /// Registers that have a new value after it.
@@ -51,9 +78,19 @@ impl Running {
         let instruction = Decoder::with_ip(64, bytes, address, DecoderOptions::NONE).decode();
         let info = factory.info(&instruction);
         let moved = moved(&instruction);
-        let mut one =
-            Self { instruction, used: info.used_memory().to_vec(), moved, uses: Vec::new(), changes: Vec::new() };
+        let mut one = Self {
+            instruction,
+            used: info.used_memory().to_vec(),
+            moved,
+            masked: masked(&instruction),
+            masks: Vec::new(),
+            uses: Vec::new(),
+            changes: Vec::new(),
+        };
         for used in info.used_registers() {
+            if used.register().is_k() && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead) {
+                one.masks.push((used.register().number(), bits(&instruction)));
+            }
             let Some(span) = span(used.register()) else { continue };
             let (reads, writes) = match used.access() {
                 OpAccess::Read | OpAccess::CondRead | OpAccess::ReadCondWrite => (true, false),
@@ -88,6 +125,42 @@ impl Running {
         matches!(self.instruction.mnemonic(), Mnemonic::Syscall | Mnemonic::Sysenter | Mnemonic::Int)
     }
 
+    /// The mask registers that it changes, with their values where these are known.
+    pub(crate) fn new_masks(
+        &self,
+        registers: &[u64; 16],
+        masks: &[Option<u64>; 8],
+    ) -> impl Iterator<Item = (usize, Option<u64>)> {
+        self.masks.iter().map(|&(number, bits)| {
+            let (value, count) = match bits {
+                Bits::Unknown => (None, 0),
+                Bits::Ones(count) => (Some(u64::MAX), count),
+                Bits::General(from, count) => (registers.get(from).copied(), count),
+                Bits::Mask(from, count) => (masks.get(from).copied().flatten(), count),
+            };
+            (number, value.map(|value| value & u64::MAX.checked_shr(64 - count).unwrap_or(0)))
+        })
+    }
+
+    /// The parts of the vector that move with this mask, each with its first byte, its size and its address.
+    pub(crate) fn masked_parts(&self, masked: &Masked, registers: &[u64; 16], mask: u64) -> Vec<(usize, u64, u64)> {
+        let Some(start) =
+            self.used.first().and_then(|used| used.virtual_address(0, |register, _, _| value(registers, register)))
+        else {
+            return Vec::new();
+        };
+        let count = masked.vector.len() as u64 / masked.element;
+        let mut parts: Vec<(usize, u64, u64)> = Vec::new();
+        for number in (0..count).filter(|number| mask >> number & 1 == 1) {
+            let at = number * masked.element;
+            match parts.last_mut() {
+                Some((first, size, _)) if *first as u64 + *size == at => *size += masked.element,
+                _ => parts.push((usize::try_from(at).unwrap_or(0), masked.element, start.wrapping_add(at))),
+            }
+        }
+        parts
+    }
+
     fn is_string(&self) -> bool {
         self.element().is_some()
     }
@@ -120,14 +193,7 @@ impl Running {
             let to = write.then_some(Range { start: rdi, size, read: false, write: true, around: false });
             return from.into_iter().chain(to).collect();
         }
-        let value = |register: Register| match register {
-            Register::CS | Register::DS | Register::ES | Register::SS => Some(0),
-            _ if register.is_gpr() => {
-                let value = *registers.get(register.full_register().number())?;
-                Some(if register.is_gpr32() { value & u64::from(u32::MAX) } else { value })
-            }
-            _ => None,
-        };
+        let value = |register: Register| value(registers, register);
         let mut ranges = Vec::new();
         for used in &self.used {
             let (read, write) = match used.access() {
@@ -144,6 +210,60 @@ impl Running {
             }
         }
         ranges
+    }
+}
+
+/// Of a register in an address.
+fn value(registers: &[u64; 16], register: Register) -> Option<u64> {
+    match register {
+        Register::CS | Register::DS | Register::ES | Register::SS => Some(0),
+        _ if register.is_gpr() => {
+            let value = *registers.get(register.full_register().number())?;
+            Some(if register.is_gpr32() { value & u64::from(u32::MAX) } else { value })
+        }
+        _ => None,
+    }
+}
+
+fn masked(insn: &Instruction) -> Option<Masked> {
+    use Mnemonic as M;
+    if insn.op_mask() == Register::None {
+        return None;
+    }
+    let element = match insn.mnemonic() {
+        M::Vmovdqu8 => 1,
+        M::Vmovdqu16 => 2,
+        M::Vmovdqa32 | M::Vmovdqu32 | M::Vmovaps | M::Vmovups => 4,
+        M::Vmovdqa64 | M::Vmovdqu64 | M::Vmovapd | M::Vmovupd => 8,
+        _ => return None,
+    };
+    let (vector, to_memory) = match (insn.op_kind(0), insn.op_kind(1)) {
+        (OpKind::Memory, OpKind::Register) => (insn.op1_register(), true),
+        // Without this it leaves a part of the old value.
+        (OpKind::Register, OpKind::Memory) if insn.zeroing_masking() => (insn.op0_register(), false),
+        _ => return None,
+    };
+    let uses = [insn.memory_base(), insn.memory_index()].into_iter().filter_map(span).collect();
+    Some(Masked { by: insn.op_mask().number(), element, vector: span(vector)?, to_memory, uses })
+}
+
+fn bits(insn: &Instruction) -> Bits {
+    use Mnemonic as M;
+    let count = match insn.mnemonic() {
+        M::Kmovb | M::Kxnorb => 8,
+        M::Kmovw | M::Kxnorw => 16,
+        M::Kmovd | M::Kxnord => 32,
+        M::Kmovq | M::Kxnorq => 64,
+        _ => return Bits::Unknown,
+    };
+    let from = insn.op1_register();
+    if insn.op_count() == 3 {
+        return if from == insn.op2_register() { Bits::Ones(count) } else { Bits::Unknown };
+    }
+    match insn.op1_kind() {
+        OpKind::Register if from.is_k() => Bits::Mask(from.number(), count),
+        OpKind::Register if from.is_gpr() => Bits::General(from.full_register().number(), count),
+        _ => Bits::Unknown,
     }
 }
 
@@ -200,7 +320,8 @@ fn moved(insn: &Instruction) -> Option<Moved> {
 mod tests {
     use iced_x86::IcedError;
     use iced_x86::code_asm::{
-        CodeAssembler, byte_ptr, dword_ptr, eax, edx, qword_ptr, rax, rcx, rdx, xmm0, xmm1, xmmword_ptr,
+        CodeAssembler, byte_ptr, dword_ptr, eax, edx, k1, k2, k3, k4, qword_ptr, rax, rcx, rdx, xmm0, xmm1,
+        xmmword_ptr, zmm0, zmmword_ptr,
     };
 
     use super::*;
@@ -235,6 +356,41 @@ mod tests {
         let bytes = a.assemble(0x1000).unwrap();
         let one = Running::new(&bytes, 0x1000, &mut InstructionInfoFactory::new()).unwrap();
         (one.moved, one.uses, one.changes)
+    }
+
+    #[test]
+    fn what_a_mask_leaves_out() {
+        let one = |code: &dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>| {
+            let mut a = CodeAssembler::new(64).unwrap();
+            code(&mut a).unwrap();
+            Running::new(&a.assemble(0x1000).unwrap(), 0x1000, &mut InstructionInfoFactory::new()).unwrap()
+        };
+        let registers = std::array::from_fn(|number| number as u64 * 0x100);
+        let parts = |code: &dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>, mask| {
+            let one = one(code);
+            let masked = one.masked.as_ref().unwrap();
+            (masked.by, masked.to_memory, one.masked_parts(masked, &registers, mask))
+        };
+        let bytes = parts(&|a| a.vmovdqu8(zmmword_ptr(rcx + 8).k1(), zmm0), 0xf0f);
+        assert_eq!(bytes, (1, true, vec![(0, 4, 0x108), (8, 4, 0x110)]));
+        // Bits past the last element say nothing.
+        let words = parts(&|a| a.vmovdqu32(xmm1.k2().z(), xmmword_ptr(rdx)), 0xfe);
+        assert_eq!(words, (2, false, vec![(4, 12, 0x204)]));
+        assert_eq!(one(&|a| a.vmovdqu8(zmm0.k1(), zmmword_ptr(rcx))).masked, None);
+
+        let mut masks = [None; 8];
+        let mut set = |code: &dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>| {
+            let new: Vec<_> = one(code).new_masks(&registers, &masks).collect();
+            new.iter().for_each(|&(number, value)| masks[number] = value);
+            new
+        };
+        assert_eq!(set(&|a| a.kmovq(k1, rcx)), [(1, Some(0x100))]);
+        assert_eq!(set(&|a| a.kmovb(k2, edx)), [(2, Some(0))]);
+        assert_eq!(set(&|a| a.kmovq(k3, k1)), [(3, Some(0x100))]);
+        assert_eq!(set(&|a| a.kxnorw(k4, k4, k4)), [(4, Some(0xffff))]);
+        assert_eq!(set(&|a| a.kshiftrq(k3, k1, 1)), [(3, None)]);
+        assert_eq!(set(&|a| a.vpcmpeqb(k1, zmm0, zmm0)), [(1, None)]);
+        assert_eq!(set(&|a| a.vmovdqu8(zmmword_ptr(rcx).k1(), zmm0)), []);
     }
 
     #[test]

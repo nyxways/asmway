@@ -10,7 +10,7 @@ use crate::model::{Image, Lines};
 use crate::reasons::{is_users, located, named_frames, normal};
 use crate::run::cycles::grouped;
 use crate::run::profile::percent;
-use crate::x86::{LONGEST, REGISTER_BYTES, Running, Span, VECTOR, VECTORS};
+use crate::x86::{LONGEST, Masked, REGISTER_BYTES, Running, Span, VECTOR, VECTORS};
 
 const PAGE: u64 = 4096;
 /// How far behind a pointer that the system is given pointers to more memory are looked for.
@@ -199,6 +199,8 @@ struct Asked {
 struct Thread {
     /// For each byte of the registers, the state of the value in it.
     registers: Vec<u32>,
+    /// The mask registers, where their values are known.
+    masks: [Option<u64>; 8],
     /// The calls that have not returned: rsp before each, its address, and its number.
     calls: Vec<(u64, u64, u32)>,
     asked: Option<Asked>,
@@ -211,7 +213,7 @@ struct Thread {
 impl Default for Thread {
     fn default() -> Self {
         let registers = vec![EMPTY; REGISTER_BYTES];
-        Self { registers, calls: Vec::new(), asked: None, skips: None, rsp: 0, lowest: u64::MAX }
+        Self { registers, masks: [None; 8], calls: Vec::new(), asked: None, skips: None, rsp: 0, lowest: u64::MAX }
     }
 }
 
@@ -327,6 +329,7 @@ impl<'a> Heap<'a> {
         while thread.calls.pop_if(|&mut (before, ..)| before <= rsp).is_some() {}
         if let Some(asked) = thread.asked.take() {
             self.answered(&asked, rax, moment);
+            thread.masks = [None; 8];
             for register in self.overwritten_by_calls() {
                 thread.registers.get_mut(register).into_iter().for_each(|bytes| bytes.fill(EMPTY));
             }
@@ -382,6 +385,13 @@ impl<'a> Heap<'a> {
 
     /// What the instruction does with the values.
     fn run(&mut self, thread: &mut Thread, insn: &Running, moment: &Moment<'_>) {
+        for (number, value) in insn.new_masks(&moment.registers, &thread.masks.clone()) {
+            thread.masks.get_mut(number).into_iter().for_each(|mask| *mask = value);
+        }
+        let mask = insn.masked.as_ref().and_then(|masked| Some((masked, (*thread.masks.get(masked.by)?)?)));
+        if let Some((masked, mask)) = mask {
+            return self.run_masked(thread, insn, moment, masked, mask);
+        }
         for register in &insn.uses {
             self.use_register(thread, register);
         }
@@ -427,6 +437,28 @@ impl<'a> Heap<'a> {
             (None, Some(range)) => self.put(range.start, &values, writer),
             // Nobody knows where it goes.
             (None, None) => values.into_iter().for_each(|value| self.use_value(value)),
+        }
+    }
+
+    fn run_masked(&mut self, thread: &mut Thread, insn: &Running, moment: &Moment<'_>, masked: &Masked, mask: u64) {
+        for register in &masked.uses {
+            self.use_register(thread, register);
+        }
+        if !masked.to_memory {
+            change(thread, &insn.changes);
+        }
+        let by = Writer { address: moment.address, call: thread.calls.last().map_or(0, |&(.., number)| number) };
+        for (first, size, address) in insn.masked_parts(masked, &moment.registers, mask) {
+            let start = masked.vector.start + first;
+            let register = start..start + usize::try_from(size).unwrap_or(0);
+            if masked.to_memory {
+                let values = thread.registers.get(register).unwrap_or_default().to_vec();
+                self.put(address, &values, by);
+            } else {
+                let values = self.take(address, size);
+                let bytes = thread.registers.get_mut(register).into_iter().flatten();
+                bytes.zip(values).for_each(|(byte, value)| *byte = value);
+            }
         }
     }
 
@@ -893,7 +925,8 @@ pub fn text(waste: &Waste, limit: Option<usize>) -> String {
 mod tests {
     use iced_x86::IcedError;
     use iced_x86::code_asm::{
-        CodeAssembler, dword_ptr, eax, edx, qword_ptr, r8, rax, rcx, rdx, rsi, xmm0, xmmword_ptr,
+        CodeAssembler, dword_ptr, eax, edx, k1, qword_ptr, r8, rax, rcx, rdx, rsi, xmm0, xmm1, xmmword_ptr, zmm0, zmm1,
+        zmmword_ptr,
     };
 
     use super::*;
@@ -1076,6 +1109,22 @@ mod tests {
         assert_eq!(left(STACK + 0x40), 0);
         // Below the stack pointer nothing is left: the calls of the script go down by eight.
         assert_eq!(left(STACK - 8), 8);
+    }
+
+    #[test]
+    fn a_copy_with_a_mask() {
+        let found = waste(|script| {
+            script.asks(0, [24, 0], BLOCK);
+            script.asks(0, [24, 0], OTHER);
+            script.run(&[(1, 0xff_ffff)], |a| a.kmovq(k1, rcx));
+            script.run(&[(1, BLOCK)], |a| a.vmovdqu8(zmmword_ptr(rcx).k1(), zmm0));
+            script.run(&[(1, BLOCK)], |a| a.vmovdqu8(zmm1.k1().z(), zmmword_ptr(rcx)));
+            script.run(&[(1, OTHER)], |a| a.vmovdqu8(zmmword_ptr(rcx).k1(), zmm1));
+            script.run(&[], |a| a.vpxor(xmm1, xmm1, xmm1));
+            script.asks(1, [BLOCK, 0], 0);
+            script.asks(1, [OTHER, 0], 0);
+        });
+        assert_eq!((counts(&found), found.places[0].copied), ([48, 48, 0, 2], 24));
     }
 
     #[test]
