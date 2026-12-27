@@ -175,6 +175,10 @@ Only passes that change something worth saying get a line. With two builds, they
 - Rust and clang (C and C++) come first. Another language, such as Zig, is added when it is needed or asked for. Names come as data, not as code: a language that writes a `.names` file beside its build needs nothing here for them (`renames.rs`). There are no plugins; a table is all that was needed so far. What a language needs of its own: how its names read when it writes no such file, which of its functions never return, and how its compiler is asked for remarks and passes.
 - Output for people, and JSON (`diff --json`) for agents that edit, build and compare in a loop.
 
+## Skill
+
+[`skills/asmway/SKILL.md`](../skills/asmway/SKILL.md) is built into the binary, so it matches the commands; a test reads its command lines with the table of the commands. `skill` works as the one of [issueway](https://github.com/NyxWays/issueway/blob/master/docs/design.md#agent-skill), where the folders of each agent and their sources are. The last line of an installed file has the version that wrote it and a checksum, which tells a file that was changed from an older one.
+
 ## Not built
 
 - Which load missed in hardware (Intel PEBS, AMD IBS) is not looked into.

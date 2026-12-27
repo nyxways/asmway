@@ -1,4 +1,4 @@
-//! Reads the machine code of builds. Pure: bytes in, findings and text out.
+//! Reads the machine code of builds, and knows where coding agents look for skills. Pure: bytes in, findings and text out.
 
 mod a64;
 pub mod carry;
@@ -27,6 +27,7 @@ pub mod report;
 pub mod run;
 pub mod shape;
 pub mod show;
+pub mod skill;
 pub mod stack;
 pub mod structure;
 pub mod turn;

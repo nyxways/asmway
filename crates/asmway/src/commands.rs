@@ -1,7 +1,7 @@
 //! The commands, and the help that is made from the same table as the reading of their options.
 
 use crate::args::Args;
-use crate::{Answer, compile, note, read, refer, symbols, watch};
+use crate::{Answer, compile, note, read, refer, skill, symbols, watch};
 
 pub(crate) struct Command {
     pub(crate) name: &'static str,
@@ -22,12 +22,13 @@ const READ: &str = "Read a build:";
 const COMPARE: &str = "Compare two builds:";
 const RUN: &str = "Run a program:";
 const COMPILE: &str = "Watch the compiler:";
+const AGENTS: &str = "For coding agents:";
 
 const ALL: (&str, &str) = ("--all", "all of them");
 const JSON: (&str, &str) = ("--json", "for programs");
 const CORES: (&str, &str) = ("--cores <list>", "only on these logical processors, such as 4-7,12");
 
-pub(crate) const COMMANDS: [Command; 16] = [
+pub(crate) const COMMANDS: [Command; 17] = [
     Command {
         name: "find",
         group: READ,
@@ -262,6 +263,20 @@ pub(crate) const COMMANDS: [Command; 16] = [
         example: "passes kernel -- clang -O3 -c kernel.c",
         run: |args| compile::passes(args).map(Answer::from),
     },
+    Command {
+        name: "skill",
+        group: AGENTS,
+        what: "a skill that says how to use asmway",
+        forms: &["install [options]", "uninstall [options]", "list [--user]"],
+        options: &[
+            ("--user", "in your home folder, for all repositories"),
+            ("--agent <names>", "for these agents, such as claude,codex, not for those that are found"),
+            ("--force", "also a file that was changed"),
+        ],
+        more: None,
+        example: "skill install --user",
+        run: |args| skill::skill(args).map(Answer::from),
+    },
 ];
 
 /// For one who has not used it before.
@@ -354,12 +369,35 @@ mod tests {
             assert!(!args.plain.is_empty(), "{}", command.example);
             assert_eq!(command.options.is_empty(), !command.forms.iter().any(|form| form.contains("[options]")));
             // The files are not there, and nothing else is wrong.
-            // The one of `symbols` is there on Windows, and a test does not use the network.
-            if !matches!(command.name, "passes" | "symbols") {
+            // The one of `symbols` is there on Windows, and a test does not use the network or the home folder.
+            if !matches!(command.name, "passes" | "symbols" | "skill") {
                 let error = (command.run)(&args).err().unwrap();
                 assert!(error.contains("no such file"), "{}: {error}", command.name);
             }
         }
+    }
+
+    #[test]
+    fn the_skill_names_what_there_is() {
+        let lines = skill::SKILL.lines().filter_map(|line| line.strip_prefix("asmway "));
+        let mut named = Vec::new();
+        for line in lines {
+            let words = words(line.split(" # ").next().unwrap());
+            let command = command(&words[0]).unwrap();
+            assert!(!parse(&words[1..], command).err().is_some_and(|e| panic!("{line}: {e}")));
+            named.push(command.name);
+        }
+        for command in COMMANDS.iter().filter(|command| !matches!(command.name, "skill" | "symbols")) {
+            assert!(named.contains(&command.name), "{}", command.name);
+        }
+        let json: Vec<String> = COMMANDS
+            .iter()
+            .filter(|command| command.options.contains(&JSON))
+            .map(|command| format!("`{}`", command.name))
+            .collect();
+        let (last, first) = json.split_last().unwrap();
+        let rule = format!("- `--json` works on {} and {last}.", first.join(", "));
+        assert!(skill::SKILL.contains(&rule), "{rule}");
     }
 
     #[test]

@@ -310,6 +310,27 @@ The path of one call of a function and its simulated cache misses:
 asmway cache app.exe kernel -- input.bin
 ```
 
+## Coding agents
+
+A skill that tells an agent when and how to use asmway:
+
+```sh
+asmway skill install --user                 # for you, in all repositories
+asmway skill install                        # in this repository; commit it to share it
+asmway skill install --agent claude,codex   # also for agents that are not found
+asmway skill list
+asmway skill uninstall
+```
+
+| `--agent` | In the repository | With `--user` |
+|---|---|---|
+| `claude` | `.claude/skills` | `~/.claude/skills` (`CLAUDE_CONFIG_DIR` if set) |
+| `codex`, `gemini`, `cursor`, `pi` | `.agents/skills` | `~/.agents/skills` |
+| `copilot`, `omp` | either of the two | `~/.agents/skills` |
+| `opencode` | either of the two | either of the two |
+
+Run `install` again after an update. A file you changed is kept unless you give `--force`.
+
 ## Exit codes
 
 | Code | Meaning |

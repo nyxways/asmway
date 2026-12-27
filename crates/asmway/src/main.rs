@@ -7,6 +7,7 @@ mod files;
 mod note;
 mod read;
 mod refer;
+mod skill;
 mod symbols;
 mod watch;
 

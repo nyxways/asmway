@@ -4,6 +4,10 @@ All notable changes to this project are written here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+
+- `skill install`, which adds a skill for coding agents to the repository, or with `--user` to your home folder, for Claude Code, Codex, Gemini CLI, Cursor, GitHub Copilot, OpenCode, pi and omp.
+
 ## [0.5.0] - 2026-12-27
 
 ### Added

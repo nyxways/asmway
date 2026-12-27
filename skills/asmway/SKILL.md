@@ -1,0 +1,63 @@
+---
+name: asmway
+description: "Reads and compares the machine code of builds (exe, dll, ELF, object, rlib, wasm) and shows where a program spends its time, with the asmway command. Use when making a program faster, when checking what a source change did to the machine code, when asking why a loop is slow or not vectorized, and when looking for wasted heap memory or unused variables, fields and results."
+---
+
+# asmway
+
+Build with optimization and debug information, or most functions have no name (Rust: `CARGO_PROFILE_RELEASE_DEBUG=2 cargo build --release`). Keep a copy of the old build before a change, with its `.pdb` beside it.
+
+`asmway help <command>` has the options and an example.
+
+## Make a program faster
+
+```sh
+asmway profile old/app.exe --save old.json -- <arguments>     # functions and loops that take the time
+asmway profile old.json --callers <function>                  # who brought that time
+asmway show old/app.exe <function> --profile old.json --hot   # the hot loops and branches
+asmway why old/app.exe <function> @1f                         # where the values of an instruction come from
+asmway diff old/app.exe new/app.exe --profile old.json        # what the change did, hot loops first
+asmway cycles old/app.exe new/app.exe --runs 30 -- <arguments>  # whether it is faster
+```
+
+- `profile` first: work on what takes the time. It counts the time of the program itself, not of processes it starts or waits for; when a command is slow and its profile is small, look there.
+- `diff` says what is different, `cycles` whether it is faster. A finding with `(inferred)` can be wrong: check it with `show --full`. Say that something is faster only with a measurement.
+- `profile --counters` adds cache misses and branch mispredictions where the account may read them.
+- Which functions got slower: `profile --runs 10 --save` for each build, then `asmway profile old.json new.json`.
+
+## Find and follow
+
+```sh
+asmway find app.exe "parse*"
+asmway show app.exe <function> --full        # with the instructions
+asmway def app.exe <name>
+asmway refs app.exe <function, variable or app::Type.field>
+asmway calls app.exe <function> --up 3       # or --down 3, --to <function>
+asmway export app.exe <new folder>           # the whole build as text files to search
+asmway name app.exe <place> <name> --note <text>   # keep what you found out
+```
+
+## Waste
+
+```sh
+asmway unused app.exe                             # only written, or a result no caller uses
+asmway waste app.exe <function> -- <arguments>    # heap memory filled and never read; slow, take a small input
+asmway cache app.exe <function> -- <arguments>    # simulated cache misses of one call
+```
+
+## Why the compiler did it
+
+```sh
+asmway passes <raw symbol> --save before.passes -- <compile command>
+asmway passes <raw symbol> --old before.passes -- <compile command>
+```
+
+The command is one of `rustc`, `cargo rustc`, `clang`, `opt` and `llc`.
+
+## Rules
+
+- `profile`, `cycles`, `cache` and `waste` run the program, with what it does to files and the network. They work on x86-64 Windows and Linux.
+- `symbols` is the only command that uses the network.
+- `--json` works on `find`, `def`, `refs`, `calls`, `unused` and `diff`.
+- `diff` ends with 1 when it has findings, and `profile` of two files when something is slower; 2 is a failure, 3 means too little to compare.
+- How to read what it shows and get faster code: https://github.com/NyxWays/asmway/blob/master/docs/reading.md
