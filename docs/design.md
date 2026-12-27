@@ -43,6 +43,7 @@ Measured and simulated are never mixed in one number. A cache model does not kno
 | time of each function and loop | stop the threads of the program at intervals and read where they are | time inside the kernel is not split up; stopping slows the program |
 | did the change help | the cycles of a process, over repeated runs of both builds | a short function has to be repeated by the program |
 | the path that ran, and the address of each load and store | the debugger interface, one instruction at a time | very slow: one call, at most 200,000 instructions of the function itself |
+| heap memory that nothing reads | the same, with all calls | one thread, and only the usual allocators |
 | L1, L2 and L3 misses | a simulation over that trace | a model; the cache sizes are those of the machine, or of a current desktop core where the system does not give them |
 
 ### Sampling
@@ -67,6 +68,17 @@ Measured and simulated are never mixed in one number. A cache model does not kno
 - `--callers` turns the paths around (`stacks.rs`): the callers of one function, their callers, and so on, with shares of the time of that function. Only functions of the user are steps; `through` names the library one that the function was called through. A recursive function counts for its outermost call, and a caller stands once on a way. What brings less than 2 % is summed up as `others`. A saved file has the paths by name, over all runs.
 - A file of `--save` keeps the samples by offset from the start of the program, and the build id. `show` and `diff --profile` put the share of the time beside loops, the arms of branches and findings from it, and beside instructions in full detail. A share is of all samples of the run, and holds everything under its line. The time of a finding is that of the innermost loop around it in the old build, or of its block outside of loops: a processor stops some instructions after the slow one, and what is lost in a loop is lost in all of it. `--hot` leaves out a loop or an arm with less than 5 % of the time of the function, and says its size and share; with less than 100 samples in the function it leaves out nothing. Under 100 samples (`FEW`) the shares are said to be too few to tell: at 100 samples a share of one half is known to within about ten points (two standard errors), enough to say where most of the time is.
 - Two saved profiles are compared by the median of the runs. A change counts when a 99 % range from resampling leaves out zero, and it is 1 % of the time of the program and 3 % of that of the function or more: the clock of the processor differs from one series of runs to the next. Between series of the same program, 1 of 28 pairs with 5 runs and 2 of 28 with 10 showed a change of one function.
+
+### Heap memory that nothing reads
+
+- `waste` follows one call and all that it calls, one instruction at a time (`asmway_watch::follow`), and keeps for each byte of the heap whether something read it since it was written (`run/heap.rs`). It counts what a block has unread when it is freed or shrunk, and what is written again before a read. `cache` uses the same way of following, and runs the calls at full speed.
+- The functions of the allocator are run at full speed: `RtlAllocateHeap` and its like in `ntdll.dll`, `malloc` and its like in the C library or in the program. Memory from another allocator, or straight from the system, is not seen.
+- A copy of a block reads it, also where nothing reads the copy. That the bytes move with `realloc` is no read.
+- All that a system call is given, and what that points to in its first 128 bytes, counts as read.
+- What other threads read is not seen, so it is said when there are any. Threads that Windows makes for itself do not count.
+- A block that is there when the call ends is not judged.
+- A library that writes the ends of a block twice in one call, as `memset` does, wrote them once.
+- 5,000,000 instructions are followed unless `--steps` says otherwise.
 
 ### Cycles
 

@@ -195,7 +195,7 @@ asmway passes kernel -- opt -O3 -mcpu=x86-64-v3 -o target/kernel.bc kernel.ll
 asmway passes kernel -- llc -O3 -mcpu=x86-64-v3 -filetype=obj -o target/kernel.o target/kernel.bc
 ```
 
-The next three run a program, on x86-64 Windows or Linux. `app.exe` stands for yours; arguments go after `--`.
+The next ones run a program, on x86-64 Windows or Linux. `app.exe` stands for yours; arguments go after `--`.
 
 Where the time of a run goes, and who called the functions that took it:
 
@@ -236,6 +236,23 @@ asmway profile app.exe --callers p::hash -- input.bin
       4 %  p::main
    19 %  others
 ```
+
+Heap memory that one call of a function, with all that it calls, fills and nothing reads before it is freed or written again:
+
+```sh
+asmway waste app.exe parse_file -- input.bin
+```
+
+```text
+heap: 1,204 blocks, 3,204,112 bytes written, 1,101,480 of them never read
+
+  never read  of written
+   1,048,576     100.0 %  load.rs:40 in app::load
+                           1 of 1 block never read
+      52,904      12.5 %  parse.rs:88 in app::parse_line
+```
+
+A share below 100 % means that only a part of what was made is used. It goes through the call one instruction at a time, which is slow, so take a small input or a function further down; `--call 3` takes the third call.
 
 Which functions got slower, between two builds or two inputs. Use 5 runs or more:
 

@@ -1,6 +1,6 @@
 //! The commands that run a program.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read as _;
@@ -14,15 +14,18 @@ use asmway_core::model::{Arch, Image};
 use asmway_core::run::cache::{Caches, Level};
 use asmway_core::run::calls::{Paths, stacks, times};
 use asmway_core::run::counters::{Counted, Event};
+use asmway_core::run::heap::{Allocator, Heap};
 use asmway_core::run::profile::Samples;
 use asmway_core::run::saved::{Saved, compare};
 use asmway_core::run::shares::Profile;
 use asmway_core::run::stacks::Stacks;
 use asmway_core::run::trace::Moment;
 use asmway_core::run::unwind::{Table, Thread, Unwinder};
-use asmway_core::run::{cache as caches, counters as events, cycles as counts, profile as places, trace as paths};
+use asmway_core::run::{
+    cache as caches, counters as events, cycles as counts, heap as heaps, profile as places, trace as paths,
+};
 use asmway_core::{diff, names};
-use asmway_watch::{CacheLevel, Module, Program, Seen, Stopped, WatchError};
+use asmway_watch::{CacheLevel, Go, Module, Program, Seen, Step, Stopped, WatchError};
 
 use crate::Answer;
 use crate::args::Args;
@@ -33,6 +36,8 @@ const FUNCTIONS: usize = 20;
 const RUNS: usize = 15;
 /// Instructions of one traced call.
 const STEPS: usize = 200_000;
+/// Instructions of one call with all that it calls, for `waste`.
+const FOLLOWED: u64 = 5_000_000;
 /// L1, L2 and L3 of a current desktop core, for what the system does not say.
 const LINE: u64 = 64;
 const LEVELS: [Level; 3] =
@@ -367,6 +372,73 @@ pub(crate) fn cache(args: &Args) -> Result<String, String> {
     let accesses = paths::accesses(&body, &moments);
     let text = cut + &paths::text(image, function, &body, &moments) + "\n" + &caches::text(&model, &body, &accesses);
     Ok(with_legend(text, [&build]))
+}
+
+/// The functions that hand out heap memory, by their address in the run.
+fn allocators(modules: &[Module], own: &Module, image: &Image) -> HashMap<u64, Allocator> {
+    let mut found = HashMap::new();
+    let mut add = |image: &Image, base: u64| {
+        for (&address, name) in &image.names {
+            // The names of an import are at its slot, and only functions are called.
+            let is_function = image.functions.binary_search_by_key(&address, |function| function.address).is_ok();
+            if let Some(how) = Allocator::named(name, image.windows).filter(|_| is_function) {
+                found.insert(address.wrapping_sub(image.base).wrapping_add(base), how);
+            }
+        }
+    };
+    add(image, own.base);
+    for module in modules.iter().filter(|module| module.base != own.base) {
+        let name = file_name(&module.path);
+        if name == "ntdll.dll" || ["libc.", "libc-", "ld-musl"].iter().any(|start| name.starts_with(start)) {
+            functions_of(&module.path).iter().for_each(|image| add(image, module.base));
+        }
+    }
+    found
+}
+
+pub(crate) fn waste(args: &Args) -> Result<String, String> {
+    let call = call_number(args.value("--call"))?;
+    let steps = args.value("--steps").map(|text| {
+        text.parse().ok().filter(|&number| number > 0).ok_or_else(|| "--steps needs a number above 0".to_owned())
+    });
+    let steps = steps.transpose()?.unwrap_or(FOLLOWED);
+    let [path, name] = args.plain.as_slice() else {
+        return Err(which(args, "function"));
+    };
+    let build = open(path)?;
+    let image = &build.image;
+    if image.arch != Arch::X86_64 {
+        return Err(format!("{path}: asmway waste runs x86-64 programs only"));
+    }
+    let offset = function(&build, name)?.address.wrapping_sub(image.base);
+    let mut heap = None;
+    let mut found = true;
+    asmway_watch::follow(&program(path, args)?, &own_name(path), offset, call, &mut |halt| {
+        let heap = heap.get_or_insert_with(|| {
+            let own = Module { path: PathBuf::from(path), base: halt.base, size: 0 };
+            let allocators = allocators(halt.modules, &own, image);
+            found = !allocators.is_empty();
+            Heap::new(image, &build.lines, halt.base, allocators, steps)
+        });
+        if !halt.alone {
+            heap.not_alone();
+        }
+        if !found {
+            return Go::End;
+        }
+        let Step { address, registers } = halt.step;
+        match heap.step(&heaps::Moment { address, registers, again: halt.again, read: halt.read }) {
+            heaps::Go::Step => Go::Step,
+            heaps::Go::To { address, rsp } => Go::To { address, rsp },
+            heaps::Go::End => Go::End,
+        }
+    })
+    .map_err(|e| not_traced(&e, call))?;
+    let Some(heap) = heap.filter(|_| found) else {
+        return Err(format!("{path}: no malloc or HeapAlloc that asmway knows"));
+    };
+    let limit = (!args.has("--all")).then_some(FUNCTIONS);
+    Ok(with_legend(heaps::text(&heap.end(), limit), [&build]))
 }
 
 #[cfg(test)]

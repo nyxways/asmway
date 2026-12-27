@@ -10,12 +10,13 @@ mod system;
 #[path = "other.rs"]
 mod system;
 
-#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 mod x64;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
+
+use x64::is_call;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
@@ -132,6 +133,34 @@ pub struct Traced {
     pub cut: bool,
 }
 
+/// The followed thread, stopped before an instruction.
+pub struct Halt<'a> {
+    pub step: Step,
+    /// The instruction of the last halt raised an exception of the program, whose handler came back to it.
+    pub again: bool,
+    /// Where the module of the function is loaded in this run.
+    pub base: u64,
+    /// What is loaded so far.
+    pub modules: &'a [Module],
+    /// The program has no other thread but those of the system.
+    pub alone: bool,
+    /// Reads the memory of the program at an address, and gives how many bytes it got.
+    pub read: &'a dyn Fn(u64, &mut [u8]) -> usize,
+}
+
+/// How the thread goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Go {
+    /// Runs one instruction.
+    Step,
+    /// Runs at full speed until it is at the address with at least this rsp.
+    To {
+        address: u64,
+        rsp: u64,
+    },
+    End,
+}
+
 /// Runs the program to its end and stops its threads at each interval. `seen` is called between the stops and delays the
 /// next one while it works.
 ///
@@ -177,5 +206,45 @@ pub fn caches() -> Result<Vec<CacheLevel>, WatchError> {
 /// # Errors
 /// When the program cannot be started or watched, or ends before that call.
 pub fn trace(program: &Program, module: &str, offset: u64, call: u64, limit: usize) -> Result<Traced, WatchError> {
-    system::trace(program, module, offset, call, limit)
+    let mut traced = Traced::default();
+    follow(program, module, offset, call, &mut |halt| {
+        traced.base = halt.base;
+        if halt.again {
+            traced.steps.pop();
+        }
+        if traced.steps.len() >= limit {
+            traced.cut = true;
+            return Go::End;
+        }
+        let [_, _, _, _, rsp, ..] = halt.step.registers;
+        if let Some(Step { address, registers: [_, _, _, _, before, ..] }) = traced.steps.last().copied()
+            && rsp == before.wrapping_sub(8)
+        {
+            let mut top = [0; 8];
+            (halt.read)(rsp, &mut top);
+            let top = u64::from_le_bytes(top);
+            if is_call(address, halt.step.address, top) {
+                return Go::To { address: top, rsp: before };
+            }
+        }
+        traced.steps.push(halt.step);
+        Go::Step
+    })?;
+    Ok(traced)
+}
+
+/// Follows one call of the function at `offset` from the start of the module with the file name `module`, and all that
+/// it calls on the same thread: the one with the number `call`, counted from 1. `seen` is asked before each instruction,
+/// up to the return of the function.
+///
+/// # Errors
+/// When the program cannot be started or watched, or ends before that call.
+pub fn follow(
+    program: &Program,
+    module: &str,
+    offset: u64,
+    call: u64,
+    seen: &mut dyn FnMut(&Halt<'_>) -> Go,
+) -> Result<(), WatchError> {
+    system::follow(program, module, offset, call, seen)
 }

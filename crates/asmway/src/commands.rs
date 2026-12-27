@@ -27,7 +27,7 @@ const ALL: (&str, &str) = ("--all", "all of them");
 const JSON: (&str, &str) = ("--json", "for programs");
 const CORES: (&str, &str) = ("--cores <list>", "only on these logical processors, such as 4-7,12");
 
-pub(crate) const COMMANDS: [Command; 15] = [
+pub(crate) const COMMANDS: [Command; 16] = [
     Command {
         name: "find",
         group: READ,
@@ -234,6 +234,20 @@ pub(crate) const COMMANDS: [Command; 15] = [
         more: None,
         example: "cache app.exe parse_header -- input.bin",
         run: |args| watch::cache(args).map(Answer::from),
+    },
+    Command {
+        name: "waste",
+        group: RUN,
+        what: "heap memory that one call fills and nothing reads",
+        forms: &["<program> <function> [options] [-- <arguments>]"],
+        options: &[
+            ("--call <number>", "which call of the function, the first without it"),
+            ("--steps <number>", "how many instructions to follow at most, 5000000 without it"),
+            ALL,
+        ],
+        more: None,
+        example: "waste app.exe parse_file -- input.bin",
+        run: |args| watch::waste(args).map(Answer::from),
     },
     Command {
         name: "passes",

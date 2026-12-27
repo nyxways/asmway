@@ -7,6 +7,11 @@ All notable changes to this project are written here. The format follows [Keep a
 ### Added
 
 - `unused`, which lists the variables and fields that are only written, and the functions whose result no caller uses.
+- `waste`, which follows one call and lists the heap memory that it filled and nothing read, by the line that asked for it.
+
+### Changed
+
+- A function of an ELF file with several symbols has the shortest name, such as `malloc`.
 
 ## [0.3.0] - 2026-12-27
 

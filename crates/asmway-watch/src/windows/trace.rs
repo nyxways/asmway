@@ -1,19 +1,19 @@
 //! Runs one function instruction by instruction, as a debugger.
 
-use crate::{Program, Traced, WatchError};
+use crate::{Go, Halt, Program, WatchError};
 
-pub(crate) fn trace(
+pub(crate) fn follow(
     program: &Program,
     module: &str,
     offset: u64,
     call: u64,
-    limit: usize,
-) -> Result<Traced, WatchError> {
+    seen: &mut dyn FnMut(&Halt<'_>) -> Go,
+) -> Result<(), WatchError> {
     #[cfg(target_arch = "x86_64")]
-    return x64::trace(program, module, offset, call, limit);
+    return x64::follow(program, module, offset, call, seen);
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (program, module, offset, call, limit);
+        let _ = (program, module, offset, call, seen);
         Err(WatchError::System)
     }
 }
@@ -22,8 +22,10 @@ pub(crate) fn trace(
 #[cfg(target_arch = "x86_64")]
 mod x64 {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::os::windows::ffi::OsStrExt;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::io::AsRawHandle;
+    use std::path::PathBuf;
     use std::ptr::{null, null_mut};
 
     use windows_sys::Win32::Foundation::{
@@ -46,8 +48,7 @@ mod x64 {
         SuspendThread, TerminateProcess,
     };
 
-    use crate::x64::is_call;
-    use crate::{Program, Step, Traced, WatchError};
+    use crate::{Go, Halt, Module, Program, Step, WatchError};
 
     /// The longest silence of the program before it is taken to hang.
     const WAIT_MS: u32 = 60_000;
@@ -141,15 +142,22 @@ mod x64 {
         suspended: Vec<HANDLE>,
     }
 
-    struct Tracer<'a> {
-        module: &'a str,
+    struct Tracer<'a, 's> {
+        seen: &'a mut dyn FnMut(&Halt<'_>) -> Go,
+        modules: Vec<Module>,
+        /// Where the module of the function is.
+        base: Option<u64>,
+        /// Threads that the system made for itself.
+        helpers: BTreeSet<u32>,
+        /// The last halt.
+        last: Step,
+        again: bool,
+        module: &'s str,
         offset: u64,
-        /// The number of the call to trace, from 1.
+        /// The number of the call to follow, from 1.
         call: u64,
         /// Calls seen so far.
         calls: u64,
-        limit: usize,
-        traced: Traced,
         process: HANDLE,
         /// The system closes these handles.
         threads: BTreeMap<u32, HANDLE>,
@@ -163,13 +171,13 @@ mod x64 {
         phase: Phase,
     }
 
-    pub(super) fn trace(
+    pub(super) fn follow(
         program: &Program,
         module: &str,
         offset: u64,
         call: u64,
-        limit: usize,
-    ) -> Result<Traced, WatchError> {
+        seen: &mut dyn FnMut(&Halt<'_>) -> Go,
+    ) -> Result<(), WatchError> {
         let path: Vec<u16> = program.path.as_os_str().encode_wide().collect();
         let args: Vec<Vec<u16>> = program.args.iter().map(|arg| arg.encode_wide().collect()).collect();
         let mut line =
@@ -205,12 +213,16 @@ mod x64 {
         let _first_thread = Handle(information.hThread);
         let mut debuggee = Debuggee { process: Handle(information.hProcess), pending: None, gone: false };
         let mut tracer = Tracer {
+            seen,
+            modules: Vec::new(),
+            base: None,
+            helpers: BTreeSet::new(),
+            last: Step::default(),
+            again: false,
             module,
             offset,
             call,
             calls: 0,
-            limit,
-            traced: Traced::default(),
             process: debuggee.process.0,
             threads: BTreeMap::new(),
             armed: None,
@@ -227,12 +239,12 @@ mod x64 {
             debuggee.gone = event.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT;
             match tracer.event(&event)? {
                 Next::Continue(status) => debuggee.resume(status)?,
-                Next::Done => return Ok(tracer.traced),
+                Next::Done => return Ok(()),
             }
         }
     }
 
-    impl Tracer<'_> {
+    impl Tracer<'_, '_> {
         fn event(&mut self, event: &DEBUG_EVENT) -> Result<Next, WatchError> {
             let id = event.dwThreadId;
             let file = event_file(event);
@@ -252,9 +264,16 @@ mod x64 {
                     // SAFETY: the event code says which member of the union was written.
                     let info = unsafe { event.u.CreateThread };
                     self.threads.insert(id, info.hThread);
+                    // The helpers of the loader and of thread pools start in ntdll, those of the program in kernel32.
+                    let start = info.lpStartAddress.map_or(0, |start| start as usize as u64);
+                    let from = self.modules.iter().find(|module| start.wrapping_sub(module.base) < module.size);
+                    if from.is_some_and(|module| module.path.file_name().is_some_and(|name| name == "ntdll.dll")) {
+                        self.helpers.insert(id);
+                    }
                 }
                 EXIT_THREAD_DEBUG_EVENT => {
                     self.threads.remove(&id);
+                    self.helpers.remove(&id);
                     if self.over.as_ref().is_some_and(|over| over.thread == id) {
                         self.end_step_over()?;
                     }
@@ -276,16 +295,15 @@ mod x64 {
         }
 
         fn loaded(&mut self, file: Option<Handle>, base: u64) -> Result<(), WatchError> {
-            if self.traced.base != 0 {
-                return Ok(());
-            }
             let Some(path) = file.and_then(|file| final_path(file.0)) else { return Ok(()) };
-            if !same_file_name(&path, self.module) {
+            let size = size_of_image(self.process, base).unwrap_or(0);
+            self.modules.push(Module { path: PathBuf::from(OsString::from_wide(&path)), base, size });
+            if self.base.is_some() || !same_file_name(&path, self.module) {
                 return Ok(());
             }
             let address =
                 base.checked_add(self.offset).ok_or(WatchError::Failed("set a breakpoint", ERROR_INVALID_ADDRESS))?;
-            self.traced.base = base;
+            self.base = Some(base);
             self.arm(address)
         }
 
@@ -340,16 +358,14 @@ mod x64 {
                     self.disarm()?;
                     self.thread = Some(id);
                     self.entry_rsp = context.0.Rsp;
-                    self.phase = Phase::Stepping;
-                    self.record(thread, context)
+                    self.ask(thread, context)
                 }
                 Phase::Running { rsp } if self.thread == Some(id) && context.0.Rsp >= rsp => {
                     self.disarm()?;
-                    self.phase = Phase::Stepping;
                     if context.0.Rsp > self.entry_rsp {
                         return Ok(Next::Done);
                     }
-                    self.record(thread, context)
+                    self.ask(thread, context)
                 }
                 // Another thread, or a deeper call of the same function by the traced one.
                 _ => {
@@ -366,38 +382,36 @@ mod x64 {
             if context.0.Rsp > self.entry_rsp {
                 return Ok(Next::Done);
             }
-            if self.traced.steps.len() >= self.limit {
-                self.traced.cut = true;
-                return Ok(Next::Done);
-            }
-            if let Some(last) = self.traced.steps.last().copied() {
-                let [_, _, _, _, rsp, ..] = last.registers;
-                if context.0.Rsp == rsp.wrapping_sub(8) {
-                    let top = u64::from_le_bytes(read(self.process, context.0.Rsp)?);
-                    if is_call(last.address, context.0.Rip, top) {
-                        self.arm(top)?;
-                        self.phase = Phase::Running { rsp };
-                        return Ok(Next::Continue(DBG_CONTINUE));
-                    }
-                }
-            }
-            self.record(thread, context)
+            self.ask(thread, context)
         }
 
-        /// Takes the registers before the next instruction and lets it run alone.
-        fn record(&mut self, thread: HANDLE, mut context: Context) -> Result<Next, WatchError> {
-            if self.traced.steps.len() >= self.limit {
-                self.traced.cut = true;
-                return Ok(Next::Done);
-            }
+        /// The thread is stopped before an instruction, with no breakpoint set.
+        fn ask(&mut self, thread: HANDLE, mut context: Context) -> Result<Next, WatchError> {
             let c = &context.0;
-            self.traced.steps.push(Step {
-                address: c.Rip,
-                registers: [
-                    c.Rax, c.Rcx, c.Rdx, c.Rbx, c.Rsp, c.Rbp, c.Rsi, c.Rdi, c.R8, c.R9, c.R10, c.R11, c.R12, c.R13,
-                    c.R14, c.R15,
-                ],
-            });
+            let registers = [
+                c.Rax, c.Rcx, c.Rdx, c.Rbx, c.Rsp, c.Rbp, c.Rsi, c.Rdi, c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14,
+                c.R15,
+            ];
+            self.last = Step { address: c.Rip, registers };
+            let process = self.process;
+            let halt = Halt {
+                step: self.last,
+                again: std::mem::take(&mut self.again),
+                base: self.base.unwrap_or(0),
+                modules: &self.modules,
+                alone: self.threads.len() <= self.helpers.len() + 1,
+                read: &|address, bytes| read_some(process, address, bytes),
+            };
+            match (self.seen)(&halt) {
+                Go::End => return Ok(Next::Done),
+                Go::To { address, rsp } => {
+                    self.arm(address)?;
+                    self.phase = Phase::Running { rsp };
+                    set_context(thread, &context)?;
+                    return Ok(Next::Continue(DBG_CONTINUE));
+                }
+                Go::Step => self.phase = Phase::Stepping,
+            }
             context.0.EFlags |= TRAP_FLAG;
             set_context(thread, &context)?;
             Ok(Next::Continue(DBG_CONTINUE))
@@ -410,8 +424,9 @@ mod x64 {
             let mut context = get_context(thread)?;
             context.0.EFlags &= !TRAP_FLAG;
             set_context(thread, &context)?;
-            if let Some(last) = self.traced.steps.pop_if(|last| last.address == address) {
-                let [_, _, _, _, rsp, ..] = last.registers;
+            if self.last.address == address {
+                let [_, _, _, _, rsp, ..] = self.last.registers;
+                self.again = true;
                 self.arm(address)?;
                 self.phase = Phase::Running { rsp };
             }
@@ -526,11 +541,24 @@ mod x64 {
 
     fn read<const N: usize>(process: HANDLE, address: u64) -> Result<[u8; N], WatchError> {
         let mut bytes = [0; N];
+        if read_some(process, address, &mut bytes) != N { Err(failed("read the program")) } else { Ok(bytes) }
+    }
+
+    /// Reads up to the first byte that is not there.
+    fn read_some(process: HANDLE, address: u64, bytes: &mut [u8]) -> usize {
         let mut got = 0;
-        // SAFETY: the buffer has N bytes. The address is in the other process, where the system checks it.
-        let done =
-            unsafe { ReadProcessMemory(process, address as usize as *const _, bytes.as_mut_ptr().cast(), N, &mut got) };
-        if done == 0 || got != N { Err(failed("read the program")) } else { Ok(bytes) }
+        // SAFETY: the length is that of the buffer. The address is in the other process, where the system checks it.
+        unsafe {
+            ReadProcessMemory(process, address as usize as *const _, bytes.as_mut_ptr().cast(), bytes.len(), &mut got)
+        };
+        got
+    }
+
+    /// The field of the headers of a loaded file.
+    fn size_of_image(process: HANDLE, base: u64) -> Option<u64> {
+        let headers = u32::from_le_bytes(read(process, base.checked_add(0x3c)?).ok()?);
+        let size = base.checked_add(u64::from(headers))?.checked_add(0x50)?;
+        Some(u32::from_le_bytes(read(process, size).ok()?).into())
     }
 
     fn write_byte(process: HANDLE, address: u64, byte: u8) -> Result<(), WatchError> {

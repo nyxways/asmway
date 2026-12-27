@@ -7,8 +7,7 @@ use libc::{c_void, pid_t, user_regs_struct};
 
 use super::modules::{mappings, modules};
 use super::process::{Change, Process, Stop, Why, failed, numbered, read, registers};
-use crate::x64::is_call;
-use crate::{Program, Step, Traced, WatchError};
+use crate::{Go, Halt, Module, Program, Step, WatchError};
 
 const INT3: u8 = 0xcc;
 /// The `si_code` of a stop at a breakpoint instruction.
@@ -30,7 +29,14 @@ enum Phase {
     Running { rsp: u64 },
 }
 
-struct Tracer {
+struct Tracer<'a> {
+    seen: &'a mut dyn FnMut(&Halt<'_>) -> Go,
+    modules: Vec<Module>,
+    /// Where the module of the function is.
+    base: u64,
+    /// The last halt.
+    last: Step,
+    again: bool,
     process: Process,
     threads: BTreeSet<pid_t>,
     /// Stops of threads that were held back before they were looked at.
@@ -38,31 +44,35 @@ struct Tracer {
     armed: Option<Breakpoint>,
     /// Every address that had a breakpoint: a thread can have hit one before its removal.
     planted: BTreeSet<u64>,
-    /// The number of the call to trace, from 1, and the calls seen so far.
+    /// The number of the call to follow, from 1, and the calls seen so far.
     call: u64,
     calls: u64,
-    limit: usize,
     thread: Option<pid_t>,
     entry_rsp: u64,
     phase: Phase,
-    traced: Traced,
 }
 
-pub(crate) fn trace(
+pub(crate) fn follow(
     program: &Program,
     module: &str,
     offset: u64,
     call: u64,
-    limit: usize,
-) -> Result<Traced, WatchError> {
+    seen: &mut dyn FnMut(&Halt<'_>) -> Go,
+) -> Result<(), WatchError> {
     let mut process = Process::start_traced(program)?;
     process.enter()?;
     let id = process.id();
     let named = |path: &std::path::Path| path.file_name().is_some_and(|name| name == module);
-    let Some(own) = modules(&mappings(id)).into_iter().find(|own| named(&own.path)) else {
+    let modules = modules(&mappings(id));
+    let Some(base) = modules.iter().find(|own| named(&own.path)).map(|own| own.base) else {
         return Err(WatchError::NotReached);
     };
     let mut tracer = Tracer {
+        seen,
+        modules,
+        base,
+        last: Step::default(),
+        again: false,
         process,
         threads: BTreeSet::from([id]),
         waiting: VecDeque::new(),
@@ -70,20 +80,18 @@ pub(crate) fn trace(
         planted: BTreeSet::new(),
         call,
         calls: 0,
-        limit,
         thread: None,
         entry_rsp: 0,
         phase: Phase::Entry,
-        traced: Traced { base: own.base, ..Traced::default() },
     };
-    tracer.arm(id, own.base.wrapping_add(offset))?;
+    tracer.arm(id, base.wrapping_add(offset))?;
     tracer.process.go_on(id, 0);
     while !tracer.next()? {}
-    Ok(tracer.traced)
+    Ok(())
 }
 
-impl Tracer {
-    /// Handles what happens next. True when the call has been recorded.
+impl Tracer<'_> {
+    /// Handles what happens next. True when the call is over.
     fn next(&mut self) -> Result<bool, WatchError> {
         let stop = match self.waiting.pop_front() {
             Some(stop) => stop,
@@ -143,14 +151,14 @@ impl Tracer {
                     self.disarm(thread)?;
                     self.thread = Some(thread);
                     self.entry_rsp = registers.rsp;
-                    self.phase = Phase::Stepping;
-                    return Ok(self.record(thread, &registers));
+                    // At the start of the program its libraries are not loaded yet.
+                    self.modules = modules(&mappings(self.process.id()));
+                    return self.ask(thread, &registers);
                 }
             }
             Phase::Running { rsp } if self.thread == Some(thread) && registers.rsp >= rsp => {
                 self.disarm(thread)?;
-                self.phase = Phase::Stepping;
-                return Ok(registers.rsp > self.entry_rsp || self.record(thread, &registers));
+                return if registers.rsp > self.entry_rsp { Ok(true) } else { self.ask(thread, &registers) };
             }
             // Another thread, or a deeper call of the same function by the traced one.
             _ => {}
@@ -164,44 +172,43 @@ impl Tracer {
         if registers.rsp > self.entry_rsp {
             return Ok(true);
         }
-        if let Some(last) = self.traced.steps.last().copied() {
-            let [_, _, _, _, rsp, ..] = last.registers;
-            if registers.rsp == rsp.wrapping_sub(8) {
-                let mut top = [0; 8];
-                read(self.process.id(), registers.rsp, &mut top);
-                let top = u64::from_le_bytes(top);
-                if is_call(last.address, registers.rip, top) {
-                    if self.traced.steps.len() >= self.limit {
-                        self.traced.cut = true;
-                        return Ok(true);
-                    }
-                    self.arm(thread, top)?;
-                    self.phase = Phase::Running { rsp };
-                    self.process.go_on(thread, 0);
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(self.record(thread, &registers))
+        self.ask(thread, &registers)
     }
 
-    /// Takes the registers before the next instruction and lets it run alone. True when there are enough.
-    fn record(&mut self, thread: pid_t, registers: &user_regs_struct) -> bool {
-        if self.traced.steps.len() >= self.limit {
-            self.traced.cut = true;
-            return true;
+    /// The thread is stopped before an instruction, with no breakpoint set. True when nothing more is asked for.
+    fn ask(&mut self, thread: pid_t, registers: &user_regs_struct) -> Result<bool, WatchError> {
+        self.last = Step { address: registers.rip, registers: numbered(registers) };
+        let id = self.process.id();
+        let halt = Halt {
+            step: self.last,
+            again: std::mem::take(&mut self.again),
+            base: self.base,
+            modules: &self.modules,
+            alone: self.threads.len() == 1,
+            read: &|address, bytes| read(id, address, bytes),
+        };
+        match (self.seen)(&halt) {
+            Go::End => return Ok(true),
+            Go::To { address, rsp } => {
+                self.arm(thread, address)?;
+                self.phase = Phase::Running { rsp };
+                self.process.go_on(thread, 0);
+            }
+            Go::Step => {
+                self.phase = Phase::Stepping;
+                single_step(thread);
+            }
         }
-        self.traced.steps.push(Step { address: registers.rip, registers: numbered(registers) });
-        single_step(thread);
-        false
+        Ok(false)
     }
 
     /// A signal came before the instruction ran. Its handler runs freely, and if it goes back to the instruction, the
     /// stepping goes on there.
     fn interrupted(&mut self, thread: pid_t) -> Result<(), WatchError> {
         let address = known(thread)?.rip;
-        if let Some(last) = self.traced.steps.pop_if(|last| last.address == address) {
-            let [_, _, _, _, rsp, ..] = last.registers;
+        if self.last.address == address {
+            let [_, _, _, _, rsp, ..] = self.last.registers;
+            self.again = true;
             self.arm(thread, address)?;
             self.phase = Phase::Running { rsp };
         }
@@ -314,6 +321,7 @@ fn write_byte(thread: pid_t, address: u64, byte: u8) -> Result<(), WatchError> {
 mod tests {
     use super::*;
     use crate::system::process::tests::program;
+    use crate::trace;
 
     #[inline(never)]
     extern "C" fn turns(count: u64) -> u64 {

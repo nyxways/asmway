@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::{CacheLevel, Counts, Program, Sampled, Seen, Traced, WatchError};
+use crate::{CacheLevel, Counts, Go, Halt, Program, Sampled, Seen, WatchError};
 
 pub(crate) fn sample(_: &Program, _: Duration, _: &mut dyn FnMut(Seen<'_>)) -> Result<Sampled, WatchError> {
     Err(WatchError::System)
@@ -24,6 +24,12 @@ pub(crate) fn caches() -> Result<Vec<CacheLevel>, WatchError> {
     Err(WatchError::System)
 }
 
-pub(crate) fn trace(_: &Program, _: &str, _: u64, _: u64, _: usize) -> Result<Traced, WatchError> {
+pub(crate) fn follow(
+    _: &Program,
+    _: &str,
+    _: u64,
+    _: u64,
+    _: &mut dyn FnMut(&Halt<'_>) -> Go,
+) -> Result<(), WatchError> {
     Err(WatchError::System)
 }

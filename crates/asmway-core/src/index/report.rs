@@ -46,7 +46,7 @@ impl Index<'_> {
     }
 
     /// The function or variable with the offset in it, or the address.
-    pub(super) fn place(&self, file: usize, address: u64) -> String {
+    pub(crate) fn place(&self, file: usize, address: u64) -> String {
         match self.at(file, address) {
             Some((symbol, 0)) => self.name(symbol).to_owned(),
             Some((symbol, offset)) => format!("{}+0x{offset:x}", self.name(symbol)),

@@ -32,8 +32,9 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
     let mut segments = segments(&object, file.len().saturating_add(ZERO_LIMIT))?;
 
     let mut budget = MAX_NAMES;
-    let symbols = known(object.symbols(), SymbolKind::Text, &mut budget)?;
+    let mut symbols = known(object.symbols(), SymbolKind::Text, &mut budget)?;
     let mut dynamic = known(object.dynamic_symbols(), SymbolKind::Text, &mut budget)?;
+    usual_names_first(&mut symbols);
     usual_names_first(&mut dynamic);
     let data = [
         known(object.symbols(), SymbolKind::Data, &mut budget)?,
