@@ -3,6 +3,8 @@ title: Find the PDB of a system file in a folder of symbols
 priority: 3
 kind: feature
 area: load
+owner: Ore U
+branch: feature/symbol-folders
 ---
 
 ## Why
