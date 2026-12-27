@@ -7,7 +7,8 @@ use object::read::pe::{ImageNtHeaders, ImageOptionalHeader, Import, PeFile64};
 use object::{Architecture, LittleEndian as LE, Object, pe};
 
 use super::{
-    Known, LoadError, MAX_NAMES, a64_stubs, fixed_pointers, functions, hidden, name, pdb, pdb_types, u32_at, variables,
+    DebugId, Known, LoadError, MAX_NAMES, a64_stubs, fixed_pointers, functions, hidden, name, pdb, pdb_types, u32_at,
+    variables,
 };
 use crate::model::{Arch, Image, Segment};
 use crate::parallel::both;
@@ -21,6 +22,27 @@ const UNW_FLAG_CHAININFO: u8 = 4;
 pub(super) fn head(file: &[u8]) -> Result<(u64, Arch), LoadError> {
     let parsed = PeFile64::parse(file).map_err(|_| LoadError::Damaged("PE headers"))?;
     Ok((parsed.nt_headers().optional_header().image_base(), arch(&parsed)))
+}
+
+/// `None`: the file names no PDB, or not by a name that can be one of a file.
+pub(super) fn debug_id(file: &[u8]) -> Option<DebugId> {
+    let parsed = PeFile64::parse(file).ok()?;
+    let record = parsed.pdb_info().ok()??;
+    // Often with the folder of the machine that linked it.
+    let path = std::str::from_utf8(record.path()).ok()?;
+    let name = path.rsplit(['/', '\\']).next()?;
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+');
+    let is_name = name.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') && name.chars().all(plain);
+    is_name.then(|| DebugId { name: name.to_owned(), key: server_key(&record.guid(), record.age()) })
+}
+
+/// As symbol servers name the folder of one build: the GUID as people write it without its dashes, then the age.
+fn server_key(guid: &[u8; 16], age: u32) -> String {
+    let [a, b, c, d, e, f, g, h, rest @ ..] = *guid;
+    let start = [d, c, b, a, f, e, h, g];
+    let mut key: String = start.iter().chain(&rest).map(|byte| format!("{byte:02X}")).collect();
+    key.push_str(&format!("{age:X}"));
+    key
 }
 
 fn arch(parsed: &PeFile64) -> Arch {
@@ -359,6 +381,13 @@ mod tests {
         put(f, 0x4d0, &[0x01]);
         put(f, 0x4d4, &[0x21]);
         file
+    }
+
+    #[test]
+    fn the_folder_of_a_build_on_a_symbol_server() {
+        let guid = [0x08, 0x81, 0xa7, 0xaa, 0x26, 0x0e, 0x89, 0xd1, 0x6d, 0x5d, 0xac, 0x94, 0xf1, 0x72, 0x41, 0xd0];
+        assert_eq!(server_key(&guid, 1), "AAA781080E26D1896D5DAC94F17241D01");
+        assert_eq!(server_key(&guid, 0x1f), "AAA781080E26D1896D5DAC94F17241D01F");
     }
 
     #[test]

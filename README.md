@@ -2,7 +2,7 @@
 
 Compares the machine code of two builds and says what the source change did to it. It also shows one build and watches a run.
 
-It reads x86-64 and AArch64 PE, COFF objects and ELF, archives of objects (`.rlib`, `.lib`, `.a`), and WebAssembly modules. The `pdb` of a PE file is taken from beside it.
+It reads x86-64 and AArch64 PE, COFF objects and ELF, archives of objects (`.rlib`, `.lib`, `.a`), and WebAssembly modules. The `pdb` of a PE file is taken from beside it, or from the folders of `_NT_SYMBOL_PATH`.
 
 A compiler that gives rustc or LLVM names that say nothing can write the real ones beside the build, `app.names` for `app.exe`: a line for each symbol, with a space before the name to show. Lines that start with `#` are left out. Functions are then shown and found by those names.
 
@@ -129,6 +129,12 @@ asmway name app.exe --from old/app.exe
 ```
 
 What is not found again for sure is listed with the reason.
+
+The names inside a file of Windows, for all commands. This is the only command that uses the network. It asks the servers of `_NT_SYMBOL_PATH`, or Microsoft's without them, and prints where it keeps the PDB:
+
+```sh
+asmway symbols C:/Windows/System32/ntdll.dll
+```
 
 An index and a file for each function, with its outline and assembly, and `calls.txt` with every call, into a folder that is new or empty:
 

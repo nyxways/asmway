@@ -7,6 +7,8 @@ All notable changes to this project are written here. The format follows [Keep a
 ### Added
 
 - `profile` names the functions of other modules that take the time, such as `RtlAllocateHeap` in `ntdll.dll`, and `--callers` takes their names.
+- `symbols`, which gets the PDB of a file of Windows from Microsoft or from the servers of `_NT_SYMBOL_PATH`.
+- The PDB of a file is also found in the folders of `_NT_SYMBOL_PATH`.
 
 ### Changed
 

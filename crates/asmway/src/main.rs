@@ -7,6 +7,7 @@ mod files;
 mod note;
 mod read;
 mod refer;
+mod symbols;
 mod watch;
 
 use std::io::{self, Write as _};

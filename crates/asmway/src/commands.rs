@@ -1,7 +1,7 @@
 //! The commands, and the help that is made from the same table as the reading of their options.
 
 use crate::args::Args;
-use crate::{Answer, compile, note, read, refer, watch};
+use crate::{Answer, compile, note, read, refer, symbols, watch};
 
 pub(crate) struct Command {
     pub(crate) name: &'static str,
@@ -27,7 +27,7 @@ const ALL: (&str, &str) = ("--all", "all of them");
 const JSON: (&str, &str) = ("--json", "for programs");
 const CORES: (&str, &str) = ("--cores <list>", "only on these logical processors, such as 4-7,12");
 
-pub(crate) const COMMANDS: [Command; 13] = [
+pub(crate) const COMMANDS: [Command; 14] = [
     Command {
         name: "find",
         group: READ,
@@ -137,6 +137,16 @@ pub(crate) const COMMANDS: [Command; 13] = [
         more: None,
         example: "export app.exe app-asm",
         run: |args| read::export(args).map(Answer::from),
+    },
+    Command {
+        name: "symbols",
+        group: READ,
+        what: "get the names in a file of Windows from Microsoft",
+        forms: &["<file>"],
+        options: &[],
+        more: None,
+        example: "symbols C:/Windows/System32/ntdll.dll",
+        run: |args| symbols::symbols(args).map(Answer::from),
     },
     Command {
         name: "diff",
@@ -313,7 +323,8 @@ mod tests {
             assert!(!args.plain.is_empty(), "{}", command.example);
             assert_eq!(command.options.is_empty(), !command.forms.iter().any(|form| form.contains("[options]")));
             // The files are not there, and nothing else is wrong.
-            if command.name != "passes" {
+            // The one of `symbols` is there on Windows, and a test does not use the network.
+            if !matches!(command.name, "passes" | "symbols") {
                 let error = (command.run)(&args).err().unwrap();
                 assert!(error.contains("no such file"), "{}: {error}", command.name);
             }

@@ -54,6 +54,21 @@ fn name(bytes: &[u8], budget: &mut usize) -> Result<String, LoadError> {
     Ok(String::from_utf8_lossy(bytes).into_owned())
 }
 
+/// Which PDB belongs to a PE file, as symbol servers name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugId {
+    /// Of the file, without a folder. It has only letters and digits of ASCII and `._-+`.
+    pub name: String,
+    /// Of this one build.
+    pub key: String,
+}
+
+/// `None`: not a PE file, or one that names no PDB.
+#[must_use]
+pub fn debug_id(file: &[u8]) -> Option<DebugId> {
+    if kind(file) == Ok(Kind::Pe) { pe::debug_id(file) } else { None }
+}
+
 /// `debug` is the bytes of the PDB that belongs to a PE file.
 ///
 /// # Errors

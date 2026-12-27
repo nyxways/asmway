@@ -13,6 +13,7 @@ use asmway_core::renames::Renames;
 use asmway_core::types::Types;
 
 use crate::args::Args;
+use crate::symbols;
 
 pub(crate) struct Build {
     pub(crate) image: Image,
@@ -53,18 +54,28 @@ fn read_parts(path: &str, with_types: bool) -> Result<Option<(Build, Types)>, St
     if is_mach_o(&file) {
         return Err(format!("{shown}: a macOS file, which asmway does not read yet"));
     }
-    let debug_path = path.with_extension("pdb");
-    let mut debug = if debug_path == path { None } else { fs::read(&debug_path).ok() };
-    let Loaded { mut image, lines, types } = match parts(&file, debug.as_deref(), with_types) {
-        Err(LoadError::OtherBuild) => {
-            eprintln!("{}: is of another build, so names may be missing", debug_path.display());
-            debug = None;
-            parts(&file, None, with_types)
+    let beside = path.with_extension("pdb");
+    let debug = if beside == path { None } else { fs::read(&beside).ok() };
+    let loaded = debug.map(|debug| (parts(&file, Some(&debug), with_types), debug));
+    let (loaded, debug) = match loaded {
+        Some((loaded, debug)) if !matches!(loaded, Err(LoadError::OtherBuild)) => (loaded, Some(debug)),
+        other_build => {
+            let mut found = symbols::candidates(&file).into_iter().filter_map(|path| {
+                let debug = fs::read(path).ok()?;
+                Some((Ok(parts(&file, Some(&debug), with_types).ok()?), Some(debug)))
+            });
+            found.next().unwrap_or_else(|| {
+                if other_build.is_some() {
+                    eprintln!("{}: is of another build, so names may be missing", beside.display());
+                }
+                (parts(&file, None, with_types), None)
+            })
         }
+    };
+    let Loaded { mut image, lines, types } = match loaded {
         Err(LoadError::NoCode) => return Ok(None),
-        other => other,
-    }
-    .map_err(explain)?;
+        other => other.map_err(explain)?,
+    };
     // Without lines the rest is still true.
     let mut lines = lines.unwrap_or_else(|e| {
         eprintln!("{}, so source lines may be missing", explain(e));
@@ -89,8 +100,9 @@ fn read_parts(path: &str, with_types: bool) -> Result<Option<(Build, Types)>, St
 /// The functions of a file that the user did not name, for more detail: without them the rest is still true.
 pub(crate) fn functions_of(path: &Path) -> Option<Image> {
     let file = fs::read(path).ok()?;
-    let debug = fs::read(path.with_extension("pdb")).ok();
-    load(&file, debug.as_deref()).or_else(|_| load(&file, None)).ok()
+    let beside = std::iter::once_with(|| path.with_extension("pdb"));
+    let mut debug = beside.chain(std::iter::once_with(|| symbols::candidates(&file)).flatten());
+    debug.find_map(|path| load(&file, Some(&fs::read(path).ok()?)).ok()).or_else(|| load(&file, None).ok())
 }
 
 /// Why a file cannot be read, and what could be meant.
@@ -144,9 +156,12 @@ pub(crate) fn not_found<'a>(
     let functions: Vec<&Function> = images.into_iter().flat_map(|image| &image.functions).collect();
     let nameless = functions.iter().filter(|function| function.name.is_none()).count();
     if nameless * 2 > functions.len() {
-        return format!(
-            "{error}\nmost functions here have no name: build with debug information, and keep a .pdb beside its file"
-        );
+        let how = if symbols::is_of_windows(Path::new(path)) {
+            format!("asmway symbols {} gets them from Microsoft", quoted(path))
+        } else {
+            "build with debug information, and keep a .pdb beside its file".to_owned()
+        };
+        return format!("{error}\nmost functions here have no name: {how}");
     }
     format!("{error}\nasmway find {} \"*\" lists the names", quoted(path))
 }
