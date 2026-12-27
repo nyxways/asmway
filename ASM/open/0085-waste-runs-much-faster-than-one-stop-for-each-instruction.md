@@ -3,7 +3,6 @@ title: waste runs much faster than one stop for each instruction
 priority: 3
 kind: perf
 area: run
-parent: #ASM-76
 ---
 
 ## Why
