@@ -4,6 +4,8 @@ All notable changes to this project are written here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-27
+
 ### Added
 
 - `profile` names the functions of other modules that take the time, such as `RtlAllocateHeap` in `ntdll.dll`, and `--callers` takes their names.
