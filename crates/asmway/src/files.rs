@@ -294,6 +294,8 @@ mod tests {
     }
 
     #[test]
+    // WHY: asmway does not read the test program itself there.
+    #[cfg(not(target_os = "macos"))]
     fn names_beside_a_file() {
         let folder = std::env::temp_dir().join(format!("asmway-names-{}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
