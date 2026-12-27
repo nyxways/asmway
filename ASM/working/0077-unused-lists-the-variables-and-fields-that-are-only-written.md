@@ -4,6 +4,8 @@ priority: 2
 kind: feature
 area: read
 parent: #ASM-76
+owner: Ore U
+branch: feature/unused
 ---
 
 ## Why
