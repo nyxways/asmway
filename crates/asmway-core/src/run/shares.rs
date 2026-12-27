@@ -124,7 +124,7 @@ impl Profile {
     }
 
     /// The samples in the addresses from `start` up to `end`. `None` for another build.
-    fn within(&self, start: u64, end: u64) -> Option<u128> {
+    pub(crate) fn within(&self, start: u64, end: u64) -> Option<u128> {
         if !self.same_build {
             return None;
         }

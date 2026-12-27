@@ -78,6 +78,15 @@ pub fn sets_flags(image: &Image, function: &Function, insn: &Insn) -> bool {
     }
 }
 
+/// Whether what the instruction does depends on flags that one before it set.
+pub(crate) fn reads_flags(image: &Image, function: &Function, insn: &Insn) -> bool {
+    match image.arch {
+        Arch::X86_64 => x86::reads_flags(image, insn),
+        Arch::Aarch64 => a64::reads_flags(&a64::text(image, function, insn, &BTreeMap::new())),
+        Arch::Wasm => false,
+    }
+}
+
 /// The operation in the text of an instruction.
 #[must_use]
 pub fn mnemonic(arch: Arch, text: &str) -> &str {

@@ -26,6 +26,8 @@ pub struct Image {
     /// Where the loader or the linker puts an address: in data a whole one of 8 bytes, in code a part of an instruction.
     /// Sorted.
     pub pointers: Vec<u64>,
+    /// What other files can use: the exports of a program or a library, the global symbols of an object file. Sorted.
+    pub exported: Vec<u64>,
     /// What the user calls places of it.
     pub given: crate::given::Given,
     /// Made for Windows, where a call keeps other registers.

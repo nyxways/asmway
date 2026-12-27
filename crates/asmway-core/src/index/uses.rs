@@ -89,11 +89,30 @@ impl Found {
 /// Between them can be tables, whose bytes look like any instruction. So of what follows from one address, only calls and
 /// jumps to the start of a function count, and nothing where a byte is no instruction.
 fn unreached(image: &Image, function: &Function, reached: &[Insn]) -> Vec<Insn> {
-    let end = function.address.saturating_add(function.size);
+    let own = function.address..function.address.saturating_add(function.size);
     let is_start = |target: u64| {
         image.functions.binary_search_by_key(&target, |f| f.address).is_ok() || image.name_at(target).is_some()
     };
     let mut found: Vec<Insn> = Vec::new();
+    gaps(image, function, reached, |insns| {
+        let broken = insns.iter().any(|insn| insn.flow == Flow::Stop && insn.facts.class == Class::Other);
+        found.extend(insns.into_iter().filter(|insn| {
+            !broken
+                && match insn.flow {
+                    Flow::Call(target) | Flow::LastCall(target) => target.is_some_and(is_start),
+                    Flow::TailCall(Some(target)) | Flow::TailBranch(target) => {
+                        !own.contains(&target) && is_start(target)
+                    }
+                    _ => false,
+                }
+        }));
+    });
+    found
+}
+
+/// What the bytes between the reached instructions would be as instructions, those that follow from one address together.
+pub(super) fn gaps(image: &Image, function: &Function, reached: &[Insn], mut each: impl FnMut(Vec<Insn>)) {
+    let end = function.address.saturating_add(function.size);
     let mut next = function.address;
     let mut starts = 0;
     for stop in
@@ -112,20 +131,10 @@ fn unreached(image: &Image, function: &Function, reached: &[Insn]) -> Vec<Insn> 
                 next = next.saturating_add(insn.len.max(1).into());
             }
             next = next.max(part.address.saturating_add(1));
-            let broken = insns.iter().any(|insn| insn.flow == Flow::Stop && insn.facts.class == Class::Other);
-            let own = |target: u64| target >= function.address && target < end;
-            found.extend(insns.into_iter().filter(|insn| {
-                !broken
-                    && match insn.flow {
-                        Flow::Call(target) | Flow::LastCall(target) => target.is_some_and(is_start),
-                        Flow::TailCall(Some(target)) | Flow::TailBranch(target) => !own(target) && is_start(target),
-                        _ => false,
-                    }
-            }));
+            each(insns);
         }
         next = next.max(stop.1);
     }
-    found
 }
 
 /// The address in the data or the code that the instruction uses, where it is the same in every run.

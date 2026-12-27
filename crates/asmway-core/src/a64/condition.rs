@@ -162,6 +162,38 @@ pub fn sets_flags(image: &Image, function: &Function, insn: &Insn) -> bool {
     }
 }
 
+/// Whether an instruction with this text asks for flags.
+pub fn reads_flags(text: &str) -> bool {
+    let word = text.split_whitespace().next().unwrap_or_default();
+    word.starts_with("b.")
+        || word.starts_with("bc.")
+        || matches!(
+            word,
+            "csel"
+                | "cset"
+                | "csetm"
+                | "csinc"
+                | "csinv"
+                | "csneg"
+                | "cinc"
+                | "cinv"
+                | "cneg"
+                | "ccmp"
+                | "ccmn"
+                | "adc"
+                | "adcs"
+                | "sbc"
+                | "sbcs"
+                | "ngc"
+                | "ngcs"
+                | "fcsel"
+                | "fccmp"
+                | "fccmpe"
+                | "mrs"
+                | "cfinv"
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

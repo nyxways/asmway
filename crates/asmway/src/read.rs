@@ -5,7 +5,7 @@ use std::path::Path;
 use std::thread;
 
 use asmway_core::index::{self, Index, Source};
-use asmway_core::model::{Evidence, Image};
+use asmway_core::model::{Arch, Evidence, Image};
 use asmway_core::run::shares::{self, Profile};
 use asmway_core::show::Detail;
 use asmway_core::{
@@ -18,7 +18,7 @@ use crate::args::Args;
 use crate::files::{Build, function, open, open_with_types, quoted, unread, which, with_legend};
 use crate::watch::profile_of;
 
-/// Functions with findings that are shown without `--all`.
+/// How many of a kind are shown without `--all`.
 const SHOWN: usize = 20;
 
 pub(crate) fn diff(args: &Args) -> Result<Answer, String> {
@@ -83,6 +83,23 @@ fn decode(bytes: &[u8]) -> String {
     let Some(wide) = bytes.strip_prefix(&[0xff, 0xfe]) else { return String::from_utf8_lossy(bytes).into_owned() };
     let units = wide.as_chunks::<2>().0.iter().map(|&unit| u16::from_le_bytes(unit));
     char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
+}
+
+pub(crate) fn unused(args: &Args) -> Result<String, String> {
+    let [file] = args.plain.as_slice() else { return Err(args.needs("a file")) };
+    let (build, types) = open_with_types(file)?;
+    let image = &build.image;
+    if image.arch == Arch::Wasm {
+        return Err(format!("{file}: unused does not read WebAssembly"));
+    }
+    let profile = args.value("--profile").map(|path| profile_of(path, image)).transpose()?;
+    let index = Index::of_names(vec![Source { name: file, image, lines: &build.lines }]);
+    let found = index.unused(&types, profile.as_ref());
+    if args.has("--json") {
+        return Ok(index::unused_json(&found, profile.as_ref()));
+    }
+    let limit = (!args.has("--all")).then_some(SHOWN);
+    Ok(with_legend(index::unused(&found, profile.as_ref(), limit), [&build]))
 }
 
 pub(crate) fn show(args: &Args) -> Result<String, String> {

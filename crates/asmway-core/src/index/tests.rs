@@ -6,14 +6,14 @@ use crate::model::{Frame, Function, Ranges, Segment, Variable};
 use crate::types::{Global, Type, TypeKind, Types};
 
 const CODE: u64 = 0x40_1000;
-const DATA: u64 = 0x40_9000;
+pub(super) const DATA: u64 = 0x40_9000;
 /// Where the import table is.
 const SLOT: u64 = 0x40_9800;
 
-type Body<'a> = &'a dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>;
+pub(super) type Body<'a> = &'a dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>;
 
 /// Functions of 0x40 bytes each, one after the other, and 0x1000 bytes of data.
-fn image(functions: &[(&str, Body<'_>)]) -> Image {
+pub(super) fn image(functions: &[(&str, Body<'_>)]) -> Image {
     let mut code = Vec::new();
     let mut image = Image::default();
     for (at, (name, body)) in functions.iter().enumerate() {
@@ -40,7 +40,7 @@ fn call_slot(a: &mut CodeAssembler, at: u64) -> Result<(), IcedError> {
     a.db(&[0xff, 0x15, w, x, y, z])
 }
 
-fn function(at: u64) -> u64 {
+pub(super) fn function(at: u64) -> u64 {
     CODE + at * 0x40
 }
 

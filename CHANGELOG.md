@@ -4,6 +4,10 @@ All notable changes to this project are written here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+
+- `unused`, which lists the variables and fields that are only written, and the functions whose result no caller uses.
+
 ## [0.3.0] - 2026-12-27
 
 ### Added

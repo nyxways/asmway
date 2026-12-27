@@ -27,7 +27,7 @@ const ALL: (&str, &str) = ("--all", "all of them");
 const JSON: (&str, &str) = ("--json", "for programs");
 const CORES: (&str, &str) = ("--cores <list>", "only on these logical processors, such as 4-7,12");
 
-pub(crate) const COMMANDS: [Command; 14] = [
+pub(crate) const COMMANDS: [Command; 15] = [
     Command {
         name: "find",
         group: READ,
@@ -105,6 +105,20 @@ pub(crate) const COMMANDS: [Command; 14] = [
         more: None,
         example: "calls app.exe parse_header --up 3",
         run: |args| refer::calls(args).map(Answer::from),
+    },
+    Command {
+        name: "unused",
+        group: READ,
+        what: "variables and fields that are only written, and results that no caller uses",
+        forms: &["<file> [options]"],
+        options: &[
+            ("--profile <file>", "the results with the most time first, from a file of profile --save"),
+            ("--all", "all of them, also in libraries"),
+            JSON,
+        ],
+        more: None,
+        example: "unused app.exe",
+        run: |args| read::unused(args).map(Answer::from),
     },
     Command {
         name: "name",

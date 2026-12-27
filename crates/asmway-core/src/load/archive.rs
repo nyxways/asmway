@@ -45,6 +45,7 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
         all.thread_offsets.extend(image.thread_offsets);
         all.variables.extend(image.variables);
         all.pointers.extend(image.pointers);
+        all.exported.extend(image.exported);
     }
     Ok(all)
 }

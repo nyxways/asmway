@@ -1,6 +1,6 @@
 //! From the name of a field to the places in types that have it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::path::{MAX_DEPTH, Part, is_of_library};
 use super::{Field, Type, TypeId, TypeKind, Types};
@@ -15,6 +15,15 @@ pub struct Wanted {
     /// The type can be there several times.
     pub(crate) types: BTreeSet<TypeId>,
     pub(crate) path: Vec<String>,
+}
+
+/// From types to those that have them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Ways {
+    /// The types with a name, or with the name as an argument.
+    named: HashMap<String, Vec<TypeId>>,
+    /// The types that have a type in them or point to it.
+    users: HashMap<TypeId, Vec<TypeId>>,
 }
 
 /// The type and the fields in a text such as `app::Store.items.len`.
@@ -181,6 +190,59 @@ impl Types {
             Some(_) if !layer => false,
             _ => self.along(of, part, path, depth + 1),
         })
+    }
+
+    /// Each field of a `struct` that `size` bytes at `offset` in the type have a part of, also in the types inside of it:
+    /// the type that has the field, and the field.
+    pub(crate) fn touched(&self, of: TypeId, offset: u64, size: u64, found: &mut impl FnMut(TypeId, &Field)) {
+        self.touch(of, Part { offset, size }, 0, found);
+    }
+
+    fn touch(&self, id: TypeId, part: Part, depth: usize, found: &mut impl FnMut(TypeId, &Field)) {
+        let Some((at, one)) = self.plain(id).filter(|_| depth < MAX_DEPTH) else { return };
+        if let TypeKind::Fields { word: "struct", fields } = &one.kind {
+            self.parts(fields)
+                .filter(|&(field, size)| part.overlaps(field, size))
+                .for_each(|(field, _)| found(at, field));
+        }
+        for (_, of, part) in self.inner(at, part) {
+            self.touch(of, part, depth + 1, found);
+        }
+    }
+
+    /// The types through which code can get to those of this name: what has one as a part, points to it or names it as an
+    /// argument, and what leads to those.
+    pub(crate) fn leading_to(&self, name: &str) -> HashSet<TypeId> {
+        let ways = self.ways.get_or_init(|| self.ways());
+        let mut work = ways.named.get(name).cloned().unwrap_or_default();
+        let mut found = HashSet::new();
+        while let Some(at) = work.pop() {
+            if found.insert(at) {
+                work.extend(ways.users.get(&at).into_iter().flatten());
+            }
+        }
+        found
+    }
+
+    fn ways(&self) -> Ways {
+        let mut ways = Ways::default();
+        for (at, one) in self.list.iter().enumerate() {
+            let raw = one.name.raw();
+            let mut names: BTreeSet<&str> = BTreeSet::from([&*one.name]);
+            if raw.contains('<') {
+                names.extend(raw.split(['<', '>', ',', '&', '*', '(', ')', ' ']));
+            }
+            for name in names.into_iter().filter(|name| !name.is_empty()) {
+                ways.named.entry(name.to_owned()).or_default().push(at);
+            }
+            let mut add = |of: Option<TypeId>| of.into_iter().for_each(|of| ways.users.entry(of).or_default().push(at));
+            match &one.kind {
+                TypeKind::Alias(of) | TypeKind::Pointer(of) | TypeKind::Array { of, .. } => add(*of),
+                TypeKind::Fields { fields, .. } => fields.iter().for_each(|field| add(field.of)),
+                TypeKind::Plain | TypeKind::Values(_) => {}
+            }
+        }
+        ways
     }
 
     /// The fields that the part is in or has in it, each with its name, its type and the part of that one. The elements of

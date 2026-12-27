@@ -8,7 +8,7 @@ mod decode;
 mod facts;
 mod text;
 
-pub use condition::{condition, sets_flags};
+pub use condition::{condition, reads_flags, sets_flags};
 pub use decode::decode;
 pub(crate) use facts::register_number;
 pub(crate) use text::address_of;

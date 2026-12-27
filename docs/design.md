@@ -87,6 +87,15 @@ The two builds run in turn, one after the other, in 15 turns unless `--runs` say
 - Compared with `llvm-objdump` on asmway itself, the calls of the 100 most called functions were 25,125; 36 were missing, in functions that no table of the file names, and none was wrong.
 - In WebAssembly only calls are followed: an address there is a number like any other.
 
+## What is made and not used
+
+`unused` (`index/unused.rs`, `index/results.rs`) says of the whole build what nothing reads. It leaves a thing out where a read cannot be ruled out, so what it lists can be trusted more than what it does not list.
+
+- A variable: some instruction writes it, none reads it or takes its address, no data holds its address and no other file can use it. `inc [x]` is a write when neither its flags nor its old value go anywhere. A program that loads, adds and stores in three instructions reads it.
+- A field: some code that knows the type writes it, none reads it, and another field of the type is read. A function with a variable whose type leads to this one must not read that far behind a pointer of which nothing is known. A type that is handed to the system is read there, and that is not seen.
+- A result: an instruction works out what is in the return register at a return, for nothing else, and after no call of the function it is read. A caller that returns right after the call hands it on, and then its own callers count. The function must have a call and no use of its address. A build without optimization keeps results in the stack frame, where they are not told from arguments, so few are found there.
+- WebAssembly is not read.
+
 ## Names and notes of the user
 
 `name` writes them to `app.notes` beside `app.exe` (`given.rs`). `app.names` is another file: a compiler writes that one again with every build.

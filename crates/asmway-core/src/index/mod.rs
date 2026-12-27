@@ -4,6 +4,9 @@ mod calls;
 mod field;
 mod query;
 mod report;
+mod results;
+mod unused;
+mod unused_report;
 mod uses;
 
 use std::collections::HashMap;
@@ -16,6 +19,8 @@ pub use query::{Place, Sought, is_like};
 pub use report::{calls, definitions, definitions_json, path, path_chart, path_json, references, references_json};
 pub use report::{field_references, field_references_json};
 pub use report::{tree, tree_chart, tree_json};
+pub use unused::{Item, Unused};
+pub use unused_report::{unused, unused_json};
 
 use crate::model::{Image, Lines};
 use crate::{names, parallel};

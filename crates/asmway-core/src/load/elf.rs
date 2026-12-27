@@ -39,6 +39,8 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
         known(object.symbols(), SymbolKind::Data, &mut budget)?,
         known(object.dynamic_symbols(), SymbolKind::Data, &mut budget)?,
     ];
+    let mut exported: Vec<u64> = dynamic.iter().chain(&data[1]).map(|known| known.address).collect();
+    exported.sort_unstable();
     let mut lists = vec![symbols, dynamic];
     let mut names = BTreeMap::new();
     for known in lists.iter().flatten() {
@@ -80,7 +82,7 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
     pointers.sort_unstable();
     pointers.dedup();
     let base = object.relative_address_base();
-    let mut image = Image { arch, base, segments, functions, names, variables, pointers, ..Image::default() };
+    let mut image = Image { arch, base, segments, functions, names, variables, pointers, exported, ..Image::default() };
     super::hidden::add(&mut image, &[], false);
     Ok(image)
 }

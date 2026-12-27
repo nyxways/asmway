@@ -97,8 +97,7 @@ pub(crate) fn uses(
     each(image, function, cfg, types, |insn, used| {
         let mem = insn.facts.mem;
         let Some((of, offset, size)) = used.place else {
-            let behind = |mem: Mem| mem.base.is_some_and(|base| base != Reg::SP && base != Reg::BP);
-            unknown += usize::from(mem.is_some_and(behind));
+            unknown += usize::from(mem.is_some_and(is_behind));
             return;
         };
         if types.reaches(of, offset, size, wanted) {
@@ -112,6 +111,28 @@ pub(crate) fn uses(
         }
     });
     (found, unknown)
+}
+
+/// The part of a type that an instruction uses: the type, how far into it, and how many bytes.
+pub(crate) type PlaceUse = (Insn, TypeId, u64, u64);
+
+/// The parts of types that the instructions use, and how far behind a pointer to something that is not known the furthest
+/// read is.
+pub(crate) fn places(image: &Image, function: &Function, cfg: &Cfg, types: &Types) -> (Vec<PlaceUse>, Option<i64>) {
+    let (mut found, mut furthest) = (Vec::new(), None);
+    each(image, function, cfg, types, |insn, used| match used.place {
+        Some((of, offset, size)) => found.push((insn.clone(), of, offset, size)),
+        None => {
+            let read = insn.facts.mem.filter(|&mem| mem.read && is_behind(mem));
+            furthest = furthest.max(read.map(|mem| mem.disp));
+        }
+    });
+    (found, furthest)
+}
+
+/// Whether the memory is reached through a pointer, and is not in the stack frame.
+fn is_behind(mem: Mem) -> bool {
+    mem.base.is_some_and(|base| base != Reg::SP && base != Reg::BP)
 }
 
 /// What an instruction uses or makes the address of.

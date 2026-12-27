@@ -132,6 +132,7 @@ pub(super) fn load(file: &[u8], base: u64) -> Result<(Image, u64), LoadError> {
     let mut names = BTreeMap::new();
     let mut functions = Vec::new();
     let mut variables = Vec::new();
+    let mut exported = Vec::new();
     let mut slots = BTreeSet::new();
     let mut names_left = MAX_NAMES;
     for symbol in object.symbols() {
@@ -155,6 +156,9 @@ pub(super) fn load(file: &[u8], base: u64) -> Result<(Image, u64), LoadError> {
             // A section of an unlinked file is at 0, so this is the offset in it.
             let address = place.address.wrapping_add(symbol.address());
             let code = segments.get(place.segment).is_some_and(|segment| segment.executable);
+            if symbol.is_global() {
+                exported.push(address);
+            }
             if symbol.kind() == SymbolKind::Text && code {
                 if let Some(name) = &name {
                     names.entry(address).or_insert_with(|| name.clone());
@@ -271,9 +275,20 @@ pub(super) fn load(file: &[u8], base: u64) -> Result<(Image, u64), LoadError> {
     pointers.retain(|place| !slots.contains(place));
     pointers.sort_unstable();
     pointers.dedup();
+    exported.sort_unstable();
     let windows = object.format() == object::BinaryFormat::Coff;
-    let image =
-        Image { arch, segments, functions, names, thread_offsets, variables, pointers, windows, ..Image::default() };
+    let image = Image {
+        arch,
+        segments,
+        functions,
+        names,
+        thread_offsets,
+        variables,
+        pointers,
+        exported,
+        windows,
+        ..Image::default()
+    };
     Ok((image, after))
 }
 

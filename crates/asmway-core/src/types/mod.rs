@@ -31,6 +31,8 @@ pub struct Types {
     pub globals: BTreeMap<u64, Global>,
     /// Where the type with a name is in `list`. Made at the first question.
     pub(crate) by_name: OnceLock<HashMap<String, TypeId>>,
+    /// Made at the first question.
+    pub(crate) ways: OnceLock<reach::Ways>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -157,6 +159,7 @@ impl Types {
     /// Adds those of the next object of an archive.
     pub(crate) fn add(&mut self, more: Self) {
         self.by_name = OnceLock::new();
+        self.ways = OnceLock::new();
         let first = self.list.len();
         let moved = |of: &mut Option<TypeId>| *of = of.map(|of| of + first);
         self.list.extend(more.list.into_iter().map(|mut one| {

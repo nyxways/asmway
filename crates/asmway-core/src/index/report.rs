@@ -46,7 +46,7 @@ impl Index<'_> {
     }
 
     /// The function or variable with the offset in it, or the address.
-    fn place(&self, file: usize, address: u64) -> String {
+    pub(super) fn place(&self, file: usize, address: u64) -> String {
         match self.at(file, address) {
             Some((symbol, 0)) => self.name(symbol).to_owned(),
             Some((symbol, offset)) => format!("{}+0x{offset:x}", self.name(symbol)),
@@ -64,10 +64,14 @@ impl Index<'_> {
         if one.called_at.is_some() {
             return self.line(one.file, one.called_at);
         }
-        let lines = self.files.get(one.file)?.lines;
-        let known = lines.at(one.address).iter().filter_map(|frame| Some((frame.file?, frame.line)));
+        self.source_at(one.file, one.address)
+    }
+
+    pub(super) fn source_at(&self, file: usize, address: u64) -> Option<(String, u32)> {
+        let lines = self.files.get(file)?.lines;
+        let known = lines.at(address).iter().filter_map(|frame| Some((frame.file?, frame.line)));
         let own = |&(file, _): &(usize, u32)| lines.files.get(file).is_some_and(|file| is_users(&normal(file)));
-        self.line(one.file, known.clone().find(own).or_else(|| known.clone().next()))
+        self.line(file, known.clone().find(own).or_else(|| known.clone().next()))
     }
 
     /// The line where the code of a function starts.
@@ -118,12 +122,12 @@ impl Index<'_> {
     }
 }
 
-fn plural(count: usize, what: &str) -> String {
+pub(super) fn plural(count: usize, what: &str) -> String {
     if count == 1 { format!("1 {what}") } else { format!("{count} {what}s") }
 }
 
 /// Columns next to each other. The last one of a row is not filled up, and a wide cell moves only its own row.
-fn table(rows: &[Vec<String>]) -> String {
+pub(super) fn table(rows: &[Vec<String>]) -> String {
     const WIDEST: usize = 48;
     let mut widths: Vec<usize> = Vec::new();
     for row in rows {
@@ -141,11 +145,11 @@ fn table(rows: &[Vec<String>]) -> String {
     text
 }
 
-fn shown_line(line: Option<(String, u32)>) -> String {
+pub(super) fn shown_line(line: Option<(String, u32)>) -> String {
     line.map(|(file, line)| format!("{file}:{line}")).unwrap_or_default()
 }
 
-fn more(text: &mut String, count: usize) {
+pub(super) fn more(text: &mut String, count: usize) {
     if count > 0 {
         text.push_str(&format!("{count} more; --all shows them\n"));
     }
@@ -436,7 +440,7 @@ struct SymbolRow {
 }
 
 #[derive(Serialize)]
-struct SourceRow {
+pub(super) struct SourceRow {
     file: String,
     line: u32,
 }
@@ -480,12 +484,12 @@ struct Document<T> {
     content: T,
 }
 
-fn json(content: impl Serialize) -> String {
+pub(super) fn json(content: impl Serialize) -> String {
     // Texts and numbers only, which can always be written.
     serde_json::to_string_pretty(&Document { format: FORMAT, content }).unwrap_or_default() + "\n"
 }
 
-fn source_row(line: Option<(String, u32)>) -> Option<SourceRow> {
+pub(super) fn source_row(line: Option<(String, u32)>) -> Option<SourceRow> {
     line.map(|(file, line)| SourceRow { file, line })
 }
 

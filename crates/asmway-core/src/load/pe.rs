@@ -76,6 +76,8 @@ pub(super) fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError
     image.functions = functions(&image.segments, &lists);
 
     let [exports, ..] = lists;
+    image.exported = exports.iter().map(|known| known.address).collect();
+    image.exported.sort_unstable();
     let data = [exports.clone(), named_data];
     image.variables = variables(&image.segments, &data);
     image.pointers = match pointers(&parsed, file, base)? {

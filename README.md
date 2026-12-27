@@ -112,6 +112,23 @@ address  app::clear+0x7b  app.store.items    src/main.rs:40
 210 instructions may be more: the type of what they read or write is not known
 ```
 
+What the program makes and then does not use: variables and fields that are only written, and functions whose result every caller drops. Build with optimization and debug information:
+
+```sh
+asmway unused app.exe
+```
+
+```text
+variables that are only written: 1
+app::LAST_ERROR     8 bytes  3 writes  src/main.rs:12
+fields that are only written: 1
+app::Store.touched    4 writes  src/store.rs:40
+results that no caller uses: 1
+app::checksum       212 bytes  2 calls   src/hash.rs:7
+```
+
+Whatever may be a read counts as one, so not everything is found. `--profile <file>` puts the functions with the most time first, `--all` adds what libraries have.
+
 What you find out can stay with the build. Give a place a name, a note or both, and the other commands show it:
 
 ```sh

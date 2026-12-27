@@ -1,5 +1,9 @@
 //! What a conditional jump asks, in words.
 
+use iced_x86::{Decoder, DecoderOptions, RflagsBits};
+
+use crate::model::{Image, Insn};
+
 /// When the jump is taken and when it is not. Both are texts of instructions; `setter` set the flags.
 pub fn condition(jump: &str, setter: Option<&str>) -> (String, String) {
     in_words(mnemonic(jump), setter)
@@ -8,6 +12,14 @@ pub fn condition(jump: &str, setter: Option<&str>) -> (String, String) {
 /// Whether an instruction with this text sets flags that a jump can read.
 pub fn sets_flags(text: &str) -> bool {
     is_setter(mnemonic(text))
+}
+
+/// Whether the instruction asks for a flag that arithmetic sets.
+pub fn reads_flags(image: &Image, insn: &Insn) -> bool {
+    const ARITHMETIC: u32 =
+        RflagsBits::OF | RflagsBits::SF | RflagsBits::ZF | RflagsBits::AF | RflagsBits::CF | RflagsBits::PF;
+    let bytes = image.read(insn.address, usize::from(insn.len)).unwrap_or_default();
+    Decoder::with_ip(64, bytes, insn.address, DecoderOptions::NONE).decode().rflags_read() & ARITHMETIC != 0
 }
 
 /// The mnemonic of an instruction in Intel syntax, past a `lock` or other prefix.
