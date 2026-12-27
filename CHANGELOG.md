@@ -4,6 +4,11 @@ All notable changes to this project are written here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+
+- A `.names` file can say which build it is of, with a line `# file <hash>`. One of another build is left out.
+- The `.names` files of other modules are used in `profile`.
+
 ## [0.4.0] - 2026-12-27
 
 ### Added

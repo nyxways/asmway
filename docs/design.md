@@ -111,7 +111,7 @@ The two builds run in turn, one after the other, in 15 turns unless `--runs` say
 
 ## Names and notes of the user
 
-`name` writes them to `app.notes` beside `app.exe` (`given.rs`). `app.names` is another file: a compiler writes that one again with every build.
+`name` writes them to `app.notes` beside `app.exe` (`given.rs`). `app.names` is another file: a compiler writes that one again with every build. Its line `# file` has a hash of the whole file and not the id of the notes, as a compiler can work that out without reading its own output as a program.
 
 ```text
 app::parse_header  read_header  called once for each file

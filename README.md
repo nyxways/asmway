@@ -4,11 +4,14 @@ Compares the machine code of two builds and says what the source change did to i
 
 It reads x86-64 and AArch64 PE, COFF objects and ELF, archives of objects (`.rlib`, `.lib`, `.a`), and WebAssembly modules. The `pdb` of a PE file is taken from beside it, or from the folders of `_NT_SYMBOL_PATH`.
 
-A compiler that gives rustc or LLVM names that say nothing can write the real ones beside the build, `app.names` for `app.exe`: a line for each symbol, with a space before the name to show. Lines that start with `#` are left out. Functions are then shown and found by those names.
+A compiler that gives rustc or LLVM names that say nothing can write the real ones beside the build, `app.names` for `app.exe`: a line for each symbol, with a space before the name to show. Lines that start with `#` are left out. Functions are then shown and found by those names, also those of other modules in `profile`.
 
 ```text
+# file 5b1c0e77d2a94f36
 __way_fn_044b196fdb49d25c v::main
 ```
+
+The line `# file` is optional: the 64-bit FNV-1a hash of all bytes of `app.exe`, in hexadecimal. With it, asmway leaves out names that are of another build.
 
 Design: [`docs/design.md`](docs/design.md). How to get faster code with it: [`docs/reading.md`](docs/reading.md).
 

@@ -1,7 +1,7 @@
 //! The names that a compiler wrote beside a build for symbols that say nothing.
 //!
 //! A line of the file is a symbol, a space and the name to show, which can hold spaces. Lines that start with `#` are
-//! left out. way writes such a file, `app.names` beside `app.exe`; any language can.
+//! left out, but for `# file` and the hash of the build that the names are of. way writes such a file, `app.names` beside `app.exe`; any language can.
 
 use std::collections::HashMap;
 
@@ -9,7 +9,16 @@ use crate::model::{Image, Lines};
 use crate::names;
 
 #[derive(Debug, Clone, Default)]
-pub struct Renames(HashMap<String, String>);
+pub struct Renames {
+    names: HashMap<String, String>,
+    /// The hash of the build, as the file says it.
+    file: Option<String>,
+}
+
+/// FNV-1a of 64 bits, which any compiler can work out in a few lines.
+fn hash(file: &[u8]) -> u64 {
+    file.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
+}
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
@@ -24,14 +33,21 @@ impl Renames {
             (!symbol.is_empty() && symbol.chars().all(is_word) && !name.is_empty())
                 .then(|| (symbol.to_owned(), name.to_owned()))
         };
-        Self(text.lines().filter_map(line).collect())
+        let file = text.lines().find_map(|line| line.strip_prefix("# file ")).map(|hash| hash.trim().to_owned());
+        Self { names: text.lines().filter_map(line).collect(), file }
+    }
+
+    /// Whether they are of the build with these bytes, as far as they say.
+    #[must_use]
+    pub fn is_of(&self, file: &[u8]) -> bool {
+        self.file.as_ref().is_none_or(|own| u64::from_str_radix(own, 16) == Ok(hash(file)))
     }
 
     /// The name with each symbol in it replaced, also in generic arguments. The path before a symbol goes with it: the
     /// name to show has its own. `None` when there is none in it.
     #[must_use]
     pub fn name(&self, raw: &str) -> Option<String> {
-        if self.0.is_empty() {
+        if self.names.is_empty() {
             return None;
         }
         let shown = names::display(raw);
@@ -41,7 +57,7 @@ impl Renames {
         while !rest.is_empty() {
             let end = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
             let (word, after) = rest.split_at_checked(end)?;
-            if let Some(name) = self.0.get(word) {
+            if let Some(name) = self.names.get(word) {
                 found = true;
                 let path = out.trim_end_matches(|c| is_word(c) || c == ':').len();
                 out.truncate(path);
@@ -95,6 +111,16 @@ mod tests {
         assert_eq!(name("way_program::__way_fn_0000000000000000"), None);
         assert_eq!(name("nothing"), None);
         assert_eq!(Renames::default().name("v::main"), None);
+    }
+
+    #[test]
+    fn the_build_that_they_are_of() {
+        // The hash of "a", from the page of its authors.
+        let renames = Renames::parse("# file af63dc4c8601ec8c\nf app::f\n");
+        assert!(renames.is_of(b"a") && !renames.is_of(b"b"));
+        assert_eq!(renames.name("f").as_deref(), Some("app::f"));
+        assert!(Renames::parse(FILE).is_of(b"b"));
+        assert!(!Renames::parse("# file what").is_of(b"a"));
     }
 
     #[test]

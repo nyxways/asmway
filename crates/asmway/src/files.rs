@@ -81,8 +81,10 @@ fn read_parts(path: &str, with_types: bool) -> Result<Option<(Build, Types)>, St
         eprintln!("{}, so source lines may be missing", explain(e));
         Lines::default()
     });
-    let renames = fs::read(path.with_extension("names")).ok();
-    let renames = renames.map(|text| Renames::parse(&String::from_utf8_lossy(&text))).unwrap_or_default();
+    let renames = renames(path, &file).unwrap_or_else(|other| {
+        eprintln!("{}: is of another build, so names may be missing", other.display());
+        Renames::default()
+    });
     renames.apply(&mut image, &mut lines);
     let notes = notes_path(path);
     match fs::read_to_string(&notes) {
@@ -102,7 +104,20 @@ pub(crate) fn functions_of(path: &Path) -> Option<Image> {
     let file = fs::read(path).ok()?;
     let beside = std::iter::once_with(|| path.with_extension("pdb"));
     let mut debug = beside.chain(std::iter::once_with(|| symbols::candidates(&file)).flatten());
-    debug.find_map(|path| load(&file, Some(&fs::read(path).ok()?)).ok()).or_else(|| load(&file, None).ok())
+    let found = debug.find_map(|path| load(&file, Some(&fs::read(path).ok()?)).ok());
+    let mut image = found.or_else(|| load(&file, None).ok())?;
+    if let Ok(renames) = renames(path, &file) {
+        renames.apply(&mut image, &mut Lines::default());
+    }
+    Some(image)
+}
+
+/// From the file beside a build, if there is one. The error is that file, when it is of another build.
+fn renames(path: &Path, file: &[u8]) -> Result<Renames, PathBuf> {
+    let beside = path.with_extension("names");
+    let Ok(text) = fs::read(&beside) else { return Ok(Renames::default()) };
+    let renames = Renames::parse(&String::from_utf8_lossy(&text));
+    if renames.is_of(file) { Ok(renames) } else { Err(beside) }
 }
 
 /// Why a file cannot be read, and what could be meant.
@@ -276,6 +291,28 @@ mod tests {
         assert_eq!(error("prase", &named), "none, did you mean\n  app::parse");
         assert_eq!(error("zzz", &named), "none\nasmway find \"my app.exe\" \"*\" lists the names");
         assert!(error("zzz", &image(vec![function(None)])).contains("build with debug information"));
+    }
+
+    #[test]
+    fn names_beside_a_file() {
+        let folder = std::env::temp_dir().join(format!("asmway-names-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let copy = folder.join("module.exe");
+        let own = std::env::current_exe().unwrap();
+        fs::copy(&own, &copy).unwrap();
+        if cfg!(windows) {
+            fs::copy(own.with_extension("pdb"), copy.with_extension("pdb")).unwrap();
+        }
+        let has = |image: &Image| {
+            image.functions.iter().any(|one| one.name.as_ref().is_some_and(|name| name.starts_with("app::renamed")))
+        };
+        // Read once with names that are true for any build, and once with those of another one.
+        for (first, expected) in [("# made by a compiler", true), ("# file 0123456789abcdef", false)] {
+            fs::write(copy.with_extension("names"), format!("{first}\nnames_beside_a_file app::renamed\n")).unwrap();
+            assert_eq!(has(&functions_of(&copy).unwrap()), expected);
+            assert_eq!(has(&open(copy.to_str().unwrap()).unwrap().image), expected);
+        }
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
