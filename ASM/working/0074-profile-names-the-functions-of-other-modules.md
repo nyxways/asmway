@@ -3,6 +3,8 @@ title: profile names the functions of other modules
 priority: 2
 kind: feature
 area: run
+owner: Ore U
+branch: feature/functions-of-modules
 ---
 
 ## Why
