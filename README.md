@@ -11,7 +11,7 @@ A compiler that gives rustc or LLVM names that say nothing can write the real on
 __way_fn_044b196fdb49d25c v::main
 ```
 
-The line `# file` is optional: the 64-bit FNV-1a hash of all bytes of `app.exe`, in hexadecimal. With it, asmway leaves out names that are of another build.
+The line `# file` is optional: the 64-bit FNV-1a hash of all bytes of `app.exe`, in hexadecimal. With it, asmway leaves out names that are of another build. Files that share the names, such as `app` and `app.debug`, have a line each.
 
 Design: [`docs/design.md`](docs/design.md). How to get faster code with it: [`docs/reading.md`](docs/reading.md).
 
