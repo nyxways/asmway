@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "asmway"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "asmway-core",
  "asmway-watch",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "asmway-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "addr2line",
  "cpp_demangle",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "asmway-watch"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "windows-sys",
