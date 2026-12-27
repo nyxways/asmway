@@ -180,6 +180,17 @@ pub enum Flow {
     Stop,
 }
 
+impl Flow {
+    /// The function that it calls or goes on to, where that is known.
+    pub(crate) fn callee(&self) -> Option<u64> {
+        match *self {
+            Self::Call(target) | Self::LastCall(target) | Self::TailCall(target) => target,
+            Self::TailBranch(target) => Some(target),
+            _ => None,
+        }
+    }
+}
+
 /// What kind of work an instruction does, the same for its scalar and its vector form, so that a loop and its
 /// vectorized form can be recognized as one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

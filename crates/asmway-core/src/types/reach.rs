@@ -224,6 +224,21 @@ impl Types {
         found
     }
 
+    /// The types and what code can get to from them: their parts, and what those point to.
+    pub(crate) fn behind(&self, types: impl IntoIterator<Item = TypeId>) -> HashSet<TypeId> {
+        let mut work: Vec<TypeId> = types.into_iter().collect();
+        let mut found = HashSet::new();
+        while let Some(at) = work.pop() {
+            let Some(one) = self.list.get(at).filter(|_| found.insert(at)) else { continue };
+            match &one.kind {
+                TypeKind::Alias(of) | TypeKind::Pointer(of) | TypeKind::Array { of, .. } => work.extend(of),
+                TypeKind::Fields { fields, .. } => work.extend(fields.iter().filter_map(|field| field.of)),
+                TypeKind::Plain | TypeKind::Values(_) => {}
+            }
+        }
+        found
+    }
+
     fn ways(&self) -> Ways {
         let mut ways = Ways::default();
         for (at, one) in self.list.iter().enumerate() {

@@ -2,8 +2,8 @@
 
 use std::collections::BTreeSet;
 
-use crate::isa;
 use crate::model::{Arch, Cfg, Class, Facts, Flow, Function, Image, Insn, Reg};
+use crate::{isa, stack};
 
 /// What a caller does with a result, the most of all paths after the call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -32,34 +32,99 @@ pub(super) struct Results {
 enum Holder {
     General(Reg),
     Vector(u8),
+    Slot(Slot),
+}
+
+/// Bytes of the stack frame that no other code can get to, less the stack pointer at the entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Slot {
+    start: i64,
+    end: i64,
 }
 
 /// Where a result is, by kind: rax, xmm0, x0, v0.
 const RETURNED: ByKind<Holder> = [Holder::General(Reg(0)), Holder::Vector(0)];
 
-impl Holder {
-    fn is_read(self, facts: &Facts) -> bool {
-        match self {
-            Self::General(reg) => facts.reads.has(reg),
-            Self::Vector(number) => facts.vectors_read.has(number),
-        }
-    }
-
-    fn is_written(self, facts: &Facts) -> bool {
-        match self {
-            Self::General(reg) => facts.writes.has(reg),
-            Self::Vector(number) => facts.vectors_written.has(number),
-        }
-    }
-}
-
 pub(super) struct Walk<'a> {
-    pub image: &'a Image,
-    pub function: &'a Function,
-    pub cfg: &'a Cfg,
+    image: &'a Image,
+    function: &'a Function,
+    cfg: &'a Cfg,
+    /// For each instruction, what it uses of the stack frame.
+    slots: Vec<Option<Slot>>,
 }
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
+    pub(super) fn new(image: &'a Image, function: &'a Function, cfg: &'a Cfg) -> Self {
+        let open = stack::open(cfg);
+        let slot = |(insn, frame): (&Insn, [Option<i64>; 2])| {
+            let mem = insn.facts.mem.filter(|mem| mem.index.is_none())?;
+            let [sp, bp] = frame;
+            let base = match mem.base? {
+                Reg::SP => sp?,
+                Reg::BP => bp?,
+                _ => return None,
+            };
+            let start = base.checked_add(mem.disp)?;
+            let end = start.checked_add(mem.size.into())?;
+            (end <= open).then_some(Slot { start, end })
+        };
+        Self { image, function, cfg, slots: cfg.insns.iter().zip(stack::frames(cfg)).map(slot).collect() }
+    }
+
+    fn slot(&self, at: usize) -> Option<Slot> {
+        *self.slots.get(at)?
+    }
+
+    fn uses_slot(&self, at: usize, slot: Slot) -> bool {
+        self.slot(at).is_some_and(|own| own.start < slot.end && slot.start < own.end)
+    }
+
+    fn is_read(&self, holder: Holder, at: usize, facts: &Facts) -> bool {
+        match holder {
+            Holder::General(reg) => facts.reads.has(reg),
+            Holder::Vector(number) => facts.vectors_read.has(number),
+            Holder::Slot(slot) => facts.mem.is_some_and(|mem| mem.read) && self.uses_slot(at, slot),
+        }
+    }
+
+    fn is_written(&self, holder: Holder, at: usize, facts: &Facts) -> bool {
+        match holder {
+            Holder::General(reg) => facts.writes.has(reg),
+            Holder::Vector(number) => facts.vectors_written.has(number),
+            Holder::Slot(slot) => facts.mem.is_some_and(|mem| mem.write) && self.uses_slot(at, slot),
+        }
+    }
+
+    /// Where the instruction has the value from that it puts in the holder, when it does nothing else.
+    fn copied(&self, at: usize, insn: &Insn, holder: Holder) -> Option<Holder> {
+        let facts = &insn.facts;
+        if let Some(from) = copied(insn) {
+            return Some(Holder::General(from));
+        }
+        let mem = facts.mem.filter(|mem| facts.class == Class::Move && mem.read != mem.write)?;
+        let own = self.slot(at)?;
+        if mem.read {
+            // A conditional move can leave the old value.
+            return (!self.is_read(holder, at, facts)).then_some(Holder::Slot(own));
+        }
+        // Through the slot, whole.
+        if holder != Holder::Slot(own) {
+            return None;
+        }
+        let general = facts.reads.0 & !(1 << Reg::SP.0) & !mem.base.map_or(0, |base| 1 << base.0);
+        match (general.count_ones(), facts.vectors_read.0.count_ones()) {
+            (1, 0) => Some(Holder::General(Reg(u8::try_from(general.trailing_zeros()).ok()?))),
+            (0, 1) => Some(Holder::Vector(u8::try_from(facts.vectors_read.0.trailing_zeros()).ok()?)),
+            _ => None,
+        }
+    }
+
+    /// Whether another instruction than those reads the slot.
+    fn slot_is_read(&self, slot: Slot, but: &[usize]) -> bool {
+        let mut insns = self.cfg.insns.iter().enumerate().filter(|(at, _)| !but.contains(at));
+        insns.any(|(at, insn)| self.is_read(Holder::Slot(slot), at, &insn.facts))
+    }
+
     pub(super) fn results(&self) -> Results {
         let mut results = Results::default();
         for (at, insn) in self.cfg.insns.iter().enumerate() {
@@ -99,6 +164,7 @@ impl Walk<'_> {
     /// Whether a function that is called can take the value: calls do not say what they read.
     fn is_argument(&self, holder: Holder) -> bool {
         match holder {
+            Holder::Slot(_) => false,
             Holder::Vector(_) => true,
             Holder::General(Reg(0)) => self.image.arch != Arch::X86_64,
             Holder::General(Reg(1 | 2 | 6..=9)) => true,
@@ -109,15 +175,18 @@ impl Walk<'_> {
     fn fate(&self, call: usize, kind: usize) -> Fate {
         let mut fate = Fate::Dropped;
         let Some(&returned) = RETURNED.get(kind) else { return fate };
-        self.after(call, |_, insn| {
+        self.after(call, |at, insn| {
             let is_call =
                 matches!(insn.flow, Flow::Call(_) | Flow::LastCall(_) | Flow::TailCall(_) | Flow::TailBranch(_));
-            if returned.is_read(&insn.facts) || is_call && self.is_argument(returned) {
+            // Builds without optimization keep it in a slot, also when nothing reads that.
+            let kept = self.slot(at).filter(|_| insn.facts.class == Class::Move && !insn.facts.writes.has(Reg(0)));
+            let is_read = || kept.is_none_or(|slot| self.slot_is_read(slot, &[]));
+            if self.is_read(returned, at, &insn.facts) && is_read() || is_call && self.is_argument(returned) {
                 fate = Fate::Used;
             } else if insn.flow == Flow::Return {
                 fate = fate.max(Fate::Passed);
             }
-            fate != Fate::Used && !returned.is_written(&insn.facts)
+            fate != Fate::Used && !self.is_written(returned, at, &insn.facts)
         });
         // The second half of a result that is as long as two registers.
         let halves: &[Holder] = match (kind, self.image.arch) {
@@ -126,11 +195,11 @@ impl Walk<'_> {
             _ => &[Holder::Vector(1), Holder::Vector(2), Holder::Vector(3)],
         };
         for half in halves {
-            self.after(call, |_, insn| {
-                if half.is_read(&insn.facts) {
+            self.after(call, |at, insn| {
+                if self.is_read(*half, at, &insn.facts) {
                     fate = Fate::Used;
                 }
-                fate != Fate::Used && !half.is_written(&insn.facts)
+                fate != Fate::Used && !self.is_written(*half, at, &insn.facts)
             });
         }
         fate
@@ -150,9 +219,9 @@ impl Walk<'_> {
             let Some(b) = blocks.get(block).filter(|_| seen.insert((block, holder))) else { continue };
             for at in (b.first..b.end).rev() {
                 let Some(insn) = self.cfg.insns.get(at) else { continue };
-                if holder.is_written(&insn.facts) {
-                    if let Some(from) = copied(insn) {
-                        holder = Holder::General(from);
+                if self.is_written(holder, at, &insn.facts) {
+                    if let Some(from) = self.copied(at, insn, holder) {
+                        holder = from;
                         copies.push(at);
                         continue;
                     }
@@ -162,7 +231,7 @@ impl Walk<'_> {
                     continue 'paths;
                 }
                 // Left over from other work, or not only a result.
-                if copies.is_empty() && holder.is_read(&insn.facts) {
+                if copies.is_empty() && self.is_read(holder, at, &insn.facts) {
                     continue 'paths;
                 }
             }
@@ -179,7 +248,7 @@ impl Walk<'_> {
         let mut read = false;
         self.after(at, |at, insn| {
             let facts = &insn.facts;
-            let (reads, writes) = (holder.is_read(facts), holder.is_written(facts));
+            let (reads, writes) = (self.is_read(holder, at, facts), self.is_written(holder, at, facts));
             if copies.contains(&at) {
                 return true;
             }
@@ -190,7 +259,12 @@ impl Walk<'_> {
             read |= given || reads && !writes;
             !read && !writes
         });
+        let slots = copies.iter().filter_map(|&at| self.slot(at));
+        // A `seto` before the `jo` of the same check is left over.
+        let is_check = self.cfg.insns.get(at).is_some_and(|insn| isa::reads_flags(self.image, self.function, insn));
         read || self.flags_are_read(at)
+            || is_check && self.flags_go_on(at)
+            || slots.into_iter().any(|slot| self.slot_is_read(slot, copies))
     }
 
     /// Whether the instruction works something out, for one register. A constant costs nothing, and what comes out of the
@@ -213,9 +287,12 @@ impl Walk<'_> {
 
     pub(super) fn flags_are_read(&self, at: usize) -> bool {
         let sets = |insn: &Insn| isa::sets_flags(self.image, self.function, insn);
-        if !self.cfg.insns.get(at).is_some_and(sets) {
-            return false;
-        }
+        self.cfg.insns.get(at).is_some_and(sets) && self.flags_go_on(at)
+    }
+
+    /// Whether something after the instruction reads the flags that are there then.
+    fn flags_go_on(&self, at: usize) -> bool {
+        let sets = |insn: &Insn| isa::sets_flags(self.image, self.function, insn);
         let mut read = false;
         self.after(at, |_, insn| {
             read |= isa::reads_flags(self.image, self.function, insn);

@@ -15,6 +15,8 @@ use crate::{isa, stack};
 /// A longer path is named after its last type.
 const MAX_PATH: usize = 80;
 const REGS: usize = 64;
+/// Bytes from the stack pointer up that can have arguments of a call.
+const STACK_ARGUMENTS: i64 = 0x60;
 
 /// The names by the address of the instruction.
 pub type Fields = BTreeMap<u64, String>;
@@ -116,18 +118,28 @@ pub(crate) fn uses(
 /// The part of a type that an instruction uses: the type, how far into it, and how many bytes.
 pub(crate) type PlaceUse = (Insn, TypeId, u64, u64);
 
-/// The parts of types that the instructions use, and how far behind a pointer to something that is not known the furthest
-/// read is.
-pub(crate) fn places(image: &Image, function: &Function, cfg: &Cfg, types: &Types) -> (Vec<PlaceUse>, Option<i64>) {
-    let (mut found, mut furthest) = (Vec::new(), None);
-    each(image, function, cfg, types, |insn, used| match used.place {
-        Some((of, offset, size)) => found.push((insn.clone(), of, offset, size)),
-        None => {
+#[derive(Default)]
+pub(crate) struct Places {
+    pub uses: Vec<PlaceUse>,
+    /// How far behind a pointer to something that is not known the furthest read is.
+    pub furthest: Option<i64>,
+    /// The functions that get a pointer, where that is known, and the type that it points to.
+    pub given: Vec<(Option<u64>, TypeId)>,
+}
+
+/// The parts of types that the instructions use.
+pub(crate) fn places(image: &Image, function: &Function, cfg: &Cfg, types: &Types) -> Places {
+    let mut places = Places::default();
+    each(image, function, cfg, types, |insn, used| {
+        places.given.extend(used.given.into_iter().map(|of| (insn.flow.callee(), of)));
+        if let Some((of, offset, size)) = used.place {
+            places.uses.push((insn.clone(), of, offset, size));
+        } else {
             let read = insn.facts.mem.filter(|&mem| mem.read && is_behind(mem));
-            furthest = furthest.max(read.map(|mem| mem.disp));
+            places.furthest = places.furthest.max(read.map(|mem| mem.disp));
         }
     });
-    (found, furthest)
+    places
 }
 
 /// Whether the memory is reached through a pointer, and is not in the stack frame.
@@ -141,6 +153,8 @@ struct Used {
     name: Option<String>,
     /// A type, how far into it, and how many bytes.
     place: Option<(TypeId, u64, u64)>,
+    /// What the arguments of a call point to.
+    given: Vec<TypeId>,
 }
 
 fn each(image: &Image, function: &Function, cfg: &Cfg, types: &Types, mut found: impl FnMut(&Insn, Used)) {
@@ -254,6 +268,7 @@ impl Walk<'_> {
         }
         let facts = &insn.facts;
         let there = facts.mem.and_then(|mem| Some((self.memory(at, insn, mem, state)?, u64::from(mem.size))));
+        let given = self.given(at, insn, state);
         let mut named = there.as_ref().and_then(|(pointer, size)| self.named(pointer, *size));
         let mut place = there.and_then(|(pointer, size)| Some((pointer.of, self.element(&pointer)?.1, size)));
         let made = facts.sets.map(|sum| (sum.to, self.sum(at, insn, sum, state)));
@@ -306,7 +321,7 @@ impl Walk<'_> {
         {
             *slot = Some(place);
         }
-        Used { name: named.map(|named| named.name), place }
+        Used { name: named.map(|named| named.name), place, given }
     }
 
     /// Whether the instruction puts a whole pointer from memory into one register and does nothing else to it.
@@ -353,6 +368,24 @@ impl Walk<'_> {
         {
             *slot = Some(known);
         }
+    }
+
+    /// The types that a function gets pointers to. One that is left over in a
+    /// register counts too.
+    fn given(&self, at: usize, insn: &Insn, state: &State) -> Vec<TypeId> {
+        if !matches!(insn.flow, Flow::Call(_) | Flow::LastCall(_) | Flow::TailCall(_) | Flow::TailBranch(_)) {
+            return Vec::new();
+        }
+        let registers: &[u8] = match (self.image.arch, self.image.windows) {
+            (Arch::X86_64, true) => &[1, 2, 8, 9],
+            (Arch::X86_64, false) => &[7, 6, 2, 1, 8, 9],
+            _ => &[0, 1, 2, 3, 4, 5, 6, 7],
+        };
+        let held = registers.iter().filter_map(|&reg| self.held_by(at, Reg(reg), state));
+        // More arguments are on the stack.
+        let top = self.frame(at, Reg::SP).unwrap_or(i64::MAX);
+        let above = state.slots.range(top..top.saturating_add(STACK_ARGUMENTS)).map(|(_, place)| place.clone());
+        held.chain(above).filter_map(|place| Some(self.pointer(at, place)?.of)).collect()
     }
 
     fn held_by(&self, at: usize, reg: Reg, state: &State) -> Option<Place> {

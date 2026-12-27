@@ -3,11 +3,11 @@
 //! Whatever may be a read counts as one: an address that is taken, code that no path leads to, a name that other files can
 //! use.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::results::{Fate, Results, Walk};
 use super::uses::gaps;
-use super::{Index, Kind, UseKind, target};
+use super::{Index, Kind, Source, UseKind, target};
 use crate::model::{Arch, Flow, Function, Image, Insn};
 use crate::reasons::named_frames;
 use crate::run::shares::Profile;
@@ -68,6 +68,10 @@ struct Scan {
     furthest: Option<i64>,
     /// The types of its variables.
     locals: BTreeSet<TypeId>,
+    /// The functions that get a pointer, where that is known, and the type that it points to.
+    given: BTreeSet<(Option<u64>, TypeId)>,
+    /// It only goes on to a function of another file.
+    leaves: bool,
 }
 
 impl Index<'_> {
@@ -86,7 +90,7 @@ impl Index<'_> {
             .collect();
         Unused {
             variables: self.variables(image, &scans, &held),
-            fields: self.fields(types, &scans),
+            fields: self.fields(image, types, &scans),
             results: self.results(image, &scans, &held, profile),
             typed: !types.list.is_empty(),
         }
@@ -148,8 +152,9 @@ impl Index<'_> {
     }
 
     /// Only of types of which something is read by code that knows the type: of the others, nobody sees the reads. And only
-    /// where no function that can get to such a type reads that far behind a pointer to something that is not known.
-    fn fields(&self, types: &Types, scans: &[Scan]) -> Vec<Item> {
+    /// where no function that can get to such a type reads that far behind a pointer to something that is not known. What a
+    /// function outside of the file gets is read there.
+    fn fields(&self, image: &Image, types: &Types, scans: &[Scan]) -> Vec<Item> {
         // A type can be there several times.
         let mut all: HashMap<String, BTreeMap<&str, Field>> = HashMap::new();
         let mut names: HashMap<TypeId, String> = HashMap::new();
@@ -160,11 +165,14 @@ impl Index<'_> {
             field.read |= found.read;
             field.offset = found.offset;
         }
+        let given = scans.iter().flat_map(|scan| &scan.given).filter(|(to, _)| self.is_outside(image, scans, *to));
+        let given = types.behind(given.map(|&(_, of)| of));
+        let given: HashSet<String> = given.into_iter().map(|of| types.name(Some(of))).collect();
         let own = self.namespaces();
         let mut items = Vec::new();
         for (of, fields) in &all {
             let some = |read: bool| fields.values().any(|field| field.read == read);
-            if of.is_empty() || !some(true) || !some(false) {
+            if of.is_empty() || given.contains(of) || !some(true) || !some(false) {
                 continue;
             }
             let leading = types.leading_to(of);
@@ -187,6 +195,15 @@ impl Index<'_> {
         }
         items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
         items
+    }
+
+    /// Whether nothing says what the function does with a pointer: it is in another file, or without lines.
+    fn is_outside(&self, image: &Image, scans: &[Scan], function: Option<u64>) -> bool {
+        let Some(address) = function else { return true };
+        let at = image.functions.binary_search_by_key(&address, |function| function.address);
+        let leaves = at.ok().and_then(|at| scans.get(at)).is_none_or(|scan| scan.leaves);
+        let known = |file: &Source<'_>| file.lines.ranges.is_empty() || !named_frames(file.lines, address).is_empty();
+        leaves || !self.files.first().is_none_or(known)
     }
 
     /// The first names of the paths of the user's functions: the crates.
@@ -273,7 +290,7 @@ fn scan(image: &Image, function: &Function, types: &Types) -> Scan {
         return Scan::default();
     }
     let cfg = cfg::build(function.address, isa::decode(image, function));
-    let walk = Walk { image, function, cfg: &cfg };
+    let walk = Walk::new(image, function, &cfg);
     let mut scan = Scan { results: walk.results(), ..Scan::default() };
     let hands_on = |insn: &Insn| {
         let facts = &insn.facts;
@@ -296,15 +313,17 @@ fn scan(image: &Image, function: &Function, types: &Types) -> Scan {
     gaps(image, function, &cfg.insns, |insns| {
         for insn in &insns {
             scan.touches.extend(target(image, function, insn).map(|start| taken(insn, start)));
-            if let Some(to) = called(insn) {
+            if let Some(to) = insn.flow.callee() {
                 scan.unreached.push(to);
             }
         }
     });
-    let (places, furthest) = fields::places(image, function, &cfg, types);
-    scan.furthest = furthest;
+    let places = fields::places(image, function, &cfg, types);
+    scan.furthest = places.furthest;
+    scan.leaves = matches!(cfg.insns.as_slice(), [insn] if insn.flow == Flow::TailCall(None));
+    scan.given = places.given.into_iter().collect();
     scan.locals = types.locals.at(function.address).filter_map(|local| local.of).collect();
-    for (insn, of, offset, size) in places {
+    for (insn, of, offset, size) in places.uses {
         let kind = kind(&insn);
         types.touched(of, offset, size, &mut |of, known| {
             let field = scan.fields.entry((of, known.name.clone())).or_default();
@@ -321,14 +340,6 @@ fn scan(image: &Image, function: &Function, types: &Types) -> Scan {
 
 fn taken(insn: &Insn, start: u64) -> Touch {
     Touch { address: insn.address, start, end: start.saturating_add(1), kind: UseKind::Address }
-}
-
-fn called(insn: &Insn) -> Option<u64> {
-    match insn.flow {
-        Flow::Call(target) | Flow::LastCall(target) | Flow::TailCall(target) => target,
-        Flow::TailBranch(target) => Some(target),
-        _ => None,
-    }
 }
 
 /// Addresses that an instruction of x86-64 can have in it beside the one that it uses: a constant that it stores, and the
@@ -352,7 +363,7 @@ fn hidden_addresses(image: &Image, insn: &Insn) -> impl Iterator<Item = u64> {
 #[cfg(test)]
 mod tests {
     use iced_x86::IcedError;
-    use iced_x86::code_asm::{CodeAssembler, eax, ecx, qword_ptr, r8, rax, rbx, rcx, rdx, rsp, xmm0, xmm1};
+    use iced_x86::code_asm::{CodeAssembler, al, eax, ecx, qword_ptr, r8, rax, rbx, rcx, rdx, rsp, xmm0, xmm1};
 
     use super::*;
     use crate::index::tests::{Body, DATA, function, image};
@@ -427,6 +438,62 @@ mod tests {
     }
 
     #[test]
+    fn a_result_that_goes_through_the_stack() {
+        let sum: Body<'_> = &|a| {
+            a.sub(rsp, 0x18)?;
+            a.mov(rax, qword_ptr(rcx))?;
+            a.add(rax, qword_ptr(rdx))?;
+            a.mov(qword_ptr(rsp + 8), rax)?;
+            a.mov(rax, qword_ptr(rsp + 8))?;
+            a.add(rsp, 0x18)?;
+            a.ret()
+        };
+        let keeps = |reads: bool| {
+            let first = move |a: &mut CodeAssembler| {
+                a.sub(rsp, 0x18)?;
+                a.call(function(2))?;
+                a.mov(qword_ptr(rsp + 8), rax)?;
+                a.mov(eax, 1)?;
+                if reads {
+                    a.mov(rcx, qword_ptr(rsp + 8))?;
+                }
+                a.add(rsp, 0x18)?;
+                a.ret()
+            };
+            results(&first, sum)
+        };
+        // A variable that nothing reads.
+        assert_eq!(keeps(false), ["second"]);
+        assert_eq!(keeps(true), [""; 0]);
+        // What goes through is an argument, or is used for more.
+        let drops: Body<'_> = &|a| {
+            a.call(function(2))?;
+            a.mov(eax, 1)?;
+            a.ret()
+        };
+        let argument: Body<'_> = &|a| {
+            a.sub(rsp, 0x18)?;
+            a.mov(qword_ptr(rsp + 8), rcx)?;
+            a.mov(rax, qword_ptr(rsp + 8))?;
+            a.add(rsp, 0x18)?;
+            a.ret()
+        };
+        let more: Body<'_> = &|a| {
+            a.sub(rsp, 0x18)?;
+            a.mov(rax, qword_ptr(rcx))?;
+            a.add(rax, qword_ptr(rdx))?;
+            a.mov(qword_ptr(rsp + 8), rax)?;
+            a.mov(r8, qword_ptr(rsp + 8))?;
+            a.mov(rax, qword_ptr(rsp + 8))?;
+            a.add(rsp, 0x18)?;
+            a.ret()
+        };
+        assert_eq!(results(drops, sum), ["second"]);
+        assert_eq!(results(drops, argument), [""; 0]);
+        assert_eq!(results(drops, more), [""; 0]);
+    }
+
+    #[test]
     fn a_float_that_nobody_uses() {
         let product: Body<'_> = &|a| {
             a.mulsd(xmm0, xmm1)?;
@@ -464,6 +531,17 @@ mod tests {
             a.dec(rax)?;
             a.jne(top)?;
             a.ret()
+        });
+        // What is left of a check.
+        none(&|a| {
+            let mut end = a.create_label();
+            a.mov(rax, rcx)?;
+            a.mul(rdx)?;
+            a.seto(al)?;
+            a.jo(end)?;
+            a.ret()?;
+            a.set_label(&mut end)?;
+            a.ud2()
         });
         // One that was stored.
         none(&|a| {
@@ -573,7 +651,7 @@ mod tests {
         let spans = [Span { from: function(0), to: function(1), at, part: None }];
         types.locals.push(function(0), Local { name: "store", of: Some(2), parameter: true, spans: &spans });
         types.globals.insert(DATA, Global { of: Some(1), source: None });
-        let with = |body: Body<'_>| found(&image(&[("main", body)]), &types);
+        let with = |body: Body<'_>| found(&image(&[("main", body), ("next", &|a| a.ret())]), &types);
         let found = with(&|a| {
             a.add(qword_ptr(rcx + 8), 1)?;
             a.mov(qword_ptr(rcx + 16), rdx)?;
@@ -584,6 +662,16 @@ mod tests {
         assert_eq!(names(&found.fields), ["app::Store.hits"]);
         assert_eq!(unused(&found, None, Some(20)), "fields that are only written: 1\napp::Store.hits    1 write\n");
         assert!(unused_json(&found, None).contains("\"name\": \"app::Store.hits\""));
+        // A function outside of the file gets the store, or a part of it.
+        for outside in [DATA + 0x200, function(1)] {
+            let gives = with(&|a| {
+                a.add(qword_ptr(rcx + 8), 1)?;
+                a.mov(rax, qword_ptr(rcx + 16))?;
+                a.call(outside)?;
+                a.ret()
+            });
+            assert_eq!(names(&gives.fields), if outside == function(1) { vec!["app::Store.hits"] } else { vec![] });
+        }
         // It can be what a pointer of which nothing is known leads to.
         let reads = with(&|a| {
             a.add(qword_ptr(rcx + 8), 1)?;

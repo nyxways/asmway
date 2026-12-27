@@ -112,7 +112,7 @@ address  app::clear+0x7b  app.store.items    src/main.rs:40
 210 instructions may be more: the type of what they read or write is not known
 ```
 
-What the program makes and then does not use: variables and fields that are only written, and functions whose result every caller drops. Build with optimization and debug information:
+What the program makes and then does not use: variables and fields that are only written, and functions whose result every caller drops. Build with debug information:
 
 ```sh
 asmway unused app.exe
