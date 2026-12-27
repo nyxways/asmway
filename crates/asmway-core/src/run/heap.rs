@@ -1,6 +1,7 @@
 //! What became of the heap memory that one call filled: bytes that nothing read before they were freed or written again.
 
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use iced_x86::InstructionInfoFactory;
 
@@ -9,7 +10,7 @@ use crate::model::{Image, Lines};
 use crate::reasons::{is_users, located, named_frames, normal};
 use crate::run::cycles::grouped;
 use crate::run::profile::percent;
-use crate::x86::{LONGEST, Running};
+use crate::x86::{LONGEST, REGISTER_BYTES, Running, Span, VECTOR, VECTORS};
 
 const PAGE: u64 = 4096;
 /// How far behind a pointer that the system is given pointers to more memory are looked for.
@@ -17,45 +18,80 @@ const GIVEN: usize = 128;
 /// Arguments of a call of Windows that are on the stack.
 const ON_STACK: u64 = 8;
 
-/// A function that hands out or takes back heap memory.
+/// A function that hands out or takes back heap memory, with the numbers of its arguments from 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Allocator {
-    Malloc,
+    Alloc {
+        size: usize,
+    },
+    /// The size is the product of the first two.
     Calloc,
-    Realloc,
-    Free,
-    AlignedAlloc,
+    /// The first one says where the address of the block goes.
     PosixMemalign,
-    HeapAlloc,
-    HeapReAlloc,
-    HeapFree,
+    Realloc {
+        block: usize,
+        size: usize,
+    },
+    Free {
+        block: usize,
+    },
 }
 
 impl Allocator {
+    fn arguments(self) -> Vec<usize> {
+        match self {
+            Self::Alloc { size } => vec![size],
+            Self::Calloc => vec![0, 1],
+            Self::PosixMemalign => vec![0, 2],
+            Self::Realloc { block, size } => vec![block, size],
+            Self::Free { block } => vec![block],
+        }
+    }
+
+    /// The heap of the system, and mimalloc and jemalloc with the names that they have in a Rust program too.
     #[must_use]
     pub fn named(name: &str, windows: bool) -> Option<Self> {
-        Some(match (name, windows) {
-            ("RtlAllocateHeap", true) => Self::HeapAlloc,
-            ("RtlReAllocateHeap", true) => Self::HeapReAlloc,
-            ("RtlFreeHeap", true) => Self::HeapFree,
-            ("malloc", false) => Self::Malloc,
-            ("calloc", false) => Self::Calloc,
-            ("realloc", false) => Self::Realloc,
-            ("free", false) => Self::Free,
-            ("aligned_alloc" | "memalign", false) => Self::AlignedAlloc,
-            ("posix_memalign", false) => Self::PosixMemalign,
+        match name {
+            "RtlAllocateHeap" if windows => return Some(Self::Alloc { size: 2 }),
+            "RtlReAllocateHeap" if windows => return Some(Self::Realloc { block: 2, size: 3 }),
+            "RtlFreeHeap" if windows => return Some(Self::Free { block: 2 }),
+            _ => {}
+        }
+        if let Some(name) = name.strip_prefix("mi_") {
+            return Some(match name {
+                "malloc" | "zalloc" | "malloc_small" | "zalloc_small" | "malloc_aligned" | "zalloc_aligned" => {
+                    Self::Alloc { size: 0 }
+                }
+                "calloc" => Self::Calloc,
+                "realloc" | "realloc_aligned" | "rezalloc" | "rezalloc_aligned" => Self::Realloc { block: 0, size: 1 },
+                "free" | "free_size" | "free_aligned" | "free_size_aligned" => Self::Free { block: 0 },
+                _ => return None,
+            });
+        }
+        let jemalloc = ["_rjem_je_", "_rjem_", "je_"].iter().find_map(|start| name.strip_prefix(start));
+        Some(match jemalloc.or_else(|| (!windows).then_some(name))? {
+            "malloc" => Self::Alloc { size: 0 },
+            "mallocx" if jemalloc.is_some() => Self::Alloc { size: 0 },
+            "calloc" => Self::Calloc,
+            "realloc" => Self::Realloc { block: 0, size: 1 },
+            "rallocx" if jemalloc.is_some() => Self::Realloc { block: 0, size: 1 },
+            "free" => Self::Free { block: 0 },
+            "dallocx" | "sdallocx" if jemalloc.is_some() => Self::Free { block: 0 },
+            "aligned_alloc" | "memalign" => Self::Alloc { size: 1 },
+            "posix_memalign" => Self::PosixMemalign,
             _ => return None,
         })
     }
 }
 
-/// The thread before an instruction.
+/// A thread before an instruction.
 pub struct Moment<'a> {
+    pub thread: u32,
     /// In the memory of the program.
     pub address: u64,
     /// By the numbers of `Reg`.
     pub registers: [u64; 16],
-    /// The instruction of the last moment did not run yet.
+    /// The instruction of the last moment of the thread did not run yet.
     pub again: bool,
     /// Reads the memory of the program, and gives how many bytes it got.
     pub read: &'a dyn Fn(u64, &mut [u8]) -> usize,
@@ -81,21 +117,57 @@ pub enum Go {
     End,
 }
 
-/// What became of a byte. The number is that of the call that wrote it.
+/// Nothing is known of the byte.
+const EMPTY: u32 = 0;
+/// It is on the heap, and nothing read it since it was written.
+const UNREAD: u32 = 1;
+const READ: u32 = 2;
+/// From here on it is the number of a `Value`, and this more.
+const FIRST: u32 = 3;
+/// Bytes of the stack or of variables that the system may read behind an address.
+const BUFFER: u64 = 64 << 10;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Byte {
+    state: u32,
+    /// The number of the call that wrote it.
+    call: u32,
+}
+
+/// The value of a byte of the heap that was moved somewhere, or came from such a one. It is used when it or a copy is.
+struct Value {
+    /// As a state: the value that this is a copy of, or `EMPTY`.
+    from: u32,
+    record: usize,
+    /// It was moved on from where it is.
+    taken: bool,
+    used: bool,
+    /// It was freed or written again, and which of them.
+    gone: Option<Gone>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Byte {
-    Empty,
-    Unread(u32),
-    Read,
+enum Gone {
+    Freed,
+    Overwritten,
 }
 
 struct Block {
     size: u64,
+    /// Into the records.
+    record: usize,
+}
+
+/// What became of a block.
+struct Record {
     /// Into the places.
     place: usize,
     written: bool,
     read: bool,
+    freed: bool,
 }
+
+type Pages = HashMap<u64, Box<[Byte; PAGE as usize]>>;
 
 /// What a place in the source asked for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -109,6 +181,8 @@ pub struct Place {
     pub unread: u64,
     /// Bytes of those that were written again first.
     pub overwritten: u64,
+    /// Bytes of the unread ones that were moved somewhere, and nothing used the copy.
+    pub copied: u64,
     /// Blocks that were filled and freed, and nothing read a byte.
     pub untouched: u64,
 }
@@ -118,6 +192,27 @@ struct Asked {
     how: Allocator,
     arguments: [u64; 4],
     place: usize,
+    /// The record of the block that moves.
+    moves: Option<usize>,
+}
+
+struct Thread {
+    /// For each byte of the registers, the state of the value in it.
+    registers: Vec<u32>,
+    /// The calls that have not returned: rsp before each, its address, and its number.
+    calls: Vec<(u64, u64, u32)>,
+    asked: Option<Asked>,
+    /// What runs up to this address and rsp is not looked at.
+    skips: Option<(u64, u64)>,
+    rsp: u64,
+    lowest: u64,
+}
+
+impl Default for Thread {
+    fn default() -> Self {
+        let registers = vec![EMPTY; REGISTER_BYTES];
+        Self { registers, calls: Vec::new(), asked: None, skips: None, rsp: 0, lowest: u64::MAX }
+    }
 }
 
 /// Follows one call of a function, one instruction after the other.
@@ -130,15 +225,19 @@ pub struct Heap<'a> {
     allocators: HashMap<u64, Allocator>,
     limit: u64,
     steps: u64,
-    known: HashMap<u64, Option<Running>>,
+    known: HashMap<u64, Option<Rc<Running>>>,
     factory: InstructionInfoFactory,
-    /// The calls that have not returned: rsp before each, its address, and its number.
-    calls: Vec<(u64, u64, u32)>,
+    /// Every thread is followed, one instruction at a time.
+    all: bool,
+    threads: HashMap<u32, Thread>,
+    /// The one with the call.
+    main: Option<u32>,
     /// How many calls there were.
     count: u32,
-    asked: Option<Asked>,
     blocks: BTreeMap<u64, Block>,
-    pages: HashMap<u64, Box<[Byte; PAGE as usize]>>,
+    records: Vec<Record>,
+    values: Vec<Value>,
+    pages: Pages,
     places: Vec<Place>,
     /// By the address of the call in the image.
     numbers: HashMap<u64, usize>,
@@ -174,10 +273,13 @@ impl<'a> Heap<'a> {
             steps: 0,
             known: HashMap::new(),
             factory: InstructionInfoFactory::new(),
-            calls: Vec::new(),
+            all: false,
+            threads: HashMap::new(),
+            main: None,
             count: 0,
-            asked: None,
             blocks: BTreeMap::new(),
+            records: Vec::new(),
+            values: Vec::new(),
             pages: HashMap::new(),
             places: Vec::new(),
             numbers: HashMap::new(),
@@ -186,26 +288,74 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// Another thread of the program runs.
+    /// Every thread is given to `step`, and each goes on by one instruction.
+    #[must_use]
+    pub fn of_all_threads(self) -> Self {
+        Self { all: true, ..self }
+    }
+
+    /// Another thread of the program runs that is not given to `step`.
     pub fn not_alone(&mut self) {
         self.others = true;
     }
 
     pub fn step(&mut self, moment: &Moment<'_>) -> Go {
+        let mut thread = self.threads.remove(&moment.thread).unwrap_or_default();
+        self.main.get_or_insert(moment.thread);
+        let go = self.step_of(&mut thread, moment);
+        self.threads.insert(moment.thread, thread);
+        match go {
+            Go::To { .. } if self.all => Go::Step,
+            go => go,
+        }
+    }
+
+    fn step_of(&mut self, thread: &mut Thread, moment: &Moment<'_>) -> Go {
         let [rax, _, _, _, rsp, ..] = moment.registers;
-        while self.calls.pop_if(|&mut (before, ..)| before <= rsp).is_some() {}
-        if let Some(asked) = self.asked.take() {
+        if self.all {
+            if self.steps >= self.limit {
+                return Go::End;
+            }
+            self.steps += 1;
+            if thread.skips.is_some_and(|(address, least)| moment.address != address || rsp < least) {
+                return Go::Step;
+            }
+            thread.skips = None;
+        }
+        thread.rsp = rsp;
+        thread.lowest = thread.lowest.min(rsp);
+        while thread.calls.pop_if(|&mut (before, ..)| before <= rsp).is_some() {}
+        if let Some(asked) = thread.asked.take() {
             self.answered(&asked, rax, moment);
+            for register in self.overwritten_by_calls() {
+                thread.registers.get_mut(register).into_iter().for_each(|bytes| bytes.fill(EMPTY));
+            }
         }
         if let Some(&how) = self.allocators.get(&moment.address) {
-            let place = self.place();
-            self.asked = Some(Asked { how, arguments: self.arguments(&moment.registers), place });
-            return Go::To { address: moment.word(rsp), rsp: rsp.wrapping_add(8) };
+            let place = self.place(&thread.calls);
+            let arguments = self.arguments(&moment.registers);
+            // The addresses and sizes in the registers of the arguments.
+            let registers = if self.image.windows { [1, 2, 8, 9] } else { [7, 6, 2, 1] };
+            for register in how.arguments().iter().filter_map(|&number| registers.get(number)) {
+                self.use_register(thread, &(register * 8..register * 8 + 8));
+            }
+            let argument = |number: usize| arguments.get(number).copied().unwrap_or(0);
+            // Another thread can get the memory before this one is back.
+            if let Allocator::Free { block } = how {
+                self.freed(argument(block));
+            }
+            let moves =
+                if let Allocator::Realloc { block, .. } = how { self.blocks.get(&argument(block)) } else { None };
+            let moves = moves.map(|block| block.record);
+            thread.asked = Some(Asked { how, arguments, place, moves });
+            return skip(thread, moment.word(rsp), rsp.wrapping_add(8));
         }
-        if self.steps >= self.limit {
-            return Go::End;
+        if !self.all {
+            if self.steps >= self.limit {
+                return Go::End;
+            }
+            self.steps += 1;
         }
-        self.steps += 1;
         let known = self.known.entry(moment.address).or_insert_with(|| {
             let mut bytes = [0; LONGEST];
             let mut got = (moment.read)(moment.address, &mut bytes);
@@ -214,32 +364,70 @@ impl<'a> Heap<'a> {
                 let rest = usize::try_from(PAGE - moment.address % PAGE).unwrap_or(LONGEST).min(LONGEST);
                 got = bytes.get_mut(..rest).map_or(0, |bytes| (moment.read)(moment.address, bytes));
             }
-            Running::new(bytes.get(..got).unwrap_or_default(), moment.address, &mut self.factory)
+            Running::new(bytes.get(..got).unwrap_or_default(), moment.address, &mut self.factory).map(Rc::new)
         });
-        let Some(insn) = known else { return Go::Step };
-        let (is_call, enters_system, repeats, next) =
-            (insn.is_call(), insn.enters_system(), insn.repeats(), insn.next());
-        let ranges = if moment.again { Vec::new() } else { insn.ranges(&moment.registers) };
-        for range in ranges {
-            if range.around {
-                self.read_block(range.start);
-                continue;
-            }
-            if range.read {
-                self.read(range.start, range.size);
-            }
-            if range.write {
-                self.write(range.start, range.size, moment.address);
-            }
+        let Some(insn) = known.clone() else { return Go::Step };
+        if !moment.again {
+            self.run(thread, &insn, moment);
         }
-        if is_call {
+        if insn.is_call() {
             self.count = self.count.wrapping_add(1);
-            self.calls.push((rsp, moment.address, self.count));
+            thread.calls.push((rsp, moment.address, self.count));
         }
-        if enters_system {
-            self.given(moment);
+        if insn.enters_system() {
+            self.given(thread, moment);
         }
-        if repeats { Go::To { address: next, rsp } } else { Go::Step }
+        if insn.repeats() { skip(thread, insn.next(), rsp) } else { Go::Step }
+    }
+
+    /// What the instruction does with the values.
+    fn run(&mut self, thread: &mut Thread, insn: &Running, moment: &Moment<'_>) {
+        for register in &insn.uses {
+            self.use_register(thread, register);
+        }
+        let writer = Writer { address: moment.address, call: thread.calls.last().map_or(0, |&(.., number)| number) };
+        let ranges = insn.ranges(&moment.registers);
+        let Some(moved) = &insn.moved else {
+            for range in &ranges {
+                if range.around {
+                    self.use_block(range.start);
+                } else if range.read {
+                    self.use_bytes(range.start, range.size);
+                }
+            }
+            change(thread, &insn.changes);
+            for range in ranges.iter().filter(|range| range.write) {
+                self.write(range.start, range.size, writer);
+            }
+            return;
+        };
+        let read = ranges.iter().find(|range| range.read);
+        let write = ranges.iter().find(|range| range.write);
+        if let (None, None) = (&moved.from, &moved.to) {
+            let (Some(read), Some(write)) = (read, write) else { return };
+            let mut done = 0;
+            while done < read.size {
+                let part = (read.size - done).min(PAGE);
+                let values = self.take(read.start.wrapping_add(done), part);
+                self.put(write.start.wrapping_add(done), &values, writer);
+                done += part;
+            }
+            return;
+        }
+        let values = match &moved.from {
+            Some(register) => thread.registers.get(register.clone()).unwrap_or_default().to_vec(),
+            None => read.map(|range| self.take(range.start, range.size)).unwrap_or_default(),
+        };
+        change(thread, &insn.changes);
+        match (&moved.to, write) {
+            (Some(register), _) => {
+                let bytes = thread.registers.get_mut(register.clone()).into_iter().flatten();
+                bytes.zip(values).for_each(|(byte, value)| *byte = value);
+            }
+            (None, Some(range)) => self.put(range.start, &values, writer),
+            // Nobody knows where it goes.
+            (None, None) => values.into_iter().for_each(|value| self.use_value(value)),
+        }
     }
 
     fn arguments(&self, registers: &[u64; 16]) -> [u64; 4] {
@@ -247,19 +435,24 @@ impl<'a> Heap<'a> {
         if self.image.windows { [rcx, rdx, r8, r9] } else { [rdi, rsi, rdx, rcx] }
     }
 
+    /// The registers that a function need not keep.
+    fn overwritten_by_calls(&self) -> impl Iterator<Item = Span> + use<> {
+        let (general, vectors): (&[usize], usize) =
+            if self.image.windows { (&[0, 1, 2, 8, 9, 10, 11], 6) } else { (&[0, 1, 2, 6, 7, 8, 9, 10, 11], 32) };
+        let end = VECTORS + vectors * VECTOR;
+        general.iter().map(|register| register * 8..register * 8 + 8).chain(std::iter::once(VECTORS..end))
+    }
+
     fn answered(&mut self, asked: &Asked, result: u64, moment: &Moment<'_>) {
-        let [first, second, third, fourth] = asked.arguments;
+        let argument = |number: usize| asked.arguments.get(number).copied().unwrap_or(0);
         match asked.how {
-            Allocator::Malloc => self.allocated(result, first, asked.place),
-            Allocator::Calloc => self.allocated(result, first.saturating_mul(second), asked.place),
-            Allocator::AlignedAlloc => self.allocated(result, second, asked.place),
-            Allocator::PosixMemalign if result == 0 => self.allocated(moment.word(first), third, asked.place),
-            Allocator::PosixMemalign => {}
-            Allocator::HeapAlloc => self.allocated(result, third, asked.place),
-            Allocator::Free => self.freed(first),
-            Allocator::HeapFree => self.freed(third),
-            Allocator::Realloc => self.moved(first, result, second, asked.place),
-            Allocator::HeapReAlloc => self.moved(third, result, fourth, asked.place),
+            Allocator::Alloc { size } => self.allocated(result, argument(size), asked.place),
+            Allocator::Calloc => self.allocated(result, argument(0).saturating_mul(argument(1)), asked.place),
+            Allocator::PosixMemalign if result == 0 => {
+                self.allocated(moment.word(argument(0)), argument(2), asked.place);
+            }
+            Allocator::PosixMemalign | Allocator::Free { .. } => {}
+            Allocator::Realloc { block, size } => self.moved(argument(block), result, argument(size), asked),
         }
     }
 
@@ -269,7 +462,9 @@ impl<'a> Heap<'a> {
         }
         // One that was freed unseen, by another thread.
         self.forget(start, size);
-        self.blocks.insert(start, Block { size, place, written: false, read: false });
+        self.clear(start, size);
+        self.blocks.insert(start, Block { size, record: self.records.len() });
+        self.records.push(Record { place, written: false, read: false, freed: false });
         if let Some(place) = self.places.get_mut(place) {
             place.blocks += 1;
         }
@@ -277,18 +472,16 @@ impl<'a> Heap<'a> {
 
     fn freed(&mut self, start: u64) {
         let Some(block) = self.blocks.remove(&start) else { return };
-        let unread = self.unread(start, block.size);
-        if let Some(place) = self.places.get_mut(block.place) {
-            place.unread += unread;
-            place.untouched += u64::from(block.written && !block.read);
+        self.lose(start, block.size, block.record);
+        if let Some(record) = self.records.get_mut(block.record) {
+            record.freed = true;
         }
-        self.clear(start, block.size);
     }
 
     /// The bytes go along, which is no use of them. Those past the new end are gone.
-    fn moved(&mut self, from: u64, to: u64, size: u64, place: usize) {
+    fn moved(&mut self, from: u64, to: u64, size: u64, asked: &Asked) {
         if from == 0 {
-            return self.allocated(to, size, place);
+            return self.allocated(to, size, asked.place);
         }
         // Without a result the block stays, unless its new size is nothing.
         if to == 0 {
@@ -297,19 +490,16 @@ impl<'a> Heap<'a> {
             }
             return;
         }
-        let Some(block) = self.blocks.remove(&from) else { return };
+        // Another thread can have got its memory.
+        let Some(block) = self.blocks.remove(&from).filter(|block| Some(block.record) == asked.moves) else { return };
         let stays = block.size.min(size);
-        let lost = self.unread(from.saturating_add(stays), block.size - stays);
-        if let Some(place) = self.places.get_mut(block.place) {
-            place.unread += lost;
-        }
+        self.lose(from.saturating_add(stays), block.size - stays, block.record);
         let bytes: Vec<Byte> = (0..stays).map(|at| self.byte(from.wrapping_add(at))).collect();
         self.clear(from, block.size);
         self.forget(to, size);
+        self.clear(to, size);
         for (at, byte) in (0_u64..).zip(bytes) {
-            if byte != Byte::Empty {
-                self.set(to.wrapping_add(at), byte);
-            }
+            self.set(to.wrapping_add(at), byte);
         }
         self.blocks.insert(to, Block { size, ..block });
     }
@@ -329,58 +519,160 @@ impl<'a> Heap<'a> {
         self.blocks.range(..=address).next_back().map(|(&start, block)| (start, block.size))
     }
 
-    /// The part of the bytes that is in one block, and the start of that.
-    fn within(&self, start: u64, size: u64) -> Option<(u64, u64, u64)> {
-        let (block, length) = self.block(start)?;
-        let end = start.saturating_add(size).min(block.saturating_add(length));
-        (start < end).then_some((block, start, end))
+    /// The part of the bytes that is in one block, and the record of that.
+    fn within(&self, start: u64, size: u64) -> Option<(usize, u64, u64)> {
+        let (&at, block) = self.blocks.range(..=start).next_back()?;
+        let end = start.saturating_add(size).min(at.saturating_add(block.size));
+        (start < end).then_some((block.record, start, end))
     }
 
-    fn read(&mut self, start: u64, size: u64) {
-        let Some((block, start, end)) = self.within(start, size) else { return };
-        if let Some(block) = self.blocks.get_mut(&block) {
-            block.read = true;
+    fn use_register(&mut self, thread: &Thread, register: &Span) {
+        for &value in thread.registers.get(register.clone()).unwrap_or_default() {
+            self.use_value(value);
         }
-        for at in start..end {
-            if matches!(self.byte(at), Byte::Unread(_)) {
-                self.set(at, Byte::Read);
+    }
+
+    /// The value and those that it is a copy of.
+    fn use_value(&mut self, mut state: u32) {
+        while let Some(value) = value_of(&mut self.values, state).filter(|value| !value.used) {
+            value.used = true;
+            state = value.from;
+            if let Some(record) = self.records.get_mut(value.record) {
+                record.read = true;
             }
         }
     }
 
-    fn read_block(&mut self, address: u64) -> bool {
+    fn use_bytes(&mut self, start: u64, size: u64) {
+        let mut values = Vec::new();
+        let mut read = false;
+        each(&mut self.pages, start, size, |byte| match byte.state {
+            UNREAD => {
+                byte.state = READ;
+                read = true;
+            }
+            state if state >= FIRST => values.push(state),
+            _ => {}
+        });
+        values.into_iter().for_each(|value| self.use_value(value));
+        let record = self.within(start, size).filter(|_| read).and_then(|(record, ..)| self.records.get_mut(record));
+        record.into_iter().for_each(|record| record.read = true);
+    }
+
+    fn use_block(&mut self, address: u64) -> bool {
         let found = self.block(address).filter(|&(start, size)| address < start.saturating_add(size));
-        found.into_iter().for_each(|(start, size)| self.read(start, size));
+        found.into_iter().for_each(|(start, size)| self.use_bytes(start, size));
         found.is_some()
     }
 
-    fn write(&mut self, start: u64, size: u64, by: u64) {
-        let Some((block, start, end)) = self.within(start, size) else { return };
-        // The `memset` of a library writes the ends of a block twice, as that is faster.
-        let library = self.names.at(0, by.wrapping_add(self.shift)).is_none();
-        let call = self.calls.last().map_or(0, |&(.., number)| number);
-        let (mut again, mut same) = (0, 0);
-        for at in start..end {
-            if let Byte::Unread(before) = self.byte(at) {
-                if library && before == call {
-                    same += 1;
-                } else {
-                    again += 1;
+    /// The states of the values there, to put them somewhere else.
+    fn take(&mut self, start: u64, size: u64) -> Vec<u32> {
+        let record = self.within(start, size).map(|(record, ..)| record);
+        let one = |at: u64| {
+            let address = start.wrapping_add(at);
+            let byte = self.byte(address);
+            let state = match (byte.state, record) {
+                (UNREAD, Some(record)) => {
+                    let state = self.value(EMPTY, record);
+                    self.set(address, Byte { state, ..byte });
+                    state
                 }
-            }
-            self.set(at, Byte::Unread(call));
-        }
-        let Some(block) = self.blocks.get_mut(&block) else { return };
-        block.written = true;
-        if let Some(place) = self.places.get_mut(block.place) {
-            place.written += end - start - same;
-            place.overwritten += again;
-            place.unread += again;
+                (state, _) => state,
+            };
+            let value = value_of(&mut self.values, state).filter(|value| !value.used);
+            value.map_or(EMPTY, |value| {
+                value.taken = true;
+                state
+            })
+        };
+        (0..size).map(one).collect()
+    }
+
+    /// Makes one, and gives its state.
+    fn value(&mut self, from: u32, record: usize) -> u32 {
+        let state = u32::try_from(self.values.len()).ok().and_then(|number| number.checked_add(FIRST));
+        self.values.push(Value { from, record, taken: false, used: false, gone: None });
+        state.unwrap_or(READ)
+    }
+
+    /// New values, which come from no place that is known.
+    fn write(&mut self, start: u64, size: u64, by: Writer) {
+        if let Some((record, start, end)) = self.within(start, size) {
+            self.fill(record, start, end, &[], by);
+        } else {
+            self.clear(start, size);
         }
     }
 
+    fn put(&mut self, start: u64, values: &[u32], by: Writer) {
+        if let Some((record, start, end)) = self.within(start, values.len() as u64) {
+            return self.fill(record, start, end, values, by);
+        }
+        for (at, &state) in (0_u64..).zip(values) {
+            self.set(start.wrapping_add(at), Byte { state, call: 0 });
+        }
+    }
+
+    /// Bytes of a block, with nothing known of those that have no value.
+    fn fill(&mut self, record: usize, start: u64, end: u64, values: &[u32], by: Writer) {
+        // The `memset` of a library writes the ends of a block twice, as that is faster.
+        let library = self.names.at(0, by.address.wrapping_add(self.shift)).is_none();
+        let mut same = 0;
+        let values = values.iter().copied().chain(std::iter::repeat(EMPTY));
+        for (at, from) in (start..end).zip(values) {
+            let old = self.byte(at);
+            let mut copied_twice = false;
+            let is_unused = old.state == UNREAD
+                || value_of(&mut self.values, old.state).is_some_and(|old| {
+                    // The same copy again, as where the two ends of a copy meet.
+                    copied_twice = from != EMPTY && old.from == from;
+                    !old.used
+                });
+            if is_unused && old.call == by.call && (library || copied_twice) {
+                same += 1;
+            } else {
+                self.is_gone(old.state, record, Gone::Overwritten);
+            }
+            let state = if from == EMPTY { UNREAD } else { self.value(from, record) };
+            self.set(at, Byte { state, call: by.call });
+        }
+        let Some(record) = self.records.get_mut(record) else { return };
+        record.written = true;
+        if let Some(place) = self.places.get_mut(record.place) {
+            place.written += end - start - same;
+        }
+    }
+
+    /// The byte of a block does not have its value any more.
+    fn is_gone(&mut self, state: u32, record: usize, how: Gone) {
+        if let Some(value) = value_of(&mut self.values, state) {
+            // A copy can still be used.
+            value.gone = Some(how);
+        } else if state == UNREAD
+            && let Some(place) = self.records.get(record).and_then(|record| self.places.get_mut(record.place))
+        {
+            place.unread += 1;
+            place.overwritten += u64::from(how == Gone::Overwritten);
+        }
+    }
+
+    /// The bytes of a block are not there any more.
+    fn lose(&mut self, start: u64, size: u64, record: usize) {
+        let mut states = Vec::new();
+        each(&mut self.pages, start, size, |byte| {
+            if byte.state == UNREAD || byte.state >= FIRST {
+                states.push(byte.state);
+            }
+            *byte = Byte::default();
+        });
+        states.into_iter().for_each(|state| self.is_gone(state, record, Gone::Freed));
+    }
+
     /// The system may read all that it is given, and what that points to.
-    fn given(&mut self, moment: &Moment<'_>) {
+    fn given(&mut self, thread: &mut Thread, moment: &Moment<'_>) {
+        self.use_register(thread, &(0..VECTORS));
+        // Its result, in rax.
+        thread.registers.iter_mut().take(8).for_each(|byte| *byte = EMPTY);
         let [_, _, rdx, _, rsp, _, rsi, rdi, r8, r9, r10, ..] = moment.registers;
         let mut given = vec![rdx, r8, r9, r10];
         if self.image.windows {
@@ -389,56 +681,45 @@ impl<'a> Heap<'a> {
             given.extend([rdi, rsi]);
         }
         for address in given {
-            self.read_block(address);
+            self.use_all_behind(address);
             let mut bytes = [0; GIVEN];
             let got = (moment.read)(address, &mut bytes);
             for word in bytes.get(..got).unwrap_or_default().as_chunks::<8>().0 {
-                self.read_block(u64::from_le_bytes(*word));
+                self.use_all_behind(u64::from_le_bytes(*word));
             }
+        }
+    }
+
+    fn use_all_behind(&mut self, address: u64) {
+        if !self.use_block(address) {
+            self.use_bytes(address, BUFFER);
         }
     }
 
     fn byte(&self, address: u64) -> Byte {
         let page = self.pages.get(&(address / PAGE));
         let offset = usize::try_from(address % PAGE).unwrap_or(0);
-        page.and_then(|page| page.get(offset)).copied().unwrap_or(Byte::Empty)
+        page.and_then(|page| page.get(offset)).copied().unwrap_or_default()
     }
 
     fn set(&mut self, address: u64, byte: Byte) {
-        let page = self.pages.entry(address / PAGE).or_insert_with(|| Box::new([Byte::Empty; PAGE as usize]));
+        let number = address / PAGE;
+        if byte.state == EMPTY && !self.pages.contains_key(&number) {
+            return;
+        }
+        let page = self.pages.entry(number).or_insert_with(|| Box::new([Byte::default(); PAGE as usize]));
         if let Some(slot) = page.get_mut(usize::try_from(address % PAGE).unwrap_or(0)) {
             *slot = byte;
         }
     }
 
-    /// Goes through the pages that something was written to: a block can be much larger than its use.
-    fn each(&mut self, start: u64, size: u64, mut each: impl FnMut(&mut Byte)) {
-        let end = start.saturating_add(size);
-        let mut at = start;
-        while at < end {
-            let next = (at / PAGE + 1).saturating_mul(PAGE).min(end);
-            if let Some(page) = self.pages.get_mut(&(at / PAGE)) {
-                let first = usize::try_from(at % PAGE).unwrap_or(0);
-                let count = usize::try_from(next - at).unwrap_or(0);
-                page.iter_mut().skip(first).take(count).for_each(&mut each);
-            }
-            at = next;
-        }
-    }
-
-    fn unread(&mut self, start: u64, size: u64) -> u64 {
-        let mut count = 0;
-        self.each(start, size, |byte| count += u64::from(matches!(byte, Byte::Unread(_))));
-        count
-    }
-
     fn clear(&mut self, start: u64, size: u64) {
-        self.each(start, size, |byte| *byte = Byte::Empty);
+        each(&mut self.pages, start, size, |byte| *byte = Byte::default());
     }
 
     /// The innermost line of the user's code among the open calls, or else the innermost function of the program.
-    fn place(&mut self) -> usize {
-        let own: Vec<u64> = self.calls.iter().rev().map(|&(_, call, _)| call.wrapping_add(self.shift)).collect();
+    fn place(&mut self, calls: &[(u64, u64, u32)]) -> usize {
+        let own: Vec<u64> = calls.iter().rev().map(|&(_, call, _)| call.wrapping_add(self.shift)).collect();
         let is_own = |address: &&u64| self.names.at(0, **address).is_some();
         let users = |address: &&u64| {
             named_frames(self.lines, **address).iter().any(|(source, _)| is_users(&normal(&source.file)))
@@ -456,6 +737,29 @@ impl<'a> Heap<'a> {
         number
     }
 
+    /// The code after the call can use the values that are there at its end, but for those on the stack below.
+    fn use_what_stays(&mut self) {
+        let threads = std::mem::take(&mut self.threads);
+        let done = self.steps < self.limit;
+        for (number, thread) in &threads {
+            if done && Some(*number) == self.main {
+                // rax, rdx, ymm0 and xmm1 can have a result.
+                for register in [0..8, 16..24, VECTORS..VECTORS + 32, VECTORS + VECTOR..VECTORS + VECTOR + 16] {
+                    self.use_register(thread, &register);
+                }
+            } else {
+                self.use_register(thread, &(0..REGISTER_BYTES));
+            }
+        }
+        let is_below = |at: u64| threads.values().any(|thread| (thread.lowest..thread.rsp).contains(&at));
+        let mut stay = Vec::new();
+        for (number, page) in &self.pages {
+            let bytes = (number * PAGE..).zip(page.iter()).filter(|(_, byte)| byte.state >= FIRST);
+            stay.extend(bytes.filter(|&(at, _)| !is_below(at)).map(|(_, byte)| byte.state));
+        }
+        stay.into_iter().for_each(|value| self.use_value(value));
+    }
+
     fn numbered(&mut self, name: String) -> usize {
         let next = self.places.len();
         let number = *self.by_name.entry(name.clone()).or_insert(next);
@@ -467,6 +771,18 @@ impl<'a> Heap<'a> {
 
     #[must_use]
     pub fn end(mut self) -> Waste {
+        self.use_what_stays();
+        for value in self.values.iter().filter(|value| !value.used) {
+            let place = self.records.get(value.record).and_then(|record| self.places.get_mut(record.place));
+            if let (Some(place), Some(gone)) = (place, value.gone) {
+                place.unread += 1;
+                place.overwritten += u64::from(gone == Gone::Overwritten);
+                place.copied += u64::from(value.taken);
+            }
+        }
+        for record in self.records.iter().filter(|record| record.freed && record.written && !record.read) {
+            self.places.get_mut(record.place).into_iter().for_each(|place| place.untouched += 1);
+        }
         self.places.sort_by_key(|place| std::cmp::Reverse(place.unread));
         Waste {
             blocks: self.places.iter().map(|place| place.blocks).sum(),
@@ -475,6 +791,47 @@ impl<'a> Heap<'a> {
             cut: (self.steps >= self.limit).then_some(self.steps),
             others: self.others,
         }
+    }
+}
+
+/// An instruction that writes.
+#[derive(Clone, Copy)]
+struct Writer {
+    address: u64,
+    call: u32,
+}
+
+fn skip(thread: &mut Thread, address: u64, rsp: u64) -> Go {
+    thread.skips = Some((address, rsp));
+    Go::To { address, rsp }
+}
+
+fn change(thread: &mut Thread, registers: &[Span]) {
+    for register in registers {
+        thread.registers.get_mut(register.clone()).into_iter().for_each(|bytes| bytes.fill(EMPTY));
+    }
+}
+
+fn value_of(values: &mut [Value], state: u32) -> Option<&mut Value> {
+    values.get_mut(usize::try_from(state.checked_sub(FIRST)?).ok()?)
+}
+
+/// Goes through the pages that something was written to: a block can be much larger than its use.
+fn each(pages: &mut Pages, start: u64, size: u64, mut each: impl FnMut(&mut Byte)) {
+    let end = start.saturating_add(size);
+    let mut at = start;
+    while at < end {
+        let next = (at / PAGE + 1).saturating_mul(PAGE).min(end);
+        if let Some(page) = pages.get_mut(&(at / PAGE)) {
+            let first = usize::try_from(at % PAGE).unwrap_or(0);
+            let count = usize::try_from(next - at).unwrap_or(0);
+            page.iter_mut().skip(first).take(count).for_each(&mut each);
+        }
+        // The last page of all ends where the numbers do.
+        if next <= at {
+            break;
+        }
+        at = next;
     }
 }
 
@@ -516,6 +873,9 @@ pub fn text(waste: &Waste, limit: Option<usize>) -> String {
         if place.untouched > 0 {
             notes.push(format!("{} of {} never read", grouped(place.untouched.into()), count(place.blocks, "block")));
         }
+        if place.copied > 0 {
+            notes.push(format!("{} only copied", count(place.copied, "byte")));
+        }
         if place.overwritten > 0 {
             notes.push(format!("{} written again first", count(place.overwritten, "byte")));
         }
@@ -532,7 +892,9 @@ pub fn text(waste: &Waste, limit: Option<usize>) -> String {
 #[cfg(test)]
 mod tests {
     use iced_x86::IcedError;
-    use iced_x86::code_asm::{CodeAssembler, dword_ptr, eax, qword_ptr, r8, rax, rcx, rdx, rsi, xmm0, xmmword_ptr};
+    use iced_x86::code_asm::{
+        CodeAssembler, dword_ptr, eax, edx, qword_ptr, r8, rax, rcx, rdx, rsi, xmm0, xmmword_ptr,
+    };
 
     use super::*;
     use crate::model::{Function, Segment};
@@ -546,6 +908,7 @@ mod tests {
     struct Script<'a> {
         heap: Heap<'a>,
         at: u64,
+        thread: u32,
     }
 
     impl Script<'_> {
@@ -567,7 +930,7 @@ mod tests {
                 }
                 bytes.len()
             };
-            self.heap.step(&Moment { address, registers, again, read: &read })
+            self.heap.step(&Moment { thread: self.thread, address, registers, again, read: &read })
         }
 
         fn run(&mut self, set: &[(usize, u64)], code: impl Fn(&mut CodeAssembler) -> Result<(), IcedError>) -> Go {
@@ -585,8 +948,9 @@ mod tests {
             assert_eq!(self.at(CODE, &call, STACK, &[], false), Go::Step);
             let [first, second] = arguments;
             let go = self.at(MALLOC + which, &[], STACK - 8, &[(7, first), (6, second)], false);
-            assert_eq!(go, Go::To { address: CODE + 5, rsp: STACK });
-            self.run(&[(0, result)], |a| a.nop());
+            let back = Go::To { address: CODE + 5, rsp: STACK };
+            assert_eq!(go, if self.heap.all { Go::Step } else { back });
+            self.at(CODE + 5, &[0x90], STACK, &[(0, result)], false);
         }
     }
 
@@ -597,10 +961,11 @@ mod tests {
             segments: vec![Segment { address: CODE, bytes: vec![0xcc; 0x100], executable: true, writable: false }],
             ..Image::default()
         };
-        let names = [Allocator::Malloc, Allocator::Free, Allocator::Realloc, Allocator::Calloc];
+        let names = ["malloc", "free", "realloc", "calloc"].map(|name| Allocator::named(name, false).unwrap());
         let allocators = (MALLOC..).zip(names).collect();
         let lines = Lines::default();
-        let mut script = Script { heap: Heap::new(&image, &lines, 0x40_0000, allocators, 1000), at: CODE + 0x1000 };
+        let mut script =
+            Script { heap: Heap::new(&image, &lines, 0x40_0000, allocators, 1000), at: CODE + 0x1000, thread: 1 };
         play(&mut script);
         script.heap.end()
     }
@@ -618,7 +983,7 @@ mod tests {
             script.asks(0, [32, 0], BLOCK);
             script.run(&[(1, BLOCK)], |a| a.movups(xmmword_ptr(rcx), xmm0));
             script.run(&[(1, BLOCK)], |a| a.movups(xmmword_ptr(rcx + 16), xmm0));
-            script.run(&[(1, BLOCK)], |a| a.mov(eax, dword_ptr(rcx + 4)));
+            script.run(&[(1, BLOCK)], |a| a.add(eax, dword_ptr(rcx + 4)));
             script.asks(1, [BLOCK, 0], 0);
         });
         assert_eq!(counts(&found), [32, 28, 0, 0]);
@@ -648,13 +1013,101 @@ mod tests {
             script.asks(0, [16, 0], BLOCK);
             script.run(&[(1, BLOCK)], |a| a.movups(xmmword_ptr(rcx), xmm0));
             script.asks(2, [BLOCK, 64], BLOCK + 0x800);
-            script.run(&[(1, BLOCK + 0x800)], |a| a.mov(rax, qword_ptr(rcx)));
+            script.run(&[(1, BLOCK + 0x800)], |a| a.add(rax, qword_ptr(rcx)));
             // Half of what is left goes with the end of the block.
             script.asks(2, [BLOCK + 0x800, 12], BLOCK);
-            script.run(&[(1, BLOCK)], |a| a.mov(eax, dword_ptr(rcx + 8)));
+            script.run(&[(1, BLOCK)], |a| a.add(eax, dword_ptr(rcx + 8)));
             script.asks(1, [BLOCK, 0], 0);
         });
         assert_eq!(counts(&found), [16, 4, 0, 0]);
+    }
+
+    const OTHER: u64 = BLOCK + 0x1000;
+
+    /// Moves the first eight bytes of the block to an address.
+    fn copy(script: &mut Script<'_>, to: u64) {
+        script.run(&[(1, BLOCK)], |a| a.mov(rdx, qword_ptr(rcx)));
+        script.run(&[(1, to)], |a| a.mov(qword_ptr(rcx), rdx));
+    }
+
+    #[test]
+    fn a_copy_counts_when_it_is_used() {
+        let play = |used: bool, to: u64| {
+            waste(|script| {
+                script.asks(0, [8, 0], BLOCK);
+                script.asks(0, [8, 0], OTHER);
+                script.run(&[(1, BLOCK)], |a| a.mov(qword_ptr(rcx), rdx));
+                copy(script, to);
+                script.asks(1, [BLOCK, 0], 0);
+                if used {
+                    // Half of it.
+                    script.run(&[(1, to)], |a| a.mov(rax, qword_ptr(rcx)));
+                    script.run(&[], |a| a.add(edx, eax));
+                }
+                // Then nothing is left of it on the stack.
+                script.at(CODE + 0x30, &[0x48, 0xc7, 0x01, 0, 0, 0, 0], STACK, &[(1, to)], false);
+                script.run(&[], |a| a.xor(edx, edx));
+                script.run(&[], |a| a.xor(eax, eax));
+                script.asks(1, [OTHER, 0], 0);
+            })
+        };
+        // The second block has the copy, and a zero that nothing reads.
+        let found = play(false, OTHER);
+        assert_eq!((counts(&found), found.places[0].copied), ([24, 24, 8, 2], 8));
+        assert!(text(&found, None).contains("8 bytes only copied, 8 bytes written again first"));
+        assert_eq!(counts(&play(true, OTHER)), [24, 16, 4, 0]);
+        // On the stack.
+        assert_eq!(counts(&play(false, STACK + 0x40)), [8, 8, 0, 1]);
+        assert_eq!(counts(&play(true, STACK + 0x40)), [8, 4, 0, 0]);
+    }
+
+    #[test]
+    fn a_copy_that_stays_can_be_used_later() {
+        let left = |to: u64| {
+            let found = waste(|script| {
+                script.asks(0, [8, 0], BLOCK);
+                script.run(&[(1, BLOCK)], |a| a.mov(qword_ptr(rcx), rdx));
+                copy(script, to);
+                script.run(&[], |a| a.xor(edx, edx));
+                script.asks(1, [BLOCK, 0], 0);
+            });
+            found.places[0].unread
+        };
+        assert_eq!(left(STACK + 0x40), 0);
+        // Below the stack pointer nothing is left: the calls of the script go down by eight.
+        assert_eq!(left(STACK - 8), 8);
+    }
+
+    #[test]
+    fn two_threads() {
+        let found = waste(|script| {
+            script.heap.all = true;
+            script.asks(0, [8, 0], BLOCK);
+            script.run(&[(1, BLOCK)], |a| a.mov(qword_ptr(rcx), rdx));
+            // This one is in the allocator while the other reads.
+            script.at(CODE, &[0xe8, 0, 0, 0, 0], STACK, &[], false);
+            script.at(MALLOC, &[], STACK - 8, &[(7, 8)], false);
+            script.thread = 2;
+            script.run(&[(1, BLOCK)], |a| a.add(rax, qword_ptr(rcx)));
+            script.thread = 1;
+            assert_eq!(script.run(&[(1, BLOCK)], |a| a.mov(qword_ptr(rcx), rdx)), Go::Step);
+            script.at(CODE + 5, &[0x90], STACK, &[(0, OTHER)], false);
+            script.asks(1, [BLOCK, 0], 0);
+        });
+        // The write in the allocator is not looked at.
+        assert_eq!(counts(&found), [8, 0, 0, 0]);
+        assert_eq!((found.blocks, found.kept), (2, 1));
+    }
+
+    #[test]
+    fn allocators_by_name() {
+        let named = |name: &str| (Allocator::named(name, true), Allocator::named(name, false));
+        let free = Some(Allocator::Free { block: 0 });
+        assert_eq!(named("free"), (None, free));
+        assert_eq!(named("mi_free"), (free, free));
+        assert_eq!(named("_rjem_sdallocx"), (free, free));
+        assert_eq!(named("mallocx"), (None, None));
+        assert_eq!(named("RtlFreeHeap"), (Some(Allocator::Free { block: 2 }), None));
     }
 
     #[test]

@@ -29,6 +29,7 @@ pub(crate) fn follow(
     _: &str,
     _: u64,
     _: u64,
+    _: bool,
     _: &mut dyn FnMut(&Halt<'_>) -> Go,
 ) -> Result<(), WatchError> {
     Err(WatchError::System)

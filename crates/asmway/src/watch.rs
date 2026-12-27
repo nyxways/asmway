@@ -375,7 +375,7 @@ pub(crate) fn cache(args: &Args) -> Result<String, String> {
 }
 
 /// The functions that hand out heap memory, by their address in the run.
-fn allocators(modules: &[Module], own: &Module, image: &Image) -> HashMap<u64, Allocator> {
+fn allocators(modules: &[Module], own: &Module, image: &Image, others: &[(u64, Allocator)]) -> HashMap<u64, Allocator> {
     let mut found = HashMap::new();
     let mut add = |image: &Image, base: u64| {
         for (&address, name) in &image.names {
@@ -389,11 +389,27 @@ fn allocators(modules: &[Module], own: &Module, image: &Image) -> HashMap<u64, A
     add(image, own.base);
     for module in modules.iter().filter(|module| module.base != own.base) {
         let name = file_name(&module.path);
-        if name == "ntdll.dll" || ["libc.", "libc-", "ld-musl"].iter().any(|start| name.starts_with(start)) {
+        let is_system = ["ntdll.dll", "libc.", "libc-", "ld-musl"].iter().any(|start| name.starts_with(start));
+        if is_system || ["mimalloc", "jemalloc"].iter().any(|part| name.contains(part)) {
             functions_of(&module.path).iter().for_each(|image| add(image, module.base));
         }
     }
+    found.extend(others.iter().map(|&(offset, how)| (own.base.wrapping_add(offset), how)));
     found
+}
+
+/// The functions of an option, each a name and the number of an argument from 1, as in `app::take:2`.
+fn with_argument(build: &Build, text: Option<&str>) -> Result<Vec<(u64, usize)>, String> {
+    let names = text.into_iter().flat_map(|text| text.split(',')).filter(|name| !name.is_empty());
+    let one = |name: &str| {
+        let number = name.rsplit_once(':').and_then(|(name, number)| Some((name, number.parse::<usize>().ok()?)));
+        let (name, number) = number.unwrap_or((name, 1));
+        if !(1..=4).contains(&number) {
+            return Err(format!("{name}:{number}: the argument is a number from 1 to 4"));
+        }
+        Ok((function(build, name)?.address.wrapping_sub(build.image.base), number - 1))
+    };
+    names.map(one).collect()
 }
 
 pub(crate) fn waste(args: &Args) -> Result<String, String> {
@@ -411,14 +427,21 @@ pub(crate) fn waste(args: &Args) -> Result<String, String> {
         return Err(format!("{path}: asmway waste runs x86-64 programs only"));
     }
     let offset = function(&build, name)?.address.wrapping_sub(image.base);
+    let takes = with_argument(&build, args.value("--alloc"))?;
+    let gives = with_argument(&build, args.value("--free"))?;
+    let takes = takes.into_iter().map(|(offset, size)| (offset, Allocator::Alloc { size }));
+    let gives = gives.into_iter().map(|(offset, block)| (offset, Allocator::Free { block }));
+    let others: Vec<(u64, Allocator)> = takes.chain(gives).collect();
+    let all = args.has("--threads");
     let mut heap = None;
     let mut found = true;
-    asmway_watch::follow(&program(path, args)?, &own_name(path), offset, call, &mut |halt| {
+    asmway_watch::follow(&program(path, args)?, &own_name(path), offset, call, all, &mut |halt| {
         let heap = heap.get_or_insert_with(|| {
             let own = Module { path: PathBuf::from(path), base: halt.base, size: 0 };
-            let allocators = allocators(halt.modules, &own, image);
+            let allocators = allocators(halt.modules, &own, image, &others);
             found = !allocators.is_empty();
-            Heap::new(image, &build.lines, halt.base, allocators, steps)
+            let heap = Heap::new(image, &build.lines, halt.base, allocators, steps);
+            if all { heap.of_all_threads() } else { heap }
         });
         if !halt.alone {
             heap.not_alone();
@@ -427,7 +450,8 @@ pub(crate) fn waste(args: &Args) -> Result<String, String> {
             return Go::End;
         }
         let Step { address, registers } = halt.step;
-        match heap.step(&heaps::Moment { address, registers, again: halt.again, read: halt.read }) {
+        match heap.step(&heaps::Moment { thread: halt.thread, address, registers, again: halt.again, read: halt.read })
+        {
             heaps::Go::Step => Go::Step,
             heaps::Go::To { address, rsp } => Go::To { address, rsp },
             heaps::Go::End => Go::End,
@@ -435,7 +459,7 @@ pub(crate) fn waste(args: &Args) -> Result<String, String> {
     })
     .map_err(|e| not_traced(&e, call))?;
     let Some(heap) = heap.filter(|_| found) else {
-        return Err(format!("{path}: no malloc or HeapAlloc that asmway knows"));
+        return Err(format!("{path}: found no function that allocates, name yours with --alloc and --free"));
     };
     let limit = (!args.has("--all")).then_some(FUNCTIONS);
     Ok(with_legend(heaps::text(&heap.end(), limit), [&build]))

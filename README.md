@@ -252,7 +252,13 @@ heap: 1,204 blocks, 3,204,112 bytes written, 1,101,480 of them never read
       52,904      12.5 %  parse.rs:88 in app::parse_line
 ```
 
-A share below 100 % means that only a part of what was made is used. It goes through the call one instruction at a time, which is slow, so take a small input or a function further down; `--call 3` takes the third call.
+A share below 100 % means that only a part of what was made is used. A byte that is copied counts as read only when something works with the copy. It goes through the call one instruction at a time, which is slow, so take a small input or a function further down; `--call 3` takes the third call. With `--threads` it follows the other threads too. The heap of the system, mimalloc and jemalloc are known; for another one, name its functions:
+
+```sh
+asmway waste app.exe parse_file --alloc app::arena::take:2 --free app::arena::give
+```
+
+`:2` says that the size is the second argument.
 
 Which functions got slower, between two builds or two inputs. Use 5 runs or more:
 

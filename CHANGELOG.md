@@ -7,7 +7,7 @@ All notable changes to this project are written here. The format follows [Keep a
 ### Added
 
 - `unused`, which lists the variables and fields that are only written, and the functions whose result no caller uses.
-- `waste`, which follows one call and lists the heap memory that it filled and nothing read, by the line that asked for it.
+- `waste`, which follows one call and lists the heap memory that it filled and nothing read or that was only copied, by the line that asked for it. `--threads` follows every thread, and `--alloc` and `--free` name the functions of an allocator that asmway does not know.
 
 ### Changed
 

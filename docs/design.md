@@ -72,10 +72,11 @@ Measured and simulated are never mixed in one number. A cache model does not kno
 ### Heap memory that nothing reads
 
 - `waste` follows one call and all that it calls, one instruction at a time (`asmway_watch::follow`), and keeps for each byte of the heap whether something read it since it was written (`run/heap.rs`). It counts what a block has unread when it is freed or shrunk, and what is written again before a read. `cache` uses the same way of following, and runs the calls at full speed.
-- The functions of the allocator are run at full speed: `RtlAllocateHeap` and its like in `ntdll.dll`, `malloc` and its like in the C library or in the program. Memory from another allocator, or straight from the system, is not seen.
-- A copy of a block reads it, also where nothing reads the copy. That the bytes move with `realloc` is no read.
+- The functions of the allocator are run at full speed: `RtlAllocateHeap` and its like in `ntdll.dll`, `malloc` and its like in the C library or in the program, those of mimalloc and jemalloc, and what `--alloc` and `--free` name. Memory from another allocator, or straight from the system, is not seen.
+- A move of a value from place to place is no read (`x86/memory.rs` says which instructions only move). Each byte of the registers and of the memory keeps which byte of the heap its value is from, and that one is read when something works with the value: a sum, a test, an address, or an instruction that is not known to move only.
+- What is in memory or in a register of a result when the call ends can be used later, and counts as read. The stack below does not.
 - All that a system call is given, and what that points to in its first 128 bytes, counts as read.
-- What other threads read is not seen, so it is said when there are any. Threads that Windows makes for itself do not count.
+- What other threads read is not seen, so it is said when there are any. Threads that Windows makes for itself do not count. With `--threads` every thread goes by one instruction at a time from the start of the call, also through the allocator, as a breakpoint would stop all of them. On Windows a thread that raises an exception is not followed any more, which is said the same way.
 - A block that is there when the call ends is not judged.
 - A library that writes the ends of a block twice in one call, as `memset` does, wrote them once.
 - 5,000,000 instructions are followed unless `--steps` says otherwise.

@@ -50,6 +50,8 @@ struct Tracer<'a> {
     thread: Option<pid_t>,
     entry_rsp: u64,
     phase: Phase,
+    /// Every thread runs one instruction at a time once the call is there.
+    all: bool,
 }
 
 pub(crate) fn follow(
@@ -57,6 +59,7 @@ pub(crate) fn follow(
     module: &str,
     offset: u64,
     call: u64,
+    all: bool,
     seen: &mut dyn FnMut(&Halt<'_>) -> Go,
 ) -> Result<(), WatchError> {
     let mut process = Process::start_traced(program)?;
@@ -83,6 +86,7 @@ pub(crate) fn follow(
         thread: None,
         entry_rsp: 0,
         phase: Phase::Entry,
+        all,
     };
     tracer.arm(id, base.wrapping_add(offset))?;
     tracer.process.go_on(id, 0);
@@ -112,7 +116,8 @@ impl Tracer<'_> {
         };
         let thread = stop.thread;
         self.threads.insert(thread);
-        let stepping = self.thread == Some(thread) && matches!(self.phase, Phase::Stepping);
+        let all = self.all && self.thread.is_some();
+        let stepping = all || self.thread == Some(thread) && matches!(self.phase, Phase::Stepping);
         match stop.why {
             Why::Signal(libc::SIGTRAP) => {
                 let mut registers = known(thread)?;
@@ -125,9 +130,14 @@ impl Tracer<'_> {
                     return self.step(thread, registers);
                 }
             }
+            // Into the handler, which is followed too.
+            Why::Signal(signal) if all => {
+                single_step(thread, signal);
+                return Ok(false);
+            }
             Why::Signal(_) if stepping => self.interrupted(thread)?,
             Why::Asked | Why::Event | Why::Thread(_) if stepping => {
-                single_step(thread);
+                single_step(thread, 0);
                 return Ok(false);
             }
             _ => {}
@@ -141,7 +151,11 @@ impl Tracer<'_> {
         set_registers(thread, &registers)?;
         // One that was hit before it was taken out only has to run the instruction.
         if self.armed.is_none_or(|armed| armed.address != registers.rip) {
-            self.process.go_on(thread, 0);
+            if self.all && self.thread.is_some() {
+                single_step(thread, 0);
+            } else {
+                self.process.go_on(thread, 0);
+            }
             return Ok(false);
         }
         match self.phase {
@@ -153,6 +167,10 @@ impl Tracer<'_> {
                     self.entry_rsp = registers.rsp;
                     // At the start of the program its libraries are not loaded yet.
                     self.modules = modules(&mappings(self.process.id()));
+                    // They stop, and then run by one instruction.
+                    for &other in self.threads.iter().filter(|&&other| self.all && other != thread) {
+                        self.process.ask(other);
+                    }
                     return self.ask(thread, &registers);
                 }
             }
@@ -169,7 +187,7 @@ impl Tracer<'_> {
 
     /// The traced thread has run one instruction.
     fn step(&mut self, thread: pid_t, registers: user_regs_struct) -> Result<bool, WatchError> {
-        if registers.rsp > self.entry_rsp {
+        if self.thread == Some(thread) && registers.rsp > self.entry_rsp {
             return Ok(true);
         }
         self.ask(thread, &registers)
@@ -177,14 +195,16 @@ impl Tracer<'_> {
 
     /// The thread is stopped before an instruction, with no breakpoint set. True when nothing more is asked for.
     fn ask(&mut self, thread: pid_t, registers: &user_regs_struct) -> Result<bool, WatchError> {
-        self.last = Step { address: registers.rip, registers: numbered(registers) };
+        let step = Step { address: registers.rip, registers: numbered(registers) };
+        self.last = step;
         let id = self.process.id();
         let halt = Halt {
-            step: self.last,
+            thread: thread.unsigned_abs(),
+            step,
             again: std::mem::take(&mut self.again),
             base: self.base,
             modules: &self.modules,
-            alone: self.threads.len() == 1,
+            alone: self.all || self.threads.len() == 1,
             read: &|address, bytes| read(id, address, bytes),
         };
         match (self.seen)(&halt) {
@@ -196,7 +216,7 @@ impl Tracer<'_> {
             }
             Go::Step => {
                 self.phase = Phase::Stepping;
-                single_step(thread);
+                single_step(thread, 0);
             }
         }
         Ok(false)
@@ -235,7 +255,7 @@ impl Tracer<'_> {
         write_byte(thread, armed.address, armed.original)?;
         let mut signals = Vec::new();
         loop {
-            single_step(thread);
+            single_step(thread, 0);
             match self.process.wait_thread(thread)? {
                 Change::Ended(_) => {
                     self.threads.remove(&thread);
@@ -288,9 +308,10 @@ fn set_registers(thread: pid_t, registers: &user_regs_struct) -> Result<(), Watc
     if set == -1 { Err(failed("set the registers")) } else { Ok(()) }
 }
 
-fn single_step(thread: pid_t) {
+/// With this signal unless it is 0.
+fn single_step(thread: pid_t, signal: i32) {
     // SAFETY: the thread is stopped; one that was killed meanwhile makes the call fail, and its end is told next.
-    unsafe { libc::ptrace(libc::PTRACE_SINGLESTEP, thread, null_mut::<c_void>(), null_mut::<c_void>()) };
+    unsafe { libc::ptrace(libc::PTRACE_SINGLESTEP, thread, null_mut::<c_void>(), signal as usize) };
 }
 
 /// Why the thread got its SIGTRAP.

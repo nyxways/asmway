@@ -243,6 +243,9 @@ pub(crate) const COMMANDS: [Command; 16] = [
         options: &[
             ("--call <number>", "which call of the function, the first without it"),
             ("--steps <number>", "how many instructions to follow at most, 5000000 without it"),
+            ("--threads", "follows the other threads too, which is slower"),
+            ("--alloc <function>", "allocates too, :2 after the name when the size is the second argument"),
+            ("--free <function>", "frees too, :2 after the name when the block is the second argument"),
             ALL,
         ],
         more: None,

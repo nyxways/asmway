@@ -133,10 +133,12 @@ pub struct Traced {
     pub cut: bool,
 }
 
-/// The followed thread, stopped before an instruction.
+/// A followed thread, stopped before an instruction.
 pub struct Halt<'a> {
+    /// The number that the system gives it. The first halt is of the thread with the call.
+    pub thread: u32,
     pub step: Step,
-    /// The instruction of the last halt raised an exception of the program, whose handler came back to it.
+    /// The instruction of the last halt of the thread raised an exception of the program, whose handler came back to it.
     pub again: bool,
     /// Where the module of the function is loaded in this run.
     pub base: u64,
@@ -207,7 +209,7 @@ pub fn caches() -> Result<Vec<CacheLevel>, WatchError> {
 /// When the program cannot be started or watched, or ends before that call.
 pub fn trace(program: &Program, module: &str, offset: u64, call: u64, limit: usize) -> Result<Traced, WatchError> {
     let mut traced = Traced::default();
-    follow(program, module, offset, call, &mut |halt| {
+    follow(program, module, offset, call, false, &mut |halt| {
         traced.base = halt.base;
         if halt.again {
             traced.steps.pop();
@@ -235,7 +237,8 @@ pub fn trace(program: &Program, module: &str, offset: u64, call: u64, limit: usi
 
 /// Follows one call of the function at `offset` from the start of the module with the file name `module`, and all that
 /// it calls on the same thread: the one with the number `call`, counted from 1. `seen` is asked before each instruction,
-/// up to the return of the function.
+/// up to the return of the function. With `all` it is asked for every other thread too, and only `Step` and `End` are
+/// answers then.
 ///
 /// # Errors
 /// When the program cannot be started or watched, or ends before that call.
@@ -244,7 +247,8 @@ pub fn follow(
     module: &str,
     offset: u64,
     call: u64,
+    all: bool,
     seen: &mut dyn FnMut(&Halt<'_>) -> Go,
 ) -> Result<(), WatchError> {
-    system::follow(program, module, offset, call, seen)
+    system::follow(program, module, offset, call, all, seen)
 }

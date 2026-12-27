@@ -7,13 +7,14 @@ pub(crate) fn follow(
     module: &str,
     offset: u64,
     call: u64,
+    all: bool,
     seen: &mut dyn FnMut(&Halt<'_>) -> Go,
 ) -> Result<(), WatchError> {
     #[cfg(target_arch = "x86_64")]
-    return x64::follow(program, module, offset, call, seen);
+    return x64::follow(program, module, offset, call, all, seen);
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (program, module, offset, call, seen);
+        let _ = (program, module, offset, call, all, seen);
         Err(WatchError::System)
     }
 }
@@ -169,6 +170,12 @@ mod x64 {
         thread: Option<u32>,
         entry_rsp: u64,
         phase: Phase,
+        /// Every thread runs one instruction at a time once the call is there.
+        all: bool,
+        /// Where the function returns to.
+        back: u64,
+        /// One of them ran on without that.
+        lost: bool,
     }
 
     pub(super) fn follow(
@@ -176,6 +183,7 @@ mod x64 {
         module: &str,
         offset: u64,
         call: u64,
+        all: bool,
         seen: &mut dyn FnMut(&Halt<'_>) -> Go,
     ) -> Result<(), WatchError> {
         let path: Vec<u16> = program.path.as_os_str().encode_wide().collect();
@@ -232,6 +240,9 @@ mod x64 {
             thread: None,
             entry_rsp: 0,
             phase: Phase::Entry,
+            all,
+            back: 0,
+            lost: false,
         };
         loop {
             let event = wait(WAIT_MS).map_err(|code| WatchError::Failed("wait for the program", code))?;
@@ -269,6 +280,9 @@ mod x64 {
                     let from = self.modules.iter().find(|module| start.wrapping_sub(module.base) < module.size);
                     if from.is_some_and(|module| module.path.file_name().is_some_and(|name| name == "ntdll.dll")) {
                         self.helpers.insert(id);
+                    }
+                    if self.steps_all() {
+                        self.lost |= trap(info.hThread).is_err();
                     }
                 }
                 EXIT_THREAD_DEBUG_EVENT => {
@@ -309,7 +323,7 @@ mod x64 {
 
         fn exception(&mut self, id: u32, code: NTSTATUS, address: u64) -> Result<Next, WatchError> {
             let traced = self.thread == Some(id);
-            let stepping = traced && matches!(self.phase, Phase::Stepping);
+            let stepping = self.steps_all() || traced && matches!(self.phase, Phase::Stepping);
             let stepping_over = self.over.as_ref().is_some_and(|over| over.thread == id);
             if code == EXCEPTION_BREAKPOINT {
                 if self.planted.contains(&address) {
@@ -322,7 +336,9 @@ mod x64 {
             } else if code == EXCEPTION_SINGLE_STEP {
                 if stepping_over {
                     self.end_step_over()?;
-                    return Ok(Next::Continue(DBG_CONTINUE));
+                    if !stepping {
+                        return Ok(Next::Continue(DBG_CONTINUE));
+                    }
                 }
                 if stepping {
                     return self.step(id);
@@ -338,12 +354,19 @@ mod x64 {
             Ok(Next::Continue(DBG_EXCEPTION_NOT_HANDLED))
         }
 
+        fn steps_all(&self) -> bool {
+            self.all && self.thread.is_some()
+        }
+
         fn breakpoint(&mut self, id: u32, address: u64) -> Result<Next, WatchError> {
             let thread = self.thread_handle(id)?;
             let mut context = get_context(thread)?;
             context.0.Rip = address;
             // A hit that was queued before the byte was put back only has to run the instruction again.
             if self.over.is_some() || self.armed.is_none_or(|armed| armed.address != address) {
+                if self.steps_all() {
+                    context.0.EFlags |= TRAP_FLAG;
+                }
                 set_context(thread, &context)?;
                 return Ok(Next::Continue(DBG_CONTINUE));
             }
@@ -358,14 +381,18 @@ mod x64 {
                     self.disarm()?;
                     self.thread = Some(id);
                     self.entry_rsp = context.0.Rsp;
-                    self.ask(thread, context)
+                    self.back = u64::from_le_bytes(read(self.process, self.entry_rsp)?);
+                    for (_, &other) in self.threads.iter().filter(|(other, _)| self.all && **other != id) {
+                        self.lost |= trap(other).is_err();
+                    }
+                    self.ask(id, thread, context)
                 }
                 Phase::Running { rsp } if self.thread == Some(id) && context.0.Rsp >= rsp => {
                     self.disarm()?;
                     if context.0.Rsp > self.entry_rsp {
                         return Ok(Next::Done);
                     }
-                    self.ask(thread, context)
+                    self.ask(id, thread, context)
                 }
                 // Another thread, or a deeper call of the same function by the traced one.
                 _ => {
@@ -379,27 +406,32 @@ mod x64 {
         fn step(&mut self, id: u32) -> Result<Next, WatchError> {
             let thread = self.thread_handle(id)?;
             let context = get_context(thread)?;
-            if context.0.Rsp > self.entry_rsp {
+            if self.thread == Some(id) && context.0.Rsp > self.entry_rsp {
                 return Ok(Next::Done);
             }
-            self.ask(thread, context)
+            self.ask(id, thread, context)
         }
 
         /// The thread is stopped before an instruction, with no breakpoint set.
-        fn ask(&mut self, thread: HANDLE, mut context: Context) -> Result<Next, WatchError> {
+        fn ask(&mut self, id: u32, thread: HANDLE, mut context: Context) -> Result<Next, WatchError> {
             let c = &context.0;
             let registers = [
                 c.Rax, c.Rcx, c.Rdx, c.Rbx, c.Rsp, c.Rbp, c.Rsi, c.Rdi, c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14,
                 c.R15,
             ];
-            self.last = Step { address: c.Rip, registers };
+            let step = Step { address: c.Rip, registers };
+            let traced = self.thread == Some(id);
+            if traced {
+                self.last = step;
+            }
             let process = self.process;
             let halt = Halt {
-                step: self.last,
+                thread: id,
+                step,
                 again: std::mem::take(&mut self.again),
                 base: self.base.unwrap_or(0),
                 modules: &self.modules,
-                alone: self.threads.len() <= self.helpers.len() + 1,
+                alone: if self.all { !self.lost } else { self.threads.len() <= self.helpers.len() + 1 },
                 read: &|address, bytes| read_some(process, address, bytes),
             };
             match (self.seen)(&halt) {
@@ -410,7 +442,8 @@ mod x64 {
                     set_context(thread, &context)?;
                     return Ok(Next::Continue(DBG_CONTINUE));
                 }
-                Go::Step => self.phase = Phase::Stepping,
+                Go::Step if traced => self.phase = Phase::Stepping,
+                Go::Step => {}
             }
             context.0.EFlags |= TRAP_FLAG;
             set_context(thread, &context)?;
@@ -424,6 +457,15 @@ mod x64 {
             let mut context = get_context(thread)?;
             context.0.EFlags &= !TRAP_FLAG;
             set_context(thread, &context)?;
+            if self.all {
+                self.lost = true;
+                // Only the end of the call is still seen.
+                if self.thread == Some(id) && matches!(self.phase, Phase::Stepping) {
+                    self.arm(self.back)?;
+                    self.phase = Phase::Running { rsp: self.entry_rsp };
+                }
+                return Ok(());
+            }
             if self.last.address == address {
                 let [_, _, _, _, rsp, ..] = self.last.registers;
                 self.again = true;
@@ -584,6 +626,13 @@ mod x64 {
         // SAFETY: an aligned context that GetThreadContext filled; the thread is stopped by the debug event.
         let done = unsafe { SetThreadContext(thread, &context.0) };
         if done == 0 { Err(failed("set the registers")) } else { Ok(()) }
+    }
+
+    /// Lets a thread stop after its next instruction.
+    fn trap(thread: HANDLE) -> Result<(), WatchError> {
+        let mut context = get_context(thread)?;
+        context.0.EFlags |= TRAP_FLAG;
+        set_context(thread, &context)
     }
 
     fn get_context(thread: HANDLE) -> Result<Context, WatchError> {

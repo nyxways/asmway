@@ -8,5 +8,5 @@ mod text;
 
 pub use condition::{condition, mnemonic, reads_flags, sets_flags};
 pub use decode::decode;
-pub(crate) use memory::{LONGEST, Running};
+pub(crate) use memory::{LONGEST, REGISTER_BYTES, Running, Span, VECTOR, VECTORS};
 pub use text::{register, text};
