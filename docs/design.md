@@ -1,6 +1,6 @@
 # Design
 
-Status: layers 1 to 4 work. `diff`, `show`, `why` and `export` read x86-64 and AArch64 PE, COFF objects and ELF, archives of objects, and WebAssembly modules.
+Status: layers 1 to 4 work. `diff`, `show`, `why` and `export` read x86-64 and AArch64 PE, COFF objects and ELF, archives of objects, WebAssembly modules, and JVM classes and jars.
 
 ## Purpose
 
@@ -14,6 +14,16 @@ Each layer works without the ones after it.
 2. **Reasons.** Joins findings with debug information (line, inlined function) and the compiler's optimization remarks.
 3. **Profile.** Puts samples of a real run on functions and loops, with the callers of each function and its time with all that it calls, and compares saved profiles.
 4. **Trace and cache.** Records the instructions and addresses of one call of one function, and simulates the caches on them: the path taken, hits and misses for each load and store, working set, stride.
+
+## Bytecode
+
+The loader of the JVM splits each method into operations (`bytecode.rs`): what it does, what it takes from the stack and leaves there, where it jumps. One walker follows the stack over them, so a second format only needs a loader.
+
+- An allocation is a call to `new T`, so `diff`, `calls` and `refs` see it without knowing of it. Boxing is a call already (`Integer.valueOf`).
+- A field of the build is a variable with a made-up address, which is how `refs` finds its readers and writers.
+- What the runtime does with the code is not said: it inlines, leaves out bounds checks and removes allocations. A finding tells of the code that the compiler made, not of speed.
+- Catch and finally blocks are not shown by `show`; their calls and fields are still found by `refs` and `calls`.
+- `unused`, `profile`, `cache` and `waste` are not for bytecode. Jars inside a jar and zip64 are not read.
 
 ## Every finding says what it rests on
 

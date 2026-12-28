@@ -1,6 +1,6 @@
 ---
 name: asmway
-description: "Reads and compares the machine code of builds (exe, dll, ELF, object, rlib, wasm) and shows where a program spends its time, with the asmway command. Use when making a program faster, when checking what a source change did to the machine code, when asking why a loop is slow or not vectorized, and when looking for wasted heap memory or unused variables, fields and results."
+description: "Analyzes compiled code with the asmway command: the machine code of native builds (exe, dll, ELF, object, rlib, wasm) and the bytecode of Java and Kotlin (class, jar). Compares two builds, follows who calls a function or reads a field, finds unused code, and shows where a native program spends its time. Use when making a program faster, when checking what a source change did to the compiled code, when asking why a loop is slow or not vectorized, when looking for allocations, boxing or wasted memory, and when looking into a jar or mod."
 ---
 
 # asmway
@@ -10,6 +10,18 @@ Build with optimization and debug information, or most functions have no name (R
 An object file or rlib keeps the names of its functions without debug information: when a program has none, read those, not the assembly text (`.s`). Where a build's names say nothing, a `.names` file beside it (`app.names` for `app.exe`) gives the real ones: copy and keep it with the build.
 
 `asmway help <command>` has the options and an example.
+
+## Java and Kotlin
+
+A jar or a class is read as it is, no debug information is needed for names; `javac -g` adds those of variables. `find`, `show`, `diff`, `refs`, `calls`, `def`, `why` and `export` work, the other commands do not.
+
+```sh
+asmway diff old.jar new.jar                  # calls, allocations (`new T`) and boxing that appeared in loops
+asmway refs mod.jar Player.health            # who reads and writes a field
+asmway calls mod.jar Level.tick --down 2
+```
+
+This is the code the compiler made, not what the JIT runs: say nothing of speed from it. For that, measure the running program.
 
 ## Make a program faster
 

@@ -5,7 +5,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::model::{Arch, Function, Image, Insn};
 use crate::values::Holder;
-use crate::{a64, wasm, x86};
+use crate::{a64, bytecode, wasm, x86};
 
 /// A number for an operation, for `Facts::kind`.
 pub(crate) fn kind(operation: impl Hash) -> u16 {
@@ -22,6 +22,7 @@ pub fn decode(image: &Image, function: &Function) -> Vec<Insn> {
         Arch::X86_64 => x86::decode(image, function),
         Arch::Aarch64 => a64::decode(image, function),
         Arch::Wasm => wasm::decode(image, function),
+        Arch::Jvm | Arch::Cil => bytecode::decode(image, function),
     }
 }
 
@@ -33,6 +34,7 @@ pub fn text(image: &Image, function: &Function, insn: &Insn, labels: &BTreeMap<u
         Arch::X86_64 => x86::text(image, function, insn, labels),
         Arch::Aarch64 => a64::text(image, function, insn, labels),
         Arch::Wasm => wasm::text(image, function, insn, labels),
+        Arch::Jvm | Arch::Cil => bytecode::text(image, function, insn, labels),
     }
 }
 
@@ -41,7 +43,7 @@ pub fn text(image: &Image, function: &Function, insn: &Insn, labels: &BTreeMap<u
 #[must_use]
 pub fn lines(image: &Image, function: &Function, insns: &[Insn], labels: &BTreeMap<u64, String>) -> Vec<(u64, String)> {
     match image.arch {
-        Arch::X86_64 | Arch::Aarch64 => {
+        Arch::X86_64 | Arch::Aarch64 | Arch::Jvm | Arch::Cil => {
             insns.iter().map(|insn| (insn.address, text(image, function, insn, labels))).collect()
         }
         Arch::Wasm => wasm::statements(image, function, insns, labels),
@@ -65,6 +67,7 @@ pub fn condition(
         }
         Arch::Aarch64 => a64::condition(image, function, jump, setter, labels),
         Arch::Wasm => wasm::condition(image, function, jump, setter, labels),
+        Arch::Jvm | Arch::Cil => bytecode::condition(image, function, jump),
     }
 }
 
@@ -75,6 +78,7 @@ pub fn sets_flags(image: &Image, function: &Function, insn: &Insn) -> bool {
         Arch::X86_64 => x86::sets_flags(&x86::text(image, function, insn, &BTreeMap::new())),
         Arch::Aarch64 => a64::sets_flags(image, function, insn),
         Arch::Wasm => wasm::sets_flags(image, function, insn),
+        Arch::Jvm | Arch::Cil => insn.facts.writes.0 != 0,
     }
 }
 
@@ -83,7 +87,7 @@ pub(crate) fn reads_flags(image: &Image, function: &Function, insn: &Insn) -> bo
     match image.arch {
         Arch::X86_64 => x86::reads_flags(image, insn),
         Arch::Aarch64 => a64::reads_flags(&a64::text(image, function, insn, &BTreeMap::new())),
-        Arch::Wasm => false,
+        Arch::Wasm | Arch::Jvm | Arch::Cil => false,
     }
 }
 
@@ -92,7 +96,7 @@ pub(crate) fn reads_flags(image: &Image, function: &Function, insn: &Insn) -> bo
 pub fn mnemonic(arch: Arch, text: &str) -> &str {
     match arch {
         Arch::X86_64 => x86::mnemonic(text),
-        Arch::Aarch64 | Arch::Wasm => text.split_whitespace().next().unwrap_or_default(),
+        Arch::Aarch64 | Arch::Wasm | Arch::Jvm | Arch::Cil => text.split_whitespace().next().unwrap_or_default(),
     }
 }
 
@@ -102,6 +106,6 @@ pub fn register(arch: Arch, holder: Holder, packed: u8) -> String {
     match arch {
         Arch::X86_64 => x86::register(holder, packed),
         Arch::Aarch64 => a64::register(holder, packed),
-        Arch::Wasm => wasm::register(holder),
+        Arch::Wasm | Arch::Jvm | Arch::Cil => wasm::register(holder),
     }
 }

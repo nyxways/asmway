@@ -286,7 +286,7 @@ fn is_code(image: &Image, address: u64) -> bool {
 }
 
 fn scan(image: &Image, function: &Function, types: &Types) -> Scan {
-    if image.arch == Arch::Wasm {
+    if image.arch.is_stack() {
         return Scan::default();
     }
     let cfg = cfg::build(function.address, isa::decode(image, function));

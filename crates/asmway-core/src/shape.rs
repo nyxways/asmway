@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{
-    Arch, Block, Callee, Cfg, Check, CheckKind, Class, Facts, Flow, Image, Insn, Loop, Mem, Reg, RegSet, Shape, Spills,
+    Block, Callee, Cfg, Check, CheckKind, Class, Facts, Flow, Image, Insn, Loop, Mem, Reg, RegSet, Shape, Spills,
     VecSet,
 };
 use crate::turn::Turn;
@@ -240,7 +240,7 @@ fn shape(image: &Image, cfg: &Cfg, around: Option<&Loop>, own: &[usize], spills:
             }
             let Some(mem) = facts.mem else { continue };
             // WebAssembly has locals for what stays in registers, so its frame holds variables of the source.
-            let own = image.arch != Arch::Wasm && !spills.shared.contains(&index);
+            let own = !image.arch.is_stack() && !spills.shared.contains(&index);
             let stack = own && (mem.base == Some(Reg::SP) || (framed && mem.base == Some(Reg::BP)));
             if mem.read && !spill_load {
                 shape.loads = shape.loads.saturating_add(1);

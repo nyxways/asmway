@@ -76,6 +76,17 @@ impl State {
 #[must_use]
 pub fn of(image: &Image, function: &Function, cfg: &Cfg, types: &Types) -> Fields {
     let mut fields = Fields::new();
+    if image.arch.is_managed() {
+        // The operation itself names its field.
+        for op in crate::bytecode::ops(image, function) {
+            if matches!(op.act, crate::bytecode::Act::Field { .. })
+                && let Some(name) = &op.operand
+            {
+                fields.insert(op.address, name.to_string());
+            }
+        }
+        return fields;
+    }
     each(image, function, cfg, types, |insn, used| {
         if let Some(name) = used.name {
             fields.insert(insn.address, name);

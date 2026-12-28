@@ -657,7 +657,7 @@ impl<'a> Printer<'a> {
         let setter = self.flags_before(block, cfg.blocks.get(block).map_or(0, |b| b.end.saturating_sub(1)));
         let insn = setter.and_then(|at| cfg.insns.get(at));
         let (mut yes, mut no) = isa::condition(self.image, self.function, jump, insn, &self.addresses);
-        if let Some(insn) = insn.filter(|_| self.image.arch != Arch::Wasm) {
+        if let Some(insn) = insn.filter(|_| !self.image.arch.is_stack()) {
             (yes, no) = (self.named(yes, insn), self.named(no, insn));
         }
         let origin = setter.filter(|_| self.detail == Detail::Outline).and_then(|at| self.origin(at, &yes));

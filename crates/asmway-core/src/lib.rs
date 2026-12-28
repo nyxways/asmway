@@ -1,6 +1,7 @@
 //! Reads the machine code of builds, and knows where coding agents look for skills. Pure: bytes in, findings and text out.
 
 mod a64;
+pub mod bytecode;
 pub mod carry;
 pub mod cfg;
 pub mod chart;

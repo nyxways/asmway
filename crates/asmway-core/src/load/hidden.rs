@@ -122,7 +122,7 @@ impl Free {
                     }
                 }
             }
-            Arch::Wasm => {}
+            Arch::Wasm | Arch::Jvm | Arch::Cil => {}
         }
         uses
     }

@@ -2,6 +2,7 @@
 
 use super::{Index, Kind, Named, Source, Symbol, Use, UseKind};
 use crate::a64;
+use crate::bytecode::{self, Act};
 use crate::load::LOWEST_FIXED;
 use crate::model::{Arch, Class, Flow, Function, Image, Insn};
 use crate::{isa, names, parallel};
@@ -51,7 +52,10 @@ fn of(image: &Image, function: &Function) -> Found {
     for insn in &insns {
         found.add(image, function, insn);
     }
-    if image.arch != Arch::Wasm {
+    if image.arch.is_managed() {
+        handled(&mut found, image, function, &insns);
+    }
+    if !image.arch.is_stack() {
         for insn in unreached(image, function, &insns) {
             found.add(image, function, &insn);
         }
@@ -82,6 +86,22 @@ impl Found {
                 }
             }
         }
+    }
+}
+
+/// The calls, fields and method addresses of the operations that no jump of the method leads to: its handlers.
+fn handled(found: &mut Found, image: &Image, function: &Function, reached: &[Insn]) {
+    for op in bytecode::ops(image, function) {
+        if reached.binary_search_by_key(&op.address, |insn| insn.address).is_ok() {
+            continue;
+        }
+        let used = match op.act {
+            Act::Call { target: Some(target), .. } => Some((target, UseKind::Call)),
+            Act::Field { address, write, .. } => Some((address, if write { UseKind::Write } else { UseKind::Read })),
+            Act::MethodRef { address, .. } => Some((address, UseKind::Address)),
+            _ => None,
+        };
+        found.uses.extend(used.map(|(target, kind)| (op.address, target, kind)));
     }
 }
 
@@ -141,6 +161,10 @@ pub(super) fn gaps(image: &Image, function: &Function, reached: &[Insn], mut eac
 pub(crate) fn target(image: &Image, function: &Function, insn: &Insn) -> Option<u64> {
     let target = match image.arch {
         Arch::Wasm => return None,
+        Arch::Jvm | Arch::Cil => match bytecode::op(image, function, insn.address)?.act {
+            Act::Field { address, .. } | Act::MethodRef { address, .. } => address,
+            _ => return None,
+        },
         Arch::Aarch64 => a64::address_of(image, function, insn.address)?,
         Arch::X86_64 => match (insn.facts.mem, insn.facts.sets) {
             // With an index it is an element of what starts there.

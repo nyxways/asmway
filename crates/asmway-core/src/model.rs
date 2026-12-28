@@ -34,6 +34,14 @@ pub struct Image {
     pub windows: bool,
     /// What only a WebAssembly module has.
     pub wasm: Option<Wasm>,
+    /// The operations of JVM bytecode and CIL.
+    pub bytecode: Option<Bytecode>,
+}
+
+/// The methods by the address that they start at.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bytecode {
+    pub methods: BTreeMap<u64, crate::bytecode::Method>,
 }
 
 /// Data with a name.
@@ -53,6 +61,21 @@ pub enum Arch {
     X86_64,
     Aarch64,
     Wasm,
+    Jvm,
+    Cil,
+}
+
+impl Arch {
+    /// Whether the code works on a stack of values and has no registers of a processor.
+    #[must_use]
+    pub fn is_stack(self) -> bool {
+        matches!(self, Self::Wasm | Self::Jvm | Self::Cil)
+    }
+
+    #[must_use]
+    pub fn is_managed(self) -> bool {
+        matches!(self, Self::Jvm | Self::Cil)
+    }
 }
 
 /// The declarations that the code of a module refers to by index.

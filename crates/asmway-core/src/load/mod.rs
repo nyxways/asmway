@@ -1,6 +1,7 @@
 //! From the bytes of a file to an `Image`.
 
 mod archive;
+mod class;
 mod codeview_types;
 mod coff_lines;
 mod dwarf;
@@ -8,6 +9,7 @@ mod dwarf_types;
 pub(crate) mod eh_frame;
 mod elf;
 mod hidden;
+mod managed;
 mod msf;
 mod object_file;
 mod pdb;
@@ -15,6 +17,7 @@ mod pdb_lines;
 mod pdb_types;
 pub(crate) mod pe;
 mod wasm;
+mod zip;
 
 use std::collections::BTreeMap;
 
@@ -80,6 +83,8 @@ pub fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError> {
         Kind::Object => object_file::load(file, object_file::BASE).map(|(image, _)| image),
         Kind::Archive => archive::load(file),
         Kind::Wasm => wasm::load(file),
+        Kind::Class => class::load_class(file).map(|(image, _)| image),
+        Kind::Jar => class::load_jar(file).map(|(image, _)| image),
     }
 }
 
@@ -95,6 +100,8 @@ pub fn lines(file: &[u8], debug: Option<&[u8]>, image: &Image) -> Result<Lines, 
         (Kind::Archive, _) => archive::lines(file),
         (Kind::Object, _) => object_lines(file, image),
         (Kind::Elf, _) => dwarf::lines(file, image),
+        (Kind::Class, _) => class::load_class(file).map(|(_, lines)| lines),
+        (Kind::Jar, _) => class::load_jar(file).map(|(_, lines)| lines),
     }
 }
 
@@ -113,6 +120,7 @@ pub fn types(file: &[u8], debug: Option<&[u8]>, image: &Image) -> Result<Types, 
         (Kind::Archive, _) => archive::types(file),
         (Kind::Object, _) => object_types(file, image),
         (Kind::Elf, _) => elf_types(file, image),
+        (Kind::Class | Kind::Jar, _) => Ok(Types::default()),
     }
 }
 
@@ -141,6 +149,15 @@ pub fn parts(file: &[u8], debug: Option<&[u8]>, with_types: bool) -> Result<Load
         let ((image, lines), types) =
             both(|| both(|| pe::load(file, Some(debug)), || pdb_lines::lines(debug, base)), types);
         return Ok(Loaded { image: image?, lines, types });
+    }
+    let managed = match kind(file)? {
+        Kind::Class => Some(class::load_class(file)?),
+        Kind::Jar => Some(class::load_jar(file)?),
+        _ => None,
+    };
+    // Both come from one reading there.
+    if let Some((image, lines)) = managed {
+        return Ok(Loaded { image, lines: Ok(lines), types: with_types.then(|| Ok(Types::default())) });
     }
     let image = load(file, debug)?;
     let of_types = || with_types.then(|| types(file, debug, &image));
@@ -171,6 +188,8 @@ enum Kind {
     /// Object files in one file: `.rlib`, `.lib`, `.a`.
     Archive,
     Wasm,
+    Class,
+    Jar,
 }
 
 /// The machines that are read, as COFF and PE number them and as ELF does.
@@ -180,6 +199,13 @@ const ELF_MACHINES: [u16; 2] = [62, 183];
 fn kind(file: &[u8]) -> Result<Kind, LoadError> {
     if file.starts_with(b"\0asm") {
         return Ok(Kind::Wasm);
+    }
+    // A fat file of macOS starts the same way, with a small count where this has the version.
+    if file.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) && file.get(7).is_some_and(|&version| version >= 45) {
+        return Ok(Kind::Class);
+    }
+    if file.starts_with(b"PK\x03\x04") {
+        return Ok(Kind::Jar);
     }
     if file.starts_with(b"!<arch>\n") {
         return Ok(Kind::Archive);
