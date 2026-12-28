@@ -44,6 +44,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "asmway-jvm-agent"
+version = "0.6.1"
+
+[[package]]
 name = "asmway-watch"
 version = "0.6.1"
 dependencies = [

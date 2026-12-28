@@ -8,7 +8,7 @@ pub mod cycles;
 pub mod eventpipe;
 mod frames;
 pub mod heap;
-pub mod jfr;
+pub mod jvm;
 pub mod profile;
 pub mod saved;
 pub mod shares;

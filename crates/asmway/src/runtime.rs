@@ -14,8 +14,8 @@ use asmway_core::run::calls::Paths;
 use asmway_core::run::eventpipe::{self, Stop};
 use asmway_core::run::profile::Samples;
 use asmway_core::run::unwind::{Table, Unwinder};
-use asmway_core::run::{jfr, wasmtime};
-use asmway_watch::{Program, Seen, WatchError};
+use asmway_core::run::{jvm, wasmtime};
+use asmway_watch::{Module, Program, Sampled, Seen, WatchError};
 
 use crate::watch::name_functions;
 
@@ -113,35 +113,12 @@ pub(crate) fn dotnet(
     let recording = folder.join("run.nettrace");
     // Modules, the methods that the JIT makes, and their offsets in the IL.
     let program = dotnet_program(command, "Microsoft-Windows-DotNETRuntime:0x20018:5", &recording, cores)?;
-    let (mut stops, mut code, mut loaded) = (Vec::new(), BTreeMap::new(), Vec::new());
-    let mut keep = |seen: Seen<'_>| match seen {
-        Seen::Module(module) => loaded.push(module.clone()),
-        Seen::Code { base, bytes } => {
-            code.insert(base, bytes.to_vec());
-        }
-        Seen::Stopped(stopped) => {
-            let used = stopped.stack.len().min(STACK);
-            let stack = stopped.stack.get(..used).unwrap_or_default().to_vec();
-            stops.push(Stop { address: stopped.address, registers: stopped.registers, stack });
-        }
-    };
-    let run = asmway_watch::sample(&program, INTERVAL, &mut keep).map_err(|e| explain(&e));
-    let read = run.and_then(|run| {
-        let mut unwinder = Unwinder::default();
-        let mut modules = Vec::new();
-        for (number, module) in loaded.iter().enumerate() {
-            let table = fs::read(&module.path).ok().and_then(|file| Table::read(&file));
-            unwinder.add(number, module.base, module.size, table);
-            let name = module.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            modules.push((module.base, name));
-        }
-        let copied = |address: u64, size: usize| {
-            let (base, bytes) = code.range(..=address).next_back()?;
-            let at = usize::try_from(address - base).ok()?;
-            Some(bytes.get(at..at.checked_add(size)?)?.to_vec())
-        };
+    let watched = watch(&program, explain);
+    let read = watched.and_then(|watched| {
+        let (run, unwinder, modules) = (&watched.run, watched.unwinder(), watched.modules());
+        let copied = |address, size| watched.code(address, size);
         let trace = recording_of(&recording)?;
-        let (samples, mut paths) = eventpipe::read(&trace, image, file, &stops, unwinder, &modules, copied)
+        let (samples, mut paths) = eventpipe::read(&trace, image, file, &watched.stops, unwinder, &modules, copied)
             .ok_or_else(|| "could not read what the runtime recorded".to_owned())?;
         name_functions(&mut paths, &run.modules, &mut BTreeMap::new());
         Ok((samples, paths, run.time))
@@ -218,6 +195,93 @@ pub(crate) fn wasm(
     read
 }
 
+/// What the watcher saw of one run of a runtime.
+struct Watched {
+    run: Sampled,
+    stops: Vec<Stop>,
+    /// Code of no module by the address of each copied part.
+    code: BTreeMap<u64, Vec<u8>>,
+    loaded: Vec<Module>,
+}
+
+impl Watched {
+    fn code(&self, address: u64, size: usize) -> Option<Vec<u8>> {
+        let (base, bytes) = self.code.range(..=address).next_back()?;
+        let at = usize::try_from(address - base).ok()?;
+        Some(bytes.get(at..at.checked_add(size)?)?.to_vec())
+    }
+
+    /// Knows the modules of the files, by their place in `loaded`.
+    fn unwinder(&self) -> Unwinder {
+        let mut unwinder = Unwinder::default();
+        for (number, module) in self.loaded.iter().enumerate() {
+            let table = fs::read(&module.path).ok().and_then(|file| Table::read(&file));
+            unwinder.add(number, module.base, module.size, table);
+        }
+        unwinder
+    }
+
+    fn modules(&self) -> Vec<(u64, String)> {
+        let name = |module: &Module| module.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.loaded.iter().map(|module| (module.base, name(module))).collect()
+    }
+}
+
+fn watch(program: &Program, explain: impl Fn(&WatchError) -> String) -> Result<Watched, String> {
+    let (mut stops, mut code, mut loaded) = (Vec::new(), BTreeMap::new(), Vec::new());
+    let mut keep = |seen: Seen<'_>| match seen {
+        Seen::Module(module) => loaded.push(module.clone()),
+        Seen::Code { base, bytes } => {
+            code.insert(base, bytes.to_vec());
+        }
+        Seen::Stopped(stopped) => {
+            let used = stopped.stack.len().min(STACK);
+            let stack = stopped.stack.get(..used).unwrap_or_default().to_vec();
+            stops.push(Stop { address: stopped.address, registers: stopped.registers, stack });
+        }
+    };
+    let run = asmway_watch::sample(program, INTERVAL, &mut keep).map_err(|e| explain(&e))?;
+    Ok(Watched { run, stops, code, loaded })
+}
+
+/// Runs `command`, which starts a JVM, with the agent that writes `what`, and gives what it wrote to `then`.
+fn with_agent<T>(
+    command: &[String],
+    what: &str,
+    cores: Option<u64>,
+    then: impl FnOnce(&Program) -> Result<Box<dyn FnOnce(&str) -> Option<T>>, String>,
+) -> Result<T, String> {
+    let example = "give the command that runs it after --, such as\n  asmway profile app.jar -- java -jar app.jar";
+    let Some((first, rest)) = command.split_first() else { return Err(example.to_owned()) };
+    if Path::new(first).file_stem().is_none_or(|stem| stem != "java" && stem != "javaw") {
+        return Err(format!("{first} is not java: {example}"));
+    }
+    if asmway_watch::JVM_AGENT.is_empty() {
+        return Err("this asmway was built without the agent of the JVM".to_owned());
+    }
+    let folder = folder()?;
+    let agent = folder.join(if cfg!(windows) { "agent.dll" } else { "agent.so" });
+    let report = folder.join("jvm.txt");
+    let read =
+        fs::write(&agent, asmway_watch::JVM_AGENT).map_err(|e| format!("{}: {e}", agent.display())).and_then(|()| {
+            let mut option = OsString::from("-agentpath:");
+            option.push(&agent);
+            option.push(format!("={what},"));
+            option.push(&report);
+            // Where the code that the JIT made is, also between its stops.
+            let mut args: Vec<OsString> =
+                vec!["-XX:+UnlockDiagnosticVMOptions".into(), "-XX:+DebugNonSafepoints".into(), option];
+            args.extend(rest.iter().map(OsString::from));
+            let read = then(&Program { path: find(first)?, args, env: Vec::new(), cores })?;
+            let text =
+                fs::read(&report).map_err(|_| "java did not load the agent: it needs JDK 11 or newer".to_owned())?;
+            read(&String::from_utf8_lossy(&text)).ok_or_else(|| "could not read what the agent wrote".to_owned())
+        });
+    // What is left behind is in the folder for temporary files. The JVM has the library no longer.
+    let _ = fs::remove_dir_all(&folder);
+    read
+}
+
 /// What one run of `command`, which starts a JVM, allocated.
 pub(crate) fn java_allocations(
     command: &[String],
@@ -225,70 +289,29 @@ pub(crate) fn java_allocations(
     cores: Option<u64>,
     explain: impl Fn(&WatchError) -> String,
 ) -> Result<Vec<Allocation>, String> {
-    let event = "jdk.ObjectAllocationSample";
-    let (printed, _) = recorded_by_java(command, &format!("{event}#throttle=1000/s"), event, cores, explain)?;
-    jfr::allocations(&printed, image).ok_or_else(|| "jfr: could not read what it printed".to_owned())
+    let image = image.clone();
+    with_agent(command, "alloc", cores, |program| {
+        asmway_watch::sample(program, SELDOM, &mut |_| {}).map_err(|e| explain(&e))?;
+        Ok(Box::new(move |text: &str| jvm::allocations(text, &image)))
+    })
 }
 
-/// One run of `command`, which starts a JVM, and where it was: the samples, the calls and the processor time.
+/// One run of `command`, which starts a JVM, and where it was.
 pub(crate) fn java(
     command: &[String],
     image: &Image,
     cores: Option<u64>,
     explain: impl Fn(&WatchError) -> String,
 ) -> Result<Run, String> {
-    let event = "jdk.ExecutionSample";
-    let (printed, time) = recorded_by_java(command, &format!("{event}#period=1ms"), event, cores, explain)?;
-    let (samples, paths) =
-        jfr::read(&printed, image).ok_or_else(|| "jfr: could not read what it printed".to_owned())?;
-    Ok((samples, paths, time))
-}
-
-/// Runs `command`, which starts a JVM, with a recording that `setting` adds to, and gives its events of the kind `event`
-/// as JSON, with the processor time.
-fn recorded_by_java(
-    command: &[String],
-    setting: &str,
-    event: &str,
-    cores: Option<u64>,
-    explain: impl Fn(&WatchError) -> String,
-) -> Result<(Vec<u8>, Duration), String> {
-    let example = "give the command that runs it after --, such as\n  asmway profile app.jar -- java -jar app.jar";
-    let Some((first, rest)) = command.split_first() else { return Err(example.to_owned()) };
-    let is_java = Path::new(first).file_stem().is_some_and(|stem| stem == "java" || stem == "javaw");
-    if !is_java {
-        return Err(format!("{first} is not java: {example}"));
-    }
-    let java = find(first)?;
-    let folder = folder()?;
-    let recording = folder.join("run.jfr");
-    let mut args: Vec<OsString> = [
-        "-XX:+UnlockDiagnosticVMOptions".to_owned(),
-        // Where the code that the JIT made is, also between its stops.
-        "-XX:+DebugNonSafepoints".to_owned(),
-        "-Xlog:jfr*=off".to_owned(),
-        format!("-XX:StartFlightRecording=filename={},settings=profile,{setting},dumponexit=true", recording.display()),
-    ]
-    .into_iter()
-    .map(OsString::from)
-    .collect();
-    args.extend(rest.iter().map(OsString::from));
-    let program = Program { path: java.clone(), args, env: Vec::new(), cores };
-    let run = asmway_watch::sample(&program, SELDOM, &mut |_| {}).map_err(|e| explain(&e));
-    let read = run.and_then(|run| {
-        if !recording.is_file() {
-            return Err("java recorded nothing: it needs JDK 17 or newer, and has to end by itself".to_owned());
-        }
-        let beside = java.with_file_name(if cfg!(windows) { "jfr.exe" } else { "jfr" });
-        let jfr = if beside.is_file() { beside } else { find("jfr")? };
-        let printed = Command::new(&jfr)
-            .args(["print", "--json", "--events", event])
-            .arg(&recording)
-            .output()
-            .map_err(|e| format!("{}: {e}", jfr.display()))?;
-        Ok((printed.stdout, run.time))
-    });
-    // What is left behind is in the folder for temporary files.
-    let _ = fs::remove_dir_all(&folder);
-    read
+    let image = image.clone();
+    with_agent(command, "code", cores, |program| {
+        let watched = watch(program, explain)?;
+        Ok(Box::new(move |text: &str| {
+            let copied = |address, size| watched.code(address, size);
+            let (samples, mut paths) =
+                jvm::read(text, &image, &watched.stops, watched.unwinder(), &watched.modules(), copied)?;
+            name_functions(&mut paths, &watched.run.modules, &mut BTreeMap::new());
+            Some((samples, paths, watched.run.time))
+        }))
+    })
 }

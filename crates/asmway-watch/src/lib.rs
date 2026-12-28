@@ -18,6 +18,9 @@ use std::time::Duration;
 
 use x64::is_call;
 
+/// The library of the agent that writes where the JVM puts its code, for `-agentpath`. Empty: none for this target.
+pub const JVM_AGENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/jvm-agent.bin"));
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
     pub path: PathBuf,

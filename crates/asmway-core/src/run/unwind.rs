@@ -133,7 +133,13 @@ impl Table {
     /// its bytes: what its first instructions do to the stack. The function is taken to start at offset 0.
     #[must_use]
     pub fn of_prologue(code: &[u8]) -> Self {
-        Self(Kind::Pe(Exceptions::of_prologue(code)))
+        Self(Kind::Pe(Exceptions::of_prologue(code, false)))
+    }
+
+    /// As `of_prologue`, where a check of what it was called with stands before the frame is set up.
+    #[must_use]
+    pub fn after_entry(code: &[u8]) -> Self {
+        Self(Kind::Pe(Exceptions::of_prologue(code, true)))
     }
 
     /// `None` when it is no PE or ELF file for x86-64 with unwind data.
@@ -156,7 +162,7 @@ const PROLOGUE: usize = 32;
 
 impl Exceptions {
     /// Unwind data as a PE file has it, made from the instructions that set up the frame.
-    fn of_prologue(code: &[u8]) -> Self {
+    fn of_prologue(code: &[u8], entry: bool) -> Self {
         // The codes of each instruction, with the offset after it.
         let mut steps: Vec<(u8, Vec<u8>)> = Vec::new();
         let mut frame = 0;
@@ -210,6 +216,7 @@ impl Exceptions {
                 | Mnemonic::Movups
                 | Mnemonic::Nop
                     if to != Register::RSP && to != Register::RBP => {}
+                _ if entry && steps.is_empty() => {}
                 _ => break,
             }
         }

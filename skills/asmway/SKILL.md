@@ -19,7 +19,7 @@ A jar, a class or a .NET assembly is read as it is, no debug information is need
 asmway diff old.jar new.jar                  # calls, allocations (`new T`) and boxing that appeared in loops
 asmway refs mod.jar Player.health            # who reads and writes a field
 asmway unused mod.jar                        # fields that nothing reads; reflection is not seen
-asmway profile app.jar --save p.json -- java -jar app.jar   # where the time goes; JDK 17 or newer
+asmway profile app.jar --save p.json -- java -jar app.jar   # where the time goes; JDK 11 or newer
 asmway show app.jar <method> --profile p.json --hot
 asmway profile App.dll -- dotnet App.dll     # .NET 5 or newer
 asmway profile app.wasm -- wasmtime run app.wasm   # the time of a module; wasm also has unused results
@@ -41,7 +41,7 @@ asmway diff old/app.exe new/app.exe --profile old.json        # what the change 
 asmway cycles old/app.exe new/app.exe --runs 30 -- <arguments>  # whether it is faster
 ```
 
-- Java: give `profile` the file that the command runs, and the whole `java` command after `--`. The program has to end by itself. JFR takes few samples, so let it work for some seconds or use `--runs`.
+- Java: give `profile` the file that the command runs, and the whole `java` command after `--`. The program has to end by itself. Who called is known up to the first method that the JVM interprets.
 - .NET: a method that the JIT inlined has its time in its caller. Build before profiling: `dotnet run` is refused.
 - Names of `coreclr.dll`, `ucrtbase.dll` and other files of Microsoft: `asmway symbols <that file>` once.
 - `profile` first: work on what takes the time. It counts the time of the program itself, not of processes it starts or waits for; when a command is slow and its profile is small, look there.
