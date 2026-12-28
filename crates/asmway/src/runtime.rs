@@ -12,9 +12,9 @@ use asmway_core::model::Image;
 use asmway_core::run::alloc::Allocation;
 use asmway_core::run::calls::Paths;
 use asmway_core::run::eventpipe::{self, Loaded, Stop};
-use asmway_core::run::jfr;
 use asmway_core::run::profile::Samples;
 use asmway_core::run::unwind::Path as Unwound;
+use asmway_core::run::{jfr, wasmtime};
 use asmway_watch::{Program, WatchError};
 
 use crate::watch::{name_functions, unwound};
@@ -132,6 +132,73 @@ pub(crate) fn dotnet(
         Ok((samples, paths, run.time))
     });
     // What is left behind is in the folder for temporary files.
+    let _ = fs::remove_dir_all(&folder);
+    read
+}
+
+/// One run of `command`, which has wasmtime run the module `file`.
+pub(crate) fn wasm(
+    command: &[String],
+    image: &Image,
+    file: &str,
+    cores: Option<u64>,
+    explain: impl Fn(&WatchError) -> String,
+) -> Result<Run, String> {
+    let example = "give the command that runs it after --, such as\n  asmway profile app.wasm -- wasmtime run app.wasm";
+    let Some((first, rest)) = command.split_first() else { return Err(example.to_owned()) };
+    if Path::new(first).file_stem().is_none_or(|stem| stem != "wasmtime") {
+        return Err(format!("{first} is not wasmtime: {example}"));
+    }
+    let rest = rest.strip_prefix(&["run".to_owned()]).unwrap_or(rest);
+    let is_module = |word: &String| Path::new(word).extension().is_some_and(|end| end.eq_ignore_ascii_case("wasm"));
+    let at = rest.iter().position(is_module).ok_or_else(|| example.to_owned())?;
+    let (options, module) = rest.split_at(at);
+    let Some((module, arguments)) = module.split_first() else { return Err(example.to_owned()) };
+    if fs::read(module).ok() != fs::read(file).ok() {
+        return Err(format!("{module} is not the file {file} that is looked at"));
+    }
+    // Those that change the code are for the compiler too.
+    let mut compiled = Vec::new();
+    let mut words = options.iter();
+    while let Some(word) = words.next() {
+        if ["-W", "-C", "-O", "-D", "--wasm", "--codegen", "--optimize", "--debug"].iter().any(|f| word == f) {
+            compiled.push(word);
+            compiled.extend(words.next());
+        } else if ["-W", "-C", "-O", "-D"].iter().any(|flag| word.starts_with(flag)) {
+            compiled.push(word);
+        }
+    }
+    let wasmtime = find(first)?;
+    let folder = folder()?;
+    let (code, recording) = (folder.join("run.cwasm"), folder.join("run.json"));
+    // The profiler needs the checks that it samples at, so the code is compiled with them.
+    let checks = ["-W", "epoch-interruption=y"];
+    let tool = |command: &mut Command| {
+        let out = command.output().map_err(|e| format!("{}: {e}", wasmtime.display()))?;
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        if out.status.success() { Ok(out.stdout) } else { Err(format!("wasmtime: {}", said.trim())) }
+    };
+    let read =
+        tool(Command::new(&wasmtime).arg("compile").args(&compiled).args(checks).arg(module).arg("-o").arg(&code))
+            .and_then(|_| {
+                let mut args: Vec<OsString> = ["run", "--allow-precompiled"].into_iter().map(OsString::from).collect();
+                let mut profile = OsString::from("--profile=guest,");
+                profile.push(&recording);
+                profile.push(",1ms");
+                args.push(profile);
+                args.extend(options.iter().map(OsString::from));
+                args.extend(checks.map(OsString::from));
+                args.push(code.clone().into_os_string());
+                args.extend(arguments.iter().map(OsString::from));
+                let program = Program { path: wasmtime.clone(), args, env: Vec::new(), cores };
+                let run = asmway_watch::sample(&program, SELDOM, &mut |_| {}).map_err(|e| explain(&e))?;
+                let profile = fs::read(&recording)
+                    .map_err(|_| "wasmtime recorded nothing: the program has to end by itself".to_owned())?;
+                let map = tool(Command::new(&wasmtime).args(["objdump", "--addresses", "--addrmap"]).arg(&code))?;
+                let (samples, paths) = wasmtime::read(&profile, &String::from_utf8_lossy(&map), image)
+                    .ok_or_else(|| "could not read what wasmtime recorded".to_owned())?;
+                Ok((samples, paths, run.time))
+            });
     let _ = fs::remove_dir_all(&folder);
     read
 }

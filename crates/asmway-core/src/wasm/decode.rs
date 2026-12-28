@@ -987,7 +987,11 @@ mod tests {
     fn calls() {
         let mut image = image(
             &[0x10, 0x00, 0x0B],
-            Wasm { types: vec![Signature { takes: 0, gives: 0 }], functions: vec![(0, 0x1000), (0, 0x100)] },
+            Wasm {
+                reached: Default::default(),
+                types: vec![Signature { takes: 0, gives: 0 }],
+                functions: vec![(0, 0x1000), (0, 0x100)],
+            },
         );
         assert_eq!(flows(&run(&image, 3)), [(0x100, Flow::Call(Some(0x1000))), (0x102, Flow::Return)]);
         image.names.insert(0x1000, "abort".to_owned());

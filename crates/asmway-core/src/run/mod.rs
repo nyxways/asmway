@@ -15,3 +15,4 @@ pub mod shares;
 pub mod stacks;
 pub mod trace;
 pub mod unwind;
+pub mod wasmtime;

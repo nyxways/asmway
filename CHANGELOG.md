@@ -10,6 +10,7 @@ All notable changes to this project are written here. The format follows [Keep a
 - `profile` shows the time of a Java program by method and loop, taken with the recorder of the JVM: `asmway profile app.jar -- java -jar app.jar`.
 - `profile` shows the time of a .NET program by method and loop, with the time of the native code that each method called: `asmway profile App.dll -- dotnet App.dll`.
 - `profile --allocations` shows what a Java or .NET program allocates, by method, type and line.
+- `profile` shows the time of a WebAssembly module that wasmtime runs, and `unused` its results that no caller uses.
 - .NET assemblies are read the same way, with the portable PDB beside them or in them.
 
 ## [0.6.1] - 2026-12-28

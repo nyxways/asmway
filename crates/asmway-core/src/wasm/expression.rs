@@ -635,6 +635,7 @@ mod tests {
             segments: vec![segment],
             names: [(0x500, "mix".to_owned()), (0x600, "sink".to_owned())].into(),
             wasm: Some(Wasm {
+                reached: Default::default(),
                 types: vec![Signature { takes: 2, gives: 1 }, Signature { takes: 1, gives: 0 }],
                 functions: vec![(0, 0x500), (1, 0x600)],
             }),

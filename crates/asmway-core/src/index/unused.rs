@@ -81,6 +81,9 @@ impl Index<'_> {
     #[must_use]
     pub fn unused(&self, types: &Types, profile: Option<&Profile>) -> Unused {
         let Some(image) = self.files.first().map(|file| file.image) else { return Unused::default() };
+        if let Some(wasm) = &image.wasm {
+            return super::unused_wasm::unused(self, image, wasm, profile);
+        }
         if let Some(bytecode) = &image.bytecode {
             return super::unused_bytecode::unused(self, bytecode, profile);
         }
@@ -102,7 +105,7 @@ impl Index<'_> {
         }
     }
 
-    fn is_users(&self, address: u64) -> bool {
+    pub(super) fn is_users(&self, address: u64) -> bool {
         self.files.first().is_none_or(|file| {
             file.lines.ranges.is_empty() || named_frames(file.lines, address).iter().any(|frame| frame.1)
         })

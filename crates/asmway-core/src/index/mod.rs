@@ -8,6 +8,7 @@ mod results;
 mod unused;
 mod unused_bytecode;
 mod unused_report;
+mod unused_wasm;
 mod uses;
 
 use std::collections::HashMap;

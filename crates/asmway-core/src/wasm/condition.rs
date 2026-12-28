@@ -89,7 +89,11 @@ mod tests {
     fn words(ops: &[Operator]) -> Option<(String, String)> {
         let image = Image {
             names: [(0x500, "mix".to_owned())].into(),
-            wasm: Some(Wasm { types: vec![Signature { takes: 1, gives: 1 }], functions: vec![(0, 0x500)] }),
+            wasm: Some(Wasm {
+                reached: Default::default(),
+                types: vec![Signature { takes: 1, gives: 1 }],
+                functions: vec![(0, 0x500)],
+            }),
             ..Image::default()
         };
         test(&image, ops)

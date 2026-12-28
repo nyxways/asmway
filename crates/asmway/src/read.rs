@@ -5,7 +5,7 @@ use std::path::Path;
 use std::thread;
 
 use asmway_core::index::{self, Index, Source};
-use asmway_core::model::{Arch, Evidence, Image};
+use asmway_core::model::{Evidence, Image};
 use asmway_core::run::shares::{self, Profile};
 use asmway_core::show::Detail;
 use asmway_core::{
@@ -89,9 +89,6 @@ pub(crate) fn unused(args: &Args) -> Result<String, String> {
     let [file] = args.plain.as_slice() else { return Err(args.needs("a file")) };
     let (build, types) = open_with_types(file)?;
     let image = &build.image;
-    if image.arch == Arch::Wasm {
-        return Err(format!("{file}: unused does not read WebAssembly"));
-    }
     let profile = args.value("--profile").map(|path| profile_of(path, image)).transpose()?;
     let index = Index::of_names(vec![Source { name: file, image, lines: &build.lines }]);
     let found = index.unused(&types, profile.as_ref());

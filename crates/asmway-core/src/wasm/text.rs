@@ -221,7 +221,11 @@ mod tests {
             arch: Arch::Wasm,
             segments: vec![segment(0x100, code, true), segment(0x2000, &[0; 16], false)],
             names: [(0x500, "_ZN3foo3bar17h05af221e174051e9E".to_owned())].into(),
-            wasm: Some(Wasm { types: vec![Signature { takes: 0, gives: 0 }], functions: vec![(0, 0x500)] }),
+            wasm: Some(Wasm {
+                reached: Default::default(),
+                types: vec![Signature { takes: 0, gives: 0 }],
+                functions: vec![(0, 0x500)],
+            }),
             ..Image::default()
         };
         let function = Function { address: 0x100, size: code.len() as u64, name: None };

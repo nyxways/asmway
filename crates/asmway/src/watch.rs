@@ -259,7 +259,7 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
     }
     // Two saved profiles are compared by the names of the file, which both have.
     let plain = Image { given: Given::default(), ..image.clone() };
-    let managed = image.arch.is_managed();
+    let managed = image.arch.is_stack();
     if managed && args.has("--counters") {
         return Err("--counters goes with native programs".to_owned());
     }
@@ -272,6 +272,7 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
             let cores = args.value("--cores").map(cores).transpose()?;
             let (hits, paths, run_time) = match image.arch {
                 Arch::Jvm => runtime::java(&args.after, image, cores, explain)?,
+                Arch::Wasm => runtime::wasm(&args.after, image, path, cores, explain)?,
                 _ => runtime::dotnet(&args.after, image, &own, cores, explain)?,
             };
             samples.add(&hits);
@@ -312,6 +313,11 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
         return Ok(with_legend(places::measured(&samples, time) + &text, [&build]).into());
     }
     let mut out = places::text(image, lines, &samples, &times(image, lines, &all), time, FUNCTIONS);
+    if image.arch == Arch::Wasm {
+        out.push_str(
+            "\nSamples are taken where a function starts or a loop turns: instructions in them are not told apart.\n",
+        );
+    }
     if image.arch == Arch::Jvm {
         out.push_str(
             "\nThe shares are of Java code that runs: native code and the work of the JVM itself are not sampled.\n",

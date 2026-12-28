@@ -1,6 +1,6 @@
 ---
 name: asmway
-description: "Analyzes compiled code with the asmway command: the machine code of native builds (exe, dll, ELF, object, rlib, wasm) and the bytecode of Java and Kotlin (class, jar) and of C# and other .NET languages (dll with IL). Compares two builds, follows who calls a function or reads a field, finds unused code, and shows where a native, Java or .NET program spends its time. Use when making a program faster, when checking what a source change did to the compiled code, when asking why a loop is slow or not vectorized, when looking for allocations, boxing, garbage or wasted memory, and when looking into a jar, a mod or a .NET assembly."
+description: "Analyzes compiled code with the asmway command: the machine code of native builds (exe, dll, ELF, object, rlib, wasm) and the bytecode of Java and Kotlin (class, jar) and of C# and other .NET languages (dll with IL). Compares two builds, follows who calls a function or reads a field, finds unused code, and shows where a native, Java, .NET or wasmtime program spends its time. Use when making a program faster, when checking what a source change did to the compiled code, when asking why a loop is slow or not vectorized, when looking for allocations, boxing, garbage or wasted memory, and when looking into a jar, a mod or a .NET assembly."
 ---
 
 # asmway
@@ -22,6 +22,7 @@ asmway unused mod.jar                        # fields that nothing reads; reflec
 asmway profile app.jar --save p.json -- java -jar app.jar   # where the time goes; JDK 17 or newer
 asmway show app.jar <method> --profile p.json --hot
 asmway profile App.dll -- dotnet App.dll     # .NET 5 or newer
+asmway profile app.wasm -- wasmtime run app.wasm   # the time of a module; wasm also has unused results
 asmway profile app.jar --allocations -- java -jar app.jar   # what is allocated, by method, type and line
 asmway calls mod.jar Level.tick --down 2
 asmway diff old/Game.dll new/Game.dll        # .NET: build with -c Release both times

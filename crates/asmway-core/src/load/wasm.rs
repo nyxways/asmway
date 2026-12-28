@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use wasmparser::{CompositeInnerType, Encoding, ExternalKind, KnownCustom, Name, Parser, Payload, TypeRef};
+use wasmparser::{
+    CompositeInnerType, ElementItems, Encoding, ExternalKind, KnownCustom, Name, Operator, Parser, Payload, TypeRef,
+};
 
 use super::LoadError;
 use crate::model::{Arch, Function, Image, Segment, Signature, Wasm};
@@ -19,6 +21,7 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
     let mut bodies = Vec::new();
     let mut segments = Vec::new();
     let mut exported = BTreeMap::new();
+    let mut reached: Vec<u32> = Vec::new();
     let mut named = BTreeMap::new();
 
     for payload in Parser::new(0).parse_all(file) {
@@ -54,8 +57,33 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
                     if matches!(export.kind, ExternalKind::Func | ExternalKind::FuncExact) && !export.name.is_empty() {
                         exported.entry(export.index).or_insert(export.name);
                     }
+                    if matches!(export.kind, ExternalKind::Func | ExternalKind::FuncExact) {
+                        reached.push(export.index);
+                    }
                 }
             }
+            Payload::ElementSection(reader) => {
+                for element in reader {
+                    match element.map_err(damaged)?.items {
+                        ElementItems::Functions(functions) => {
+                            for index in functions {
+                                reached.push(index.map_err(damaged)?);
+                            }
+                        }
+                        ElementItems::Expressions(_, expressions) => {
+                            for expression in expressions {
+                                let operators = expression.map_err(damaged)?.get_operators_reader();
+                                for operator in operators {
+                                    if let Operator::RefFunc { function_index } = operator.map_err(damaged)? {
+                                        reached.push(function_index);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Payload::StartSection { func, .. } => reached.push(func),
             Payload::CodeSectionStart { unchecked_range, .. } => {
                 let start = usize::try_from(unchecked_range.start).map_err(damaged)?;
                 let end = usize::try_from(unchecked_range.end).map_err(damaged)?;
@@ -119,7 +147,11 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
         functions,
         base: 0,
         names,
-        wasm: Some(Wasm { types, functions: index_space }),
+        wasm: Some(Wasm {
+            reached: reached.iter().filter_map(|&at| Some(index_space.get(at as usize)?.1)).collect(),
+            types,
+            functions: index_space,
+        }),
         ..Image::default()
     })
 }

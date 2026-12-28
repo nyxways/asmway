@@ -206,6 +206,7 @@ pub(crate) const COMMANDS: [Command; 17] = [
             "<program> [options] [-- <arguments>]",
             "<jar or class> [options] -- java <arguments>",
             "<assembly> [options] -- dotnet <arguments>",
+            "<module> [options] -- wasmtime run <module> <arguments>",
             "<saved file> --callers <function>",
             "<old saved file> <new saved file>",
         ],

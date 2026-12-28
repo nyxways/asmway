@@ -95,6 +95,8 @@ impl Arch {
 /// The declarations that the code of a module refers to by index.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Wasm {
+    /// The functions that code beside the direct calls can get to: exported ones, and those of tables.
+    pub reached: BTreeSet<u64>,
     /// How many values each type takes and gives.
     pub types: Vec<Signature>,
     /// The type and the address of each function, imported ones first, as the index space has them. The code of a
