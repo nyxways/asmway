@@ -6,6 +6,7 @@ pub mod counters;
 pub mod cycles;
 mod frames;
 pub mod heap;
+pub mod jfr;
 pub mod profile;
 pub mod saved;
 pub mod shares;

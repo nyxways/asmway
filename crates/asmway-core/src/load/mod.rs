@@ -1,7 +1,7 @@
 //! From the bytes of a file to an `Image`.
 
 mod archive;
-mod class;
+pub(crate) mod class;
 mod codeview_types;
 mod coff_lines;
 mod dotnet;

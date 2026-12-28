@@ -428,7 +428,7 @@ fn signature(descriptor: &str) -> Option<(Vec<String>, String)> {
     }
 }
 
-fn method_name(class: &str, name: &str, descriptor: &str) -> Option<String> {
+pub(crate) fn method_name(class: &str, name: &str, descriptor: &str) -> Option<String> {
     let (parameters, _) = signature(descriptor)?;
     Some(format!("{class}.{name}({})", parameters.join(",")))
 }

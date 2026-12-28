@@ -27,6 +27,7 @@ A PE file is read as CIL where it holds CIL only, or also code that was compiled
 - What the runtime does with the code is not said: it inlines, leaves out bounds checks and removes allocations. A finding tells of the code that the compiler made, not of speed.
 - Catch and finally blocks are not shown by `show`; their calls and fields are still found by `refs` and `calls`.
 - `unused` lists fields that nothing reads, and results of static and private methods that no caller takes; a constant is left out, as its value is in the code that uses it. A member is found through the classes above the one that code names.
+- `profile` of Java code runs the JVM with its own recorder (JFR) and reads the method and the offset in its bytecode of each frame. The recorder takes some samples of Java code in a second, none of native code, of GC or of the JIT.
 - `cache` and `waste` are not for bytecode. Jars inside a jar and zip64 are not read.
 
 ## Every finding says what it rests on

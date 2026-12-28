@@ -98,6 +98,12 @@ impl Paths {
         }
     }
 
+    /// Names the function at a place of the module `module`, where no file says it.
+    pub(crate) fn name_place(&mut self, module: &str, offset: u64, name: &str) {
+        let module = self.module(module);
+        self.functions.entry((module, offset)).or_insert_with(|| name.to_owned());
+    }
+
     /// Adds those of another run.
     pub fn merge(&mut self, other: &Self) {
         // By index. A parent stands before its children.

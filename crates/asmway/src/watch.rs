@@ -29,6 +29,7 @@ use asmway_watch::{CacheLevel, Go, Module, Program, Seen, Step, Stopped, WatchEr
 
 use crate::Answer;
 use crate::args::Args;
+use crate::runtime;
 use crate::files::{Build, function, functions_of, open, unread, which, with_legend};
 
 const INTERVAL: Duration = Duration::from_millis(1);
@@ -243,19 +244,34 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
     let Build { image, lines, .. } = &build;
     // Two saved profiles are compared by the names of the file, which both have.
     let plain = Image { given: Given::default(), ..image.clone() };
-    let program = program(path, args)?;
+    let managed = image.arch == Arch::Jvm;
+    if managed && args.has("--counters") {
+        return Err("--counters goes with native programs".to_owned());
+    }
+    let program = if managed { None } else { Some(program(path, args)?) };
     let own = own_name(path);
     let (mut samples, mut each, mut time, mut counted) = (Samples::default(), Vec::new(), Duration::ZERO, None);
     let (mut all, mut read) = (Paths::default(), BTreeMap::new());
     for _ in 0..runs {
+        let Some(program) = &program else {
+            let cores = args.value("--cores").map(cores).transpose()?;
+            let (hits, paths, run_time) = runtime::java(&args.after, image, cores, explain)?;
+            samples.add(&hits);
+            if args.has("--save") {
+                each.push((times(&plain, lines, &paths), stacks(&plain, lines, &paths), run_time, hits));
+            }
+            all.merge(&paths);
+            time += run_time;
+            continue;
+        };
         let (run, mut paths) = if args.has("--counters") {
-            let watch = |seen: &mut dyn FnMut(Seen<'_>)| asmway_watch::sample_counted(&program, INTERVAL, seen);
+            let watch = |seen: &mut dyn FnMut(Seen<'_>)| asmway_watch::sample_counted(program, INTERVAL, seen);
             let (watched, paths) = with_paths(&own, image.base, watch);
             let (run, counters) = watched.map_err(|e| explain(&e))?;
             counted = Some((counters, run.modules.clone()));
             (run, paths)
         } else {
-            let watch = |seen: &mut dyn FnMut(Seen<'_>)| asmway_watch::sample(&program, INTERVAL, seen);
+            let watch = |seen: &mut dyn FnMut(Seen<'_>)| asmway_watch::sample(program, INTERVAL, seen);
             let (watched, paths) = with_paths(&own, image.base, watch);
             (watched.map_err(|e| explain(&e))?, paths)
         };
@@ -278,6 +294,9 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
         return Ok(with_legend(places::measured(&samples, time) + &text, [&build]).into());
     }
     let mut out = places::text(image, lines, &samples, &times(image, lines, &all), time, FUNCTIONS);
+    if managed {
+        out.push_str("\nThe shares are of Java code: native code and the work of the JVM itself are not sampled.\n");
+    }
     match counted {
         None => {}
         Some((Err(error), _)) => out.push_str(&counters_left_out(&error)),

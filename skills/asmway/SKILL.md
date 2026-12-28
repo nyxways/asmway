@@ -1,6 +1,6 @@
 ---
 name: asmway
-description: "Analyzes compiled code with the asmway command: the machine code of native builds (exe, dll, ELF, object, rlib, wasm) and the bytecode of Java and Kotlin (class, jar) and of C# and other .NET languages (dll with IL). Compares two builds, follows who calls a function or reads a field, finds unused code, and shows where a native program spends its time. Use when making a program faster, when checking what a source change did to the compiled code, when asking why a loop is slow or not vectorized, when looking for allocations, boxing or wasted memory, and when looking into a jar, a mod or a .NET assembly."
+description: "Analyzes compiled code with the asmway command: the machine code of native builds (exe, dll, ELF, object, rlib, wasm) and the bytecode of Java and Kotlin (class, jar) and of C# and other .NET languages (dll with IL). Compares two builds, follows who calls a function or reads a field, finds unused code, and shows where a native or Java program spends its time. Use when making a program faster, when checking what a source change did to the compiled code, when asking why a loop is slow or not vectorized, when looking for allocations, boxing or wasted memory, and when looking into a jar, a mod or a .NET assembly."
 ---
 
 # asmway
@@ -13,12 +13,14 @@ An object file or rlib keeps the names of its functions without debug informatio
 
 ## Java, Kotlin and C#
 
-A jar, a class or a .NET assembly is read as it is, no debug information is needed for names; `javac -g` adds those of variables, and a portable `.pdb` beside a .NET assembly adds them and the lines. Give the `.dll` of a .NET program, not the `.exe` beside it, which only starts it. `find`, `show`, `diff`, `refs`, `calls`, `def`, `why`, `export` and `unused` work.
+A jar, a class or a .NET assembly is read as it is, no debug information is needed for names; `javac -g` adds those of variables, and a portable `.pdb` beside a .NET assembly adds them and the lines. Give the `.dll` of a .NET program, not the `.exe` beside it, which only starts it. `find`, `show`, `diff`, `refs`, `calls`, `def`, `why`, `export` and `unused` work, and `profile` for Java.
 
 ```sh
 asmway diff old.jar new.jar                  # calls, allocations (`new T`) and boxing that appeared in loops
 asmway refs mod.jar Player.health            # who reads and writes a field
 asmway unused mod.jar                        # fields that nothing reads; reflection is not seen
+asmway profile app.jar --save p.json -- java -jar app.jar   # where the time goes; JDK 17 or newer
+asmway show app.jar <method> --profile p.json --hot
 asmway calls mod.jar Level.tick --down 2
 asmway diff old/Game.dll new/Game.dll        # .NET: build with -c Release both times
 ```
@@ -36,6 +38,7 @@ asmway diff old/app.exe new/app.exe --profile old.json        # what the change 
 asmway cycles old/app.exe new/app.exe --runs 30 -- <arguments>  # whether it is faster
 ```
 
+- Java: give `profile` the file that the command runs, and the whole `java` command after `--`. The program has to end by itself. JFR takes few samples, so let it work for some seconds or use `--runs`.
 - `profile` first: work on what takes the time. It counts the time of the program itself, not of processes it starts or waits for; when a command is slow and its profile is small, look there.
 - `diff` says what is different, `cycles` whether it is faster. A finding with `(inferred)` can be wrong: check it with `show --full`. Say that something is faster only with a measurement.
 - When other work runs on the machine, keep `profile` and `cycles` on the same processors with `--cores 4-7`.

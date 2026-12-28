@@ -204,6 +204,7 @@ pub(crate) const COMMANDS: [Command; 17] = [
         what: "which functions and loops take the time",
         forms: &[
             "<program> [options] [-- <arguments>]",
+            "<jar or class> [options] -- java <arguments>",
             "<saved file> --callers <function>",
             "<old saved file> <new saved file>",
         ],
