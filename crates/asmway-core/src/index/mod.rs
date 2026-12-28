@@ -6,6 +6,7 @@ mod query;
 mod report;
 mod results;
 mod unused;
+mod unused_bytecode;
 mod unused_report;
 mod uses;
 

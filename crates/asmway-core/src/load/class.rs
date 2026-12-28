@@ -1,10 +1,12 @@
 //! Classes of the JVM, alone or in a jar. Bytes of a class are read by the JVM specification, chapter 4.
 
+use std::collections::HashMap;
+
 use super::LoadError;
 use super::managed::Managed;
 use super::zip;
 use crate::bytecode::{Act, Method, Op, Relation};
-use crate::model::{Arch, Class as Work, Image, Lines};
+use crate::model::{Arch, Class as Work, Image, Lines, Member};
 
 const DAMAGED: LoadError = LoadError::Damaged("class file");
 
@@ -23,15 +25,20 @@ fn build(files: &[&[u8]]) -> Result<(Image, Lines), LoadError> {
     let mut managed = Managed::default();
     let mut addresses = Vec::new();
     for class in &classes {
-        for field in &class.fields {
-            managed.field(format!("{}.{field}", class.name));
+        for (field, member) in &class.fields {
+            managed.field(format!("{}.{field}", class.name), *member);
         }
         for method in &class.methods {
             let code = method.code.as_ref().map_or(&[][..], |code| code.bytes);
-            addresses.push(managed.method(method.name.clone(), code));
+            let address = managed.method(method.name.clone(), code);
+            if let Some(member) = method.result {
+                managed.result(address, member);
+            }
+            addresses.push(address);
         }
     }
     let mut addresses = addresses.into_iter();
+    let hierarchy = Hierarchy::new(&classes);
     for class in &classes {
         let source = class.source.as_deref().map(|source| {
             let folder =
@@ -41,7 +48,7 @@ fn build(files: &[&[u8]]) -> Result<(Image, Lines), LoadError> {
         for method in &class.methods {
             let Some(address) = addresses.next() else { break };
             let Some(code) = &method.code else { continue };
-            let ops = decode(class, code, address, &mut managed).ok_or(DAMAGED)?;
+            let ops = decode(class, &hierarchy, code, address, &mut managed).ok_or(DAMAGED)?;
             let handlers = code.handlers.iter().map(|&at| (address + u64::from(at), 1)).collect();
             if let Some(source) = source
                 && !code.lines.is_empty()
@@ -57,6 +64,29 @@ fn build(files: &[&[u8]]) -> Result<(Image, Lines), LoadError> {
         }
     }
     managed.finish(Arch::Jvm)
+}
+
+/// The classes of the build by name.
+struct Hierarchy<'c>(HashMap<&'c str, &'c ClassFile<'c>>);
+
+impl<'c> Hierarchy<'c> {
+    fn new(classes: &'c [ClassFile<'c>]) -> Self {
+        Self(classes.iter().map(|class| (class.name.as_str(), class)).collect())
+    }
+
+    /// The member by the name of the class that declares it: code names the class that it has, which can inherit it.
+    fn declared(&self, class: &str, member: &str, has: impl Fn(&ClassFile<'_>, &str) -> bool) -> String {
+        let mut wait = vec![class];
+        // A damaged build can have a class above itself.
+        for at in 0..64 {
+            let Some(one) = wait.get(at).and_then(|&name| self.0.get(name)) else { continue };
+            if has(one, member) {
+                return format!("{}.{member}", one.name);
+            }
+            wait.extend(one.above.iter().map(String::as_str));
+        }
+        format!("{class}.{member}")
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -104,7 +134,9 @@ enum Constant {
 struct ClassFile<'a> {
     name: String,
     pool: Vec<Constant>,
-    fields: Vec<String>,
+    fields: Vec<(String, Member)>,
+    /// The class above it, and its interfaces.
+    above: Vec<String>,
     methods: Vec<Declared<'a>>,
     source: Option<String>,
     /// The handle and the arguments of each bootstrap method.
@@ -113,6 +145,8 @@ struct ClassFile<'a> {
 
 struct Declared<'a> {
     name: String,
+    /// Set where the method gives a value back that only code which names it can get.
+    result: Option<Member>,
     code: Option<Code<'a>>,
 }
 
@@ -218,21 +252,32 @@ fn parse(file: &[u8]) -> Option<ClassFile<'_>> {
         name: String::new(),
         pool,
         fields: Vec::new(),
+        above: Vec::new(),
         methods: Vec::new(),
         source: None,
         bootstraps: Vec::new(),
     };
     reader.u16()?;
     class.name = class.class(reader.u16()?)?;
-    reader.u16()?;
-    let interfaces = reader.u16()?;
-    reader.bytes(2 * usize::from(interfaces))?;
+    let above = class.class(reader.u16()?);
+    class.above.extend(above);
     for _ in 0..reader.u16()? {
-        reader.u16()?;
+        let interface = class.class(reader.u16()?)?;
+        class.above.push(interface);
+    }
+    for _ in 0..reader.u16()? {
+        let access = reader.u16()?;
         let name = reader.u16()?;
         reader.u16()?;
-        class.fields.push(class.text(name)?.to_owned());
-        attributes(&mut reader, &class, |_, _| Some(()))?;
+        let name = class.text(name)?.to_owned();
+        let mut constant = false;
+        attributes(&mut reader, &class, |attribute, _| {
+            constant |= attribute == "ConstantValue";
+            Some(())
+        })?;
+        // Those that the compiler added are not of the source.
+        constant |= access & 0x1000 != 0;
+        class.fields.push((name, Member { private: access & 2 != 0, constant }));
     }
     for _ in 0..reader.u16()? {
         let access = reader.u16()?;
@@ -250,7 +295,11 @@ fn parse(file: &[u8]) -> Option<ClassFile<'_>> {
             }
             Some(())
         })?;
-        class.methods.push(Declared { name: full, code });
+        // Private or static, not added by the compiler, and not void.
+        let direct = access & (0x2 | 0x8) != 0 && access & 0x1040 == 0;
+        let gives = !class.text(of)?.ends_with(")V");
+        let result = (direct && gives).then_some(Member { private: access & 2 != 0, constant: false });
+        class.methods.push(Declared { name: full, result, code });
     }
     let mut source = None;
     let mut bootstraps = Vec::new();
@@ -597,7 +646,13 @@ const NAMES: [&str; 202] = [
     "jsr_w",
 ];
 
-fn decode(class: &ClassFile<'_>, body: &Code<'_>, start: u64, managed: &mut Managed) -> Option<Vec<Op>> {
+fn decode(
+    class: &ClassFile<'_>,
+    hierarchy: &Hierarchy<'_>,
+    body: &Code<'_>,
+    start: u64,
+    managed: &mut Managed,
+) -> Option<Vec<Op>> {
     let code = body.bytes;
     let mut reader = Reader(code);
     let mut ops = Vec::new();
@@ -775,7 +830,8 @@ fn decode(class: &ClassFile<'_>, body: &Code<'_>, start: u64, managed: &mut Mana
             172..=177 => Act::Return { pops: u16::from(opcode != 177) },
             178..=181 => {
                 let (of_class, field, descriptor) = class.member(reader.u16()?)?;
-                let full = format!("{of_class}.{field}");
+                let full =
+                    hierarchy.declared(&of_class, field, |one, name| one.fields.iter().any(|(field, _)| field == name));
                 let address = managed.field_address(&full);
                 let wide = wide(&type_name(descriptor)?.0);
                 operand = Some(full);
@@ -787,7 +843,11 @@ fn decode(class: &ClassFile<'_>, body: &Code<'_>, start: u64, managed: &mut Mana
                     reader.u16()?;
                 }
                 let (parameters, returns) = signature(descriptor)?;
-                let full = format!("{of_class}.{method}({})", parameters.join(","));
+                let signature = format!("{method}({})", parameters.join(","));
+                let full = hierarchy.declared(&of_class, &signature, |one, signature| {
+                    let own = format!("{}.{signature}", one.name);
+                    one.methods.iter().any(|method| method.name == own)
+                });
                 let target = managed.name(&full);
                 operand = Some(full);
                 Act::Call {

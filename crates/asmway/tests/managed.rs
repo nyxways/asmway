@@ -50,3 +50,15 @@ fn an_assembly_with_the_names_of_its_variables() {
     assert!(text.contains("leave if i >= values.length"), "{text}");
     assert!(text.contains("stloc.0 seen"), "{text}");
 }
+
+#[test]
+fn a_field_that_nothing_reads() {
+    let (code, text) = asmway(&["unused", "unused/u.jar"]).unwrap();
+    assert_eq!(code, Some(0), "{text}");
+    for found in ["demo.U.never ", "demo.U.written ", "demo.U.dropped(int)"] {
+        assert!(text.contains(found), "{text}");
+    }
+    for read in ["CONSTANT", "inherited", "demo.U.used"] {
+        assert!(!text.contains(read), "{text}");
+    }
+}

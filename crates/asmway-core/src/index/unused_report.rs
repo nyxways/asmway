@@ -41,6 +41,9 @@ pub fn unused(found: &Unused, profile: Option<&Profile>, limit: Option<usize>) -
     if text.len() == start {
         text.push_str("nothing found\n");
     }
+    if found.runtime {
+        text.push_str("uses by reflection or serialization are not seen\n");
+    }
     if !found.typed {
         text.push_str("no fields without debug information\n");
     }

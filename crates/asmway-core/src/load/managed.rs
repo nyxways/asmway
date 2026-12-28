@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::LoadError;
 use crate::bytecode::Method;
-use crate::model::{Arch, Bytecode, Frame, Function, Image, LineRange, Lines, Segment, Variable};
+use crate::model::{Arch, Bytecode, Frame, Function, Image, LineRange, Lines, Member, Segment, Variable};
 
 /// The code of all methods is one segment from here.
 const CODE: u64 = 0x1000;
@@ -24,6 +24,8 @@ pub(super) struct Managed {
     by_name: HashMap<String, u64>,
     variables: Vec<Variable>,
     fields: HashMap<String, u64>,
+    members: BTreeMap<u64, Member>,
+    results: BTreeMap<u64, Member>,
     outside: u64,
     lines: Lines,
     files: HashMap<String, usize>,
@@ -67,11 +69,19 @@ impl Managed {
     }
 
     /// Declares a field of the build.
-    pub(super) fn field(&mut self, name: String) {
+    pub(super) fn field(&mut self, name: String, member: Member) {
         if self.fields.len() < MOST_NAMES && !self.fields.contains_key(&name) {
             let address = FIELDS + 8 * self.variables.len() as u64;
             self.fields.insert(name.clone(), address);
+            self.members.insert(address, member);
             self.variables.push(Variable { address, size: Some(8), name });
+        }
+    }
+
+    /// Says of a method of the build that every caller of its value can be found.
+    pub(super) fn result(&mut self, address: u64, member: Member) {
+        if address < OUTSIDE {
+            self.results.insert(address, member);
         }
     }
 
@@ -122,7 +132,7 @@ impl Managed {
             names: self.names,
             variables: self.variables,
             exported,
-            bytecode: Some(Bytecode { methods: self.methods }),
+            bytecode: Some(Bytecode { methods: self.methods, fields: self.members, results: self.results }),
             ..Image::default()
         };
         let mut lines = self.lines;

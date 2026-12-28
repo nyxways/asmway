@@ -42,6 +42,18 @@ pub struct Image {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Bytecode {
     pub methods: BTreeMap<u64, crate::bytecode::Method>,
+    /// The fields of the build, by their address.
+    pub fields: BTreeMap<u64, Member>,
+    /// The methods that give a value back and whose every caller names them: static or private ones.
+    pub results: BTreeMap<u64, Member>,
+}
+
+/// Who can use a field or a method beside the code of the build.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Member {
+    pub private: bool,
+    /// Its value is written into the code that uses it.
+    pub constant: bool,
 }
 
 /// Data with a name.

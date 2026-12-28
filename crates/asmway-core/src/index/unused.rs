@@ -37,6 +37,8 @@ pub struct Unused {
     pub results: Vec<Item>,
     /// The types are known, without which no field is found.
     pub typed: bool,
+    /// The build is bytecode, whose runtime can use things by their names.
+    pub runtime: bool,
 }
 
 /// Bytes that an instruction uses.
@@ -79,6 +81,9 @@ impl Index<'_> {
     #[must_use]
     pub fn unused(&self, types: &Types, profile: Option<&Profile>) -> Unused {
         let Some(image) = self.files.first().map(|file| file.image) else { return Unused::default() };
+        if let Some(bytecode) = &image.bytecode {
+            return super::unused_bytecode::unused(self, bytecode, profile);
+        }
         let scans = parallel::map(image.functions.len(), |at| {
             image.functions.get(at).map(|function| scan(image, function, types)).unwrap_or_default()
         });
@@ -93,6 +98,7 @@ impl Index<'_> {
             fields: self.fields(image, types, &scans),
             results: self.results(image, &scans, &held, profile),
             typed: !types.list.is_empty(),
+            runtime: false,
         }
     }
 

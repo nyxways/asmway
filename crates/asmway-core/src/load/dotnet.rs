@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use super::LoadError;
 use super::managed::Managed;
 use crate::bytecode::{Act, Method, Op, Relation};
-use crate::model::{Arch, Class as Work, Image, Lines};
+use crate::model::{Arch, Class as Work, Image, Lines, Member};
 
 mod metadata;
 mod opcodes;
@@ -126,7 +126,10 @@ pub(super) fn load(file: &[u8], debug: Option<&[u8]>) -> Result<(Image, Lines), 
     let mut managed = Managed::default();
     for field in 1..=metadata.rows(metadata::FIELD) {
         if let Some(name) = names.field(field) {
-            managed.field(name);
+            let flags = metadata.get(metadata::FIELD, field, 0).unwrap_or(0);
+            // A literal, or a name of the runtime such as the value of an enum.
+            let constant = flags & 0x0440 != 0 || name.starts_with("<PrivateImplementationDetails>");
+            managed.field(name, Member { private: flags & 7 == 1, constant });
         }
     }
     let mut methods = Vec::new();
@@ -141,6 +144,13 @@ pub(super) fn load(file: &[u8], debug: Option<&[u8]>) -> Result<(Image, Lines), 
             None => None,
         };
         let address = managed.method(name.clone(), body.as_ref().map_or(&[][..], |body| body.code));
+        let flags = row.get(2).unwrap_or(0);
+        // Private or static, not virtual, with a name of the source, and not void.
+        let direct = (flags & 7 == 1 || flags & 0x10 != 0) && flags & 0x0840 == 0;
+        let gives = row.get(4).and_then(|blob| names.method_signature(blob)).is_some_and(|signature| signature.returns);
+        if direct && gives && !name.contains('<') {
+            managed.result(address, Member { private: flags & 7 == 1, constant: false });
+        }
         methods.push((address, name, body));
     }
     let mut calls = HashMap::new();

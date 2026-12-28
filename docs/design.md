@@ -26,7 +26,8 @@ A PE file is read as CIL where it holds CIL only, or also code that was compiled
 - A field of the build is a variable with a made-up address, which is how `refs` finds its readers and writers.
 - What the runtime does with the code is not said: it inlines, leaves out bounds checks and removes allocations. A finding tells of the code that the compiler made, not of speed.
 - Catch and finally blocks are not shown by `show`; their calls and fields are still found by `refs` and `calls`.
-- `unused`, `profile`, `cache` and `waste` are not for bytecode. Jars inside a jar and zip64 are not read.
+- `unused` lists fields that nothing reads, and results of static and private methods that no caller takes; a constant is left out, as its value is in the code that uses it. A member is found through the classes above the one that code names.
+- `cache` and `waste` are not for bytecode. Jars inside a jar and zip64 are not read.
 
 ## Every finding says what it rests on
 

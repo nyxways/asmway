@@ -13,11 +13,12 @@ An object file or rlib keeps the names of its functions without debug informatio
 
 ## Java, Kotlin and C#
 
-A jar, a class or a .NET assembly is read as it is, no debug information is needed for names; `javac -g` adds those of variables, and a portable `.pdb` beside a .NET assembly adds them and the lines. Give the `.dll` of a .NET program, not the `.exe` beside it, which only starts it. `find`, `show`, `diff`, `refs`, `calls`, `def`, `why` and `export` work, the other commands do not.
+A jar, a class or a .NET assembly is read as it is, no debug information is needed for names; `javac -g` adds those of variables, and a portable `.pdb` beside a .NET assembly adds them and the lines. Give the `.dll` of a .NET program, not the `.exe` beside it, which only starts it. `find`, `show`, `diff`, `refs`, `calls`, `def`, `why`, `export` and `unused` work.
 
 ```sh
 asmway diff old.jar new.jar                  # calls, allocations (`new T`) and boxing that appeared in loops
 asmway refs mod.jar Player.health            # who reads and writes a field
+asmway unused mod.jar                        # fields that nothing reads; reflection is not seen
 asmway calls mod.jar Level.tick --down 2
 asmway diff old/Game.dll new/Game.dll        # .NET: build with -c Release both times
 ```
