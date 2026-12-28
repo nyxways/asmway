@@ -11,7 +11,7 @@ use std::time::Duration;
 use asmway_core::model::Image;
 use asmway_core::run::alloc::Allocation;
 use asmway_core::run::calls::Paths;
-use asmway_core::run::eventpipe::{self, Stop};
+use asmway_core::run::eventpipe::{self, Inlined, Stop};
 use asmway_core::run::profile::Samples;
 use asmway_core::run::unwind::{Table, Unwinder};
 use asmway_core::run::{jvm, wasmtime};
@@ -107,20 +107,25 @@ pub(crate) fn dotnet(
     image: &Image,
     file: &str,
     cores: Option<u64>,
+    inlined: &mut Inlined,
     explain: impl Fn(&WatchError) -> String,
 ) -> Result<Run, String> {
     let folder = folder()?;
     let recording = folder.join("run.nettrace");
-    // Modules, the methods that the JIT makes, and their offsets in the IL.
-    let program = dotnet_program(command, "Microsoft-Windows-DotNETRuntime:0x20018:5", &recording, cores)?;
+    // Modules, the methods that the JIT makes, their offsets in the IL and what it inlined into them.
+    let program = dotnet_program(command, "Microsoft-Windows-DotNETRuntime:0x21018:5", &recording, cores)?;
     let watched = watch(&program, explain);
     let read = watched.and_then(|watched| {
         let (run, unwinder, modules) = (&watched.run, watched.unwinder(), watched.modules());
         let copied = |address, size| watched.code(address, size);
         let trace = recording_of(&recording)?;
-        let (samples, mut paths) = eventpipe::read(&trace, image, file, &watched.stops, unwinder, &modules, copied)
-            .ok_or_else(|| "could not read what the runtime recorded".to_owned())?;
+        let (samples, mut paths, found) =
+            eventpipe::read(&trace, image, file, &watched.stops, unwinder, &modules, copied)
+                .ok_or_else(|| "could not read what the runtime recorded".to_owned())?;
         name_functions(&mut paths, &run.modules, &mut BTreeMap::new());
+        for (method, methods) in found {
+            inlined.entry(method).or_default().extend(methods);
+        }
         Ok((samples, paths, run.time))
     });
     // What is left behind is in the folder for temporary files.

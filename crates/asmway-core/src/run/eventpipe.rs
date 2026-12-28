@@ -82,6 +82,12 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The methods that the JIT inlined, by the name of the method of the build that has them.
+pub type Inlined = BTreeMap<String, BTreeSet<String>>;
+
+/// The JIT put the code of one method into another.
+const INLINED: u32 = 185;
+
 /// The collector says of about each 100 KB what was allocated.
 const TICK: u32 = 10;
 
@@ -111,6 +117,8 @@ struct Trace {
     last: HashMap<u64, usize>,
     /// The file name of each module.
     modules: HashMap<u64, String>,
+    /// By the name of the method whose code it went into.
+    inlined: Inlined,
 }
 
 impl Trace {
@@ -134,6 +142,18 @@ impl Trace {
                 let kind = reader.text()?;
                 let stack = self.stacks.get(&stack).cloned().unwrap_or_default();
                 self.allocated.push((kind, bytes, stack));
+            }
+            (RUNTIME, INLINED) => {
+                // The method that was compiled, the one that called, and the one that was inlined, each as namespace,
+                // name and signature.
+                let mut texts = Vec::with_capacity(8);
+                for _ in 0..8 {
+                    texts.push(reader.text()?);
+                }
+                if let [namespace, name, _, _, _, _, into_namespace, into_name] = texts.as_slice() {
+                    let method = format!("{namespace}.{name}");
+                    self.inlined.entry(method).or_default().insert(format!("{into_namespace}.{into_name}"));
+                }
             }
             // A method that was loaded, and one that was still there at the end.
             (RUNTIME, 143) | (RUNDOWN, 144) => {
@@ -360,7 +380,7 @@ pub fn read(
     mut unwinder: Unwinder,
     modules: &[(u64, String)],
     code: impl Fn(u64, usize) -> Option<Vec<u8>>,
-) -> Option<(Samples, Paths)> {
+) -> Option<(Samples, Paths, Inlined)> {
     let bytecode = image.bytecode.as_ref().filter(|_| image.arch == Arch::Cil)?;
     let mut trace = Trace::read(trace)?;
     trace.methods.sort_by_key(|method| method.start);
@@ -374,6 +394,8 @@ pub fn read(
     let mut names = vec!["build".to_owned()];
     let mut others: BTreeMap<&str, u64> = BTreeMap::new();
     let mut samples = Samples::default();
+    // How many stops were in each method of the build itself.
+    let mut busy: BTreeMap<&str, usize> = BTreeMap::new();
     let mut found: BTreeMap<Vec<(usize, u64)>, (bool, u64)> = BTreeMap::new();
     for stop in stops {
         let thread = Thread { address: stop.address, registers: stop.registers, stack: &stop.stack };
@@ -386,7 +408,12 @@ pub fn read(
                 let Some(method) = trace.methods.get(module - modules.len()) else { continue };
                 let address = method.start + offset;
                 match in_build(method, address, &trace.modules, bytecode, file) {
-                    Some(offset) => (0, offset),
+                    Some(offset) => {
+                        if places.is_empty() {
+                            *busy.entry(&method.name).or_default() += 1;
+                        }
+                        (0, offset)
+                    }
                     None => {
                         let next = others.len() as u64;
                         (number(&mut names, OUTSIDE), *others.entry(&method.name).or_insert(next))
@@ -416,7 +443,10 @@ pub fn read(
     for (name, offset) in &others {
         paths.name_place(OUTSIDE, *offset, name);
     }
-    Some((samples, paths))
+    // Only where it matters: in a method that has at least a hundredth of the stops.
+    let mut inlined = std::mem::take(&mut trace.inlined);
+    inlined.retain(|method, _| busy.get(method.as_str()).is_some_and(|&count| count * 100 >= stops.len()));
+    Some((samples, paths, inlined))
 }
 
 #[cfg(test)]
@@ -466,7 +496,7 @@ mod tests {
         head.extend(8u32.to_le_bytes());
         head.extend([0; 12]);
         object(&mut file, "Trace", &head);
-        object(&mut file, "MetadataBlock", &block(&[kind(1, 143), kind(2, 190), kind(3, 152)]));
+        object(&mut file, "MetadataBlock", &block(&[kind(1, 143), kind(2, 190), kind(3, 152), kind(4, 185)]));
         let mut load = Vec::new();
         for value in [1u64, 7, 0x5000] {
             load.extend(value.to_le_bytes());
@@ -490,7 +520,9 @@ mod tests {
             module.extend(value.to_le_bytes());
         }
         module.extend(wide("C:\\x\\A.dll"));
-        object(&mut file, "EventBlock", &block(&[(1, load), (2, map), (3, module)]));
+        // The one compiled, the one that called, and the one that went in, with their signatures.
+        let inlined = ["A", "F", "", "A", "F", "", "B", "G"].into_iter().flat_map(wide).collect();
+        object(&mut file, "EventBlock", &block(&[(1, load), (2, map), (3, module), (4, inlined)]));
         file.push(1);
         file
     }
@@ -507,7 +539,8 @@ mod tests {
         let stops = [stop(0x5009), stop(0x9004), stop(0x2)];
         // All `ret`: a method that takes no stack.
         let code = |_, size| Some(vec![0xc3; size]);
-        let (samples, paths) = read(&trace(), &image, "a.dll", &stops, unwinder, &modules, code).unwrap();
+        let (samples, paths, inlined) = read(&trace(), &image, "a.dll", &stops, unwinder, &modules, code).unwrap();
+        assert_eq!(inlined, [("A.F".to_owned(), ["B.G".to_owned()].into())].into());
         assert_eq!(samples.at, [(0x1004, 1)].into());
         assert_eq!(samples.elsewhere, [("crt.dll".to_owned(), 1), ("no module".to_owned(), 1)].into());
         assert_eq!(paths.stopped_in(), ["crt.dll".to_owned(), "no module".to_owned()].into());

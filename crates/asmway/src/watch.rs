@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ use asmway_core::run::alloc as heap_samples;
 use asmway_core::run::cache::{Caches, Level};
 use asmway_core::run::calls::{Paths, stacks, times};
 use asmway_core::run::counters::{Counted, Event};
+use asmway_core::run::eventpipe::Inlined;
 use asmway_core::run::heap::{Allocator, Heap};
 use asmway_core::run::profile::Samples;
 use asmway_core::run::saved::{Saved, compare};
@@ -268,13 +270,14 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
     let own = own_name(path);
     let (mut samples, mut each, mut time, mut counted) = (Samples::default(), Vec::new(), Duration::ZERO, None);
     let (mut all, mut read) = (Paths::default(), BTreeMap::new());
+    let mut inlined = Inlined::new();
     for _ in 0..runs {
         let Some(program) = &program else {
             let cores = args.value("--cores").map(cores).transpose()?;
             let (hits, paths, run_time) = match image.arch {
                 Arch::Jvm => runtime::java(&args.after, image, cores, explain)?,
                 Arch::Wasm => runtime::wasm(&args.after, image, path, cores, explain)?,
-                _ => runtime::dotnet(&args.after, image, &own, cores, explain)?,
+                _ => runtime::dotnet(&args.after, image, &own, cores, &mut inlined, explain)?,
             };
             samples.add(&hits);
             if args.has("--save") {
@@ -314,6 +317,7 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
         return Ok(with_legend(places::measured(&samples, time) + &text, [&build]).into());
     }
     let mut out = places::text(image, lines, &samples, &times(image, lines, &all), time, FUNCTIONS);
+    out.push_str(&inlined_text(&inlined));
     match counted {
         None => {}
         Some((Err(error), _)) => out.push_str(&counters_left_out(&error)),
@@ -336,6 +340,26 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
         }
     }
     Ok(with_legend(out, [&build]).into())
+}
+
+/// The time of a method that the JIT inlined is in that of the method that has its code, which this says of.
+fn inlined_text(inlined: &Inlined) -> String {
+    const MOST: usize = 8;
+    if inlined.is_empty() {
+        return String::new();
+    }
+    let mut out = "\nThe JIT inlined these, so their time is in that of the method that has them:\n".to_owned();
+    for (method, methods) in inlined {
+        // A String takes all that is written to it.
+        let _ = writeln!(out, "  {method}");
+        for one in methods.iter().take(MOST) {
+            let _ = writeln!(out, "    {one}");
+        }
+        if let Some(more) = methods.len().checked_sub(MOST).filter(|&more| more > 0) {
+            let _ = writeln!(out, "    and {more} more");
+        }
+    }
+    out
 }
 
 /// `profile --allocations`.
