@@ -4,6 +4,10 @@ All notable changes to this project are written here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Changed
+
+- The skill for coding agents says to read the object files or rlibs when a program has no function names, and also covers `.names` files, `--cores`, compiler remarks in `diff`, and `refs` over many files.
+
 ## [0.6.0] - 2026-12-27
 
 ### Added

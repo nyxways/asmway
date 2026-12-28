@@ -7,6 +7,8 @@ description: "Reads and compares the machine code of builds (exe, dll, ELF, obje
 
 Build with optimization and debug information, or most functions have no name (Rust: `CARGO_PROFILE_RELEASE_DEBUG=2 cargo build --release`). Keep a copy of the old build before a change, with its `.pdb` beside it.
 
+An object file or rlib keeps the names of its functions without debug information: when a program has none, read those, not the assembly text (`.s`). Where a build's names say nothing, a `.names` file beside it (`app.names` for `app.exe`) gives the real ones: copy and keep it with the build.
+
 `asmway help <command>` has the options and an example.
 
 ## Make a program faster
@@ -22,6 +24,7 @@ asmway cycles old/app.exe new/app.exe --runs 30 -- <arguments>  # whether it is 
 
 - `profile` first: work on what takes the time. It counts the time of the program itself, not of processes it starts or waits for; when a command is slow and its profile is small, look there.
 - `diff` says what is different, `cycles` whether it is faster. A finding with `(inferred)` can be wrong: check it with `show --full`. Say that something is faster only with a measurement.
+- When other work runs on the machine, keep `profile` and `cycles` on the same processors with `--cores 4-7`.
 - `profile --counters` adds cache misses and branch mispredictions where the account may read them.
 - Which functions got slower: `profile --runs 10 --save` for each build, then `asmway profile old.json new.json`.
 
@@ -31,7 +34,8 @@ asmway cycles old/app.exe new/app.exe --runs 30 -- <arguments>  # whether it is 
 asmway find app.exe "parse*"
 asmway show app.exe <function> --full        # with the instructions
 asmway def app.exe <name>
-asmway refs app.exe <function, variable or app::Type.field>
+asmway refs app.exe <function, variable or app::Type.field>   # fields need debug information
+asmway refs target/release/deps/*.rlib <name>  # across many files
 asmway calls app.exe <function> --up 3       # or --down 3, --to <function>
 asmway export app.exe <new folder>           # the whole build as text files to search
 asmway name app.exe <place> <name> --note <text>   # keep what you found out
@@ -40,7 +44,7 @@ asmway name app.exe <place> <name> --note <text>   # keep what you found out
 ## Waste
 
 ```sh
-asmway unused app.exe                             # only written, or a result no caller uses
+asmway unused app.exe                             # only written, or a result no caller uses; needs debug information
 asmway waste app.exe <function> -- <arguments>    # heap memory filled and never read; slow, take a small input
 asmway cache app.exe <function> -- <arguments>    # simulated cache misses of one call
 ```
@@ -48,6 +52,8 @@ asmway cache app.exe <function> -- <arguments>    # simulated cache misses of on
 ## Why the compiler did it
 
 ```sh
+# the compiler's words under each finding: what `rustc -C remark=all` or `clang -Rpass=.*` printed
+asmway diff old/app.exe new/app.exe --old-remarks old.txt --new-remarks new.txt
 asmway passes <raw symbol> --save before.passes -- <compile command>
 asmway passes <raw symbol> --old before.passes -- <compile command>
 ```
