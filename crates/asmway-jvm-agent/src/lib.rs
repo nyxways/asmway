@@ -6,8 +6,7 @@
 //! - `D address size name`: other code that the JVM made,
 //! - `M method class name descriptor`: the names of a method, before the first line that has its number,
 //! - `A bytes class method:bci ...`: a sampled allocation, with the calls, the innermost first,
-//! - `I pointer method`: the `Method*` of HotSpot of a method, which its interpreter keeps in a frame. A `jmethodID` is
-//!   the address of a place that holds it.
+//! - `I address size method`: where the bytecode of a method is in memory, which a frame of the interpreter points into.
 //!
 //! WHY: compiled by `asmway-watch` from this one file and put into the program, so it uses the standard library only.
 //! The tables of functions are those of `jvmti.h`, by their numbers there.
@@ -36,6 +35,7 @@ const GET_CLASS_METHODS: usize = 52;
 const GET_METHOD_NAME: usize = 64;
 const GET_METHOD_DECLARING_CLASS: usize = 65;
 const GET_LOADED_CLASSES: usize = 78;
+const GET_METHOD_LOCATION: usize = 71;
 const GET_STACK_TRACE: usize = 104;
 const SET_EVENT_CALLBACKS: usize = 122;
 const GENERATE_EVENTS: usize = 123;
@@ -87,6 +87,62 @@ struct Output {
 }
 
 static OUTPUT: OnceLock<Mutex<Output>> = OnceLock::new();
+
+/// The size of the `ConstMethod` of HotSpot, behind which the bytecode of a method lies.
+static CONST_METHOD: OnceLock<Option<usize>> = OnceLock::new();
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleA(name: *const c_char) -> Handle;
+    fn GetProcAddress(module: Handle, name: *const c_char) -> Handle;
+}
+
+#[cfg(not(windows))]
+unsafe extern "C" {
+    fn dlsym(module: Handle, name: *const c_char) -> Handle;
+}
+
+/// The address of a variable that the JVM exports, or null.
+fn exported(name: &CStr) -> Handle {
+    // SAFETY: the names end in 0, and the calls only look them up.
+    #[cfg(windows)]
+    unsafe {
+        let jvm = GetModuleHandleA(c"jvm.dll".as_ptr());
+        if jvm.is_null() { jvm } else { GetProcAddress(jvm, name.as_ptr()) }
+    }
+    // SAFETY: as above; null stands for every library that is open to all.
+    #[cfg(not(windows))]
+    unsafe {
+        dlsym(std::ptr::null_mut(), name.as_ptr())
+    }
+}
+
+/// From the list of its types that HotSpot exports for debuggers.
+fn const_method_size() -> Option<usize> {
+    let number = |name| {
+        // SAFETY: each of these names a variable of 64 bits.
+        unsafe { exported(name).cast::<u64>().as_ref() }.and_then(|&number| usize::try_from(number).ok())
+    };
+    let name_at = number(c"gHotSpotVMTypeEntryTypeNameOffset")?;
+    let size_at = number(c"gHotSpotVMTypeEntrySizeOffset")?;
+    let stride = number(c"gHotSpotVMTypeEntryArrayStride")?;
+    // SAFETY: it names a variable that points to the list.
+    let mut entry = *unsafe { exported(c"gHotSpotVMTypes").cast::<*const u8>().as_ref() }?;
+    loop {
+        // SAFETY: each entry has a name and a size at these places, and the entry after the last has no name.
+        unsafe {
+            let name = entry.add(name_at).cast::<*const c_char>().read();
+            if name.is_null() {
+                return None;
+            }
+            if CStr::from_ptr(name) == c"ConstMethod" {
+                return usize::try_from(entry.add(size_at).cast::<u64>().read()).ok();
+            }
+            entry = entry.add(stride);
+        }
+    }
+}
 
 /// # Safety
 ///
@@ -175,6 +231,35 @@ fn output(with: impl FnOnce(&mut Output)) {
     }
 }
 
+/// The line that says where the bytecode of a method is. `None` for a native or abstract one.
+///
+/// # Safety
+///
+/// `method` is a method that is loaded.
+unsafe fn bytecode_of(env: Env, method: Handle) -> Option<String> {
+    let header = (*CONST_METHOD.get_or_init(const_method_size))?;
+    let (mut first, mut last) = (0_i64, 0_i64);
+    // SAFETY: the type is that of the function, and the pointers for the answers are valid.
+    let failed = unsafe {
+        let location: unsafe extern "system" fn(Env, Handle, *mut i64, *mut i64) -> i32 =
+            function(env, GET_METHOD_LOCATION);
+        location(env, method, &mut first, &mut last) != 0
+    };
+    if failed || last < 0 {
+        return None;
+    }
+    // SAFETY: a `jmethodID` of HotSpot points to the pointer to its `Method`, whose second word points to its
+    // `ConstMethod`.
+    let constant = unsafe {
+        let pointer = method.cast::<*const usize>().read();
+        if pointer.is_null() {
+            return None;
+        }
+        pointer.add(1).read()
+    };
+    Some(format!("I\t{}\t{}\t{}\n", constant + header, last + 1, method as usize))
+}
+
 /// Writes what the interpreter would say of the methods of a class.
 ///
 /// # Safety
@@ -194,12 +279,13 @@ unsafe fn methods_of(env: Env, class: Handle) {
     output(|output| {
         // SAFETY: the JVM gave this many, which are methods of a loaded class.
         for &method in unsafe { std::slice::from_raw_parts(methods, usize::try_from(count).unwrap_or_default()) } {
-            // SAFETY: as above, and a `jmethodID` points to the pointer to its method.
-            let pointer = unsafe {
+            // SAFETY: as above.
+            unsafe {
                 output.name(env, method);
-                method.cast::<usize>().read()
-            };
-            output.write(&format!("I\t{pointer}\t{}\n", method as usize));
+                if let Some(line) = bytecode_of(env, method) {
+                    output.write(&line);
+                }
+            }
         }
     });
     // SAFETY: the list is memory of the JVM.

@@ -35,8 +35,8 @@ struct Report<'a> {
     blocks: Vec<Block<'a>>,
     /// Class, name and descriptor.
     methods: HashMap<u64, (&'a str, &'a str, &'a str)>,
-    /// The number of a method by the pointer that the interpreter has of it.
-    pointers: HashMap<u64, u64>,
+    /// Size and number of each method by where its bytecode is.
+    bytecode: BTreeMap<u64, (u64, u64)>,
     allocations: Vec<(u64, &'a str, Vec<Frame>)>,
 }
 
@@ -81,8 +81,8 @@ impl<'a> Report<'a> {
                     }
                 }
                 Some("I") => {
-                    let (Some(pointer), Some(method)) = (number(), number()) else { continue };
-                    report.pointers.insert(pointer, method);
+                    let (Some(at), Some(size), Some(method)) = (number(), number(), number()) else { continue };
+                    report.bytecode.insert(at, (size, method));
                 }
                 Some("A") => {
                     let Some(bytes) = number() else { continue };
@@ -96,6 +96,12 @@ impl<'a> Report<'a> {
             block.places.sort_by_key(|&(offset, _)| offset);
         }
         report
+    }
+
+    /// The method whose bytecode is at `address`, and the offset in it.
+    fn interpreted(&self, address: u64) -> Option<(u64, u64)> {
+        let (&at, &(size, method)) = self.bytecode.range(..=address).next_back()?;
+        (address - at < size).then_some((method, address - at))
     }
 
     fn name(&self, method: u64) -> Option<String> {
@@ -203,11 +209,16 @@ pub fn read(
             }
             let Some(block) = report.blocks.get(module - modules.len()) else { continue };
             if block.name == Some(INTERPRETER) {
-                let method = report.pointers.get(&offset).and_then(|&method| report.name(method));
-                places.push(match method.as_deref().and_then(|name| own.get(name)) {
-                    // Where in its bytecode it is, is not read.
-                    Some(function) => (0, function.address),
-                    None => outside(&mut names, method.unwrap_or_else(|| INTERPRETER.to_owned())),
+                let mut found = report.interpreted(offset);
+                // Where it is now is in `r13`, and what its frame says can be from the last call.
+                if places.is_empty() {
+                    let now = report.interpreted(stop.registers[13]);
+                    found = now.filter(|&(method, _)| found.is_none_or(|(saved, _)| saved == method)).or(found);
+                }
+                let name = found.and_then(|(method, _)| report.name(method));
+                places.push(match (name.as_deref().and_then(|name| own.get(name)), found) {
+                    (Some(function), Some((_, index))) => (0, address(function, index)),
+                    _ => outside(&mut names, name.unwrap_or_else(|| INTERPRETER.to_owned())),
                 });
                 continue;
             }
@@ -279,15 +290,16 @@ mod tests {
 
     #[test]
     fn the_frames_of_the_interpreter_name_their_method() {
-        let report = "M\t1\tLa/B;\tf\t()V\nI\t77\t1\nD\t4096\t64\tInterpreter\nD\t8192\t64\tStubRoutines (1)\n";
+        let report = "M\t1\tLa/B;\tf\t()V\nI\t70\t16\t1\nD\t4096\t64\tInterpreter\nD\t8192\t64\tStubRoutines (1)\n";
         // Below `rbp`: the method and the stack pointer of the caller. Above it: the return into the stubs.
-        let words: [u64; 5] = [77, 0, 0x10_0028, 0, 8200];
+        // The caller's stack pointer is at `rbp - 8`, the saved place in the bytecode at `rbp - 64`.
+        let words: [u64; 10] = [77, 0, 0, 0, 0, 0, 0, 0x10_0050, 0, 8200];
         let stack: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         let mut registers = [0; 16];
-        (registers[4], registers[5]) = (0x10_0000, 0x10_0018);
+        (registers[4], registers[5]) = (0x10_0000, 0x10_0040);
         let stops = [Stop { address: 4100, registers, stack }];
         let (samples, _) = read(report, &image(), &stops, Unwinder::default(), &[], |_, _| None).unwrap();
-        assert_eq!(samples.at, [(0x1000, 1)].into());
+        assert_eq!(samples.at, [(0x1007, 1)].into());
     }
 
     #[test]

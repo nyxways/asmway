@@ -145,8 +145,8 @@ impl Table {
     }
 
     /// The interpreter of HotSpot, whose frames hang on `rbp`: the caller's `rbp` and the return address above it, and
-    /// below it the stack pointer of the caller and the `Method*` of what is interpreted. A place in it has that pointer
-    /// as its offset.
+    /// below it the stack pointer of the caller and, 8 words down, where in the bytecode it was. A place in it has that
+    /// address as its offset.
     #[must_use]
     pub fn interpreter() -> Self {
         Self(Kind::Interpreter)
@@ -508,7 +508,7 @@ impl Unwinder {
             let offset = state.address - base;
             let mut place = if innermost { offset } else { offset.saturating_sub(1) };
             if matches!(module.table, Some(Table(Kind::Interpreter))) {
-                place = state.read(state.register(RBP).wrapping_sub(24)).unwrap_or_default();
+                place = state.read(state.register(RBP).wrapping_sub(64)).unwrap_or_default();
             }
             path.places.push(At { module: module.number, offset: place });
             let before = state.register(RSP);
@@ -566,7 +566,7 @@ mod tests {
         unwinder.add(0, BASE, 0x1000, Some(Table::of_prologue(&code)));
         unwinder.add(1, BASE + 0x1000, 0x1000, Some(Table::interpreter()));
         // The frame, with the saved `rbp` in it, the return address, and what the interpreter keeps around its `rbp`.
-        let words = [0, 0, STACK + 0x38, BASE + 0x1004, 7, STACK + 0x50, STACK + 0x48, 0, 1];
+        let words = [0, 0, STACK + 0x68, BASE + 0x1004, 0, 7, 0, 0, 0, 0, 0, 0, STACK + 0x78, 0, 1];
         let stack: Vec<u8> = words.iter().flat_map(|word: &u64| word.to_le_bytes()).collect();
         let mut registers = [0; 16];
         registers[RSP] = STACK;
