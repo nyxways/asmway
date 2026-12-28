@@ -13,6 +13,8 @@ use crate::run::unwind::{At, Path, Table, Thread, Unwinder};
 
 /// What stands for all code that is not of the build.
 const OUTSIDE: &str = "java";
+/// The name of the block of the interpreter.
+const INTERPRETER: &str = "Interpreter";
 
 /// A method and an offset in its bytecode.
 type Frame = (u64, u64);
@@ -33,6 +35,8 @@ struct Report<'a> {
     blocks: Vec<Block<'a>>,
     /// Class, name and descriptor.
     methods: HashMap<u64, (&'a str, &'a str, &'a str)>,
+    /// The number of a method by the pointer that the interpreter has of it.
+    pointers: HashMap<u64, u64>,
     allocations: Vec<(u64, &'a str, Vec<Frame>)>,
 }
 
@@ -75,6 +79,10 @@ impl<'a> Report<'a> {
                     if let (Some(class), Some(name), Some(descriptor)) = (parts.next(), parts.next(), parts.next()) {
                         report.methods.insert(method, (class, name, descriptor));
                     }
+                }
+                Some("I") => {
+                    let (Some(pointer), Some(method)) = (number(), number()) else { continue };
+                    report.pointers.insert(pointer, method);
                 }
                 Some("A") => {
                     let Some(bytes) = number() else { continue };
@@ -159,8 +167,12 @@ pub fn read(
     }
     // Each block is a module of its own, after those of the files.
     for (at, block) in report.blocks.iter().enumerate() {
-        let table = usize::try_from(block.size).ok().and_then(|size| code(block.start, size));
-        let table = table.map(|code| Table::after_entry(&code));
+        let table = if block.name == Some(INTERPRETER) {
+            Some(Table::interpreter())
+        } else {
+            let code = usize::try_from(block.size).ok().and_then(|size| code(block.start, size));
+            code.map(|code| Table::after_entry(&code))
+        };
         unwinder.add(modules.len() + at, block.start, block.size, table);
     }
     let own = own(image);
@@ -190,7 +202,20 @@ pub fn read(
                 continue;
             }
             let Some(block) = report.blocks.get(module - modules.len()) else { continue };
+            if block.name == Some(INTERPRETER) {
+                let method = report.pointers.get(&offset).and_then(|&method| report.name(method));
+                places.push(match method.as_deref().and_then(|name| own.get(name)) {
+                    // Where in its bytecode it is, is not read.
+                    Some(function) => (0, function.address),
+                    None => outside(&mut names, method.unwrap_or_else(|| INTERPRETER.to_owned())),
+                });
+                continue;
+            }
             if let Some(name) = block.name {
+                // What the JVM calls Java code from is where the thread started to run it.
+                if name.starts_with("StubRoutines") {
+                    break;
+                }
                 places.push(outside(&mut names, name.to_owned()));
                 continue;
             }
@@ -250,6 +275,19 @@ mod tests {
         assert_eq!(samples.at, [(0x1009, 1)].into());
         assert_eq!(samples.elsewhere, [("java".to_owned(), 1), ("no module".to_owned(), 1)].into());
         assert_eq!(paths.stopped_in(), ["java".to_owned(), "no module".to_owned()].into());
+    }
+
+    #[test]
+    fn the_frames_of_the_interpreter_name_their_method() {
+        let report = "M\t1\tLa/B;\tf\t()V\nI\t77\t1\nD\t4096\t64\tInterpreter\nD\t8192\t64\tStubRoutines (1)\n";
+        // Below `rbp`: the method and the stack pointer of the caller. Above it: the return into the stubs.
+        let words: [u64; 5] = [77, 0, 0x10_0028, 0, 8200];
+        let stack: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut registers = [0; 16];
+        (registers[4], registers[5]) = (0x10_0000, 0x10_0018);
+        let stops = [Stop { address: 4100, registers, stack }];
+        let (samples, _) = read(report, &image(), &stops, Unwinder::default(), &[], |_, _| None).unwrap();
+        assert_eq!(samples.at, [(0x1000, 1)].into());
     }
 
     #[test]

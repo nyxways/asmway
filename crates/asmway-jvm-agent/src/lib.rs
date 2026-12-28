@@ -5,7 +5,9 @@
 //! - `P offset method:bci ...`: the methods, the inlined one first, of the code before this offset in it,
 //! - `D address size name`: other code that the JVM made,
 //! - `M method class name descriptor`: the names of a method, before the first line that has its number,
-//! - `A bytes class method:bci ...`: a sampled allocation, with the calls, the innermost first.
+//! - `A bytes class method:bci ...`: a sampled allocation, with the calls, the innermost first,
+//! - `I pointer method`: the `Method*` of HotSpot of a method, which its interpreter keeps in a frame. A `jmethodID` is
+//!   the address of a place that holds it.
 //!
 //! WHY: compiled by `asmway-watch` from this one file and put into the program, so it uses the standard library only.
 //! The tables of functions are those of `jvmti.h`, by their numbers there.
@@ -30,8 +32,10 @@ const VERSION: i32 = 0x300B_0000;
 const SET_EVENT_NOTIFICATION_MODE: usize = 2;
 const DEALLOCATE: usize = 47;
 const GET_CLASS_SIGNATURE: usize = 48;
+const GET_CLASS_METHODS: usize = 52;
 const GET_METHOD_NAME: usize = 64;
 const GET_METHOD_DECLARING_CLASS: usize = 65;
+const GET_LOADED_CLASSES: usize = 78;
 const GET_STACK_TRACE: usize = 104;
 const SET_EVENT_CALLBACKS: usize = 122;
 const GENERATE_EVENTS: usize = 123;
@@ -39,6 +43,8 @@ const ADD_CAPABILITIES: usize = 142;
 const SET_HEAP_SAMPLING_INTERVAL: usize = 156;
 
 const FIRST_EVENT: u32 = 50;
+const VM_INIT: u32 = 50;
+const CLASS_PREPARE: u32 = 56;
 const COMPILED_METHOD_LOAD: u32 = 68;
 const DYNAMIC_CODE_GENERATED: u32 = 70;
 const SAMPLED_OBJECT_ALLOC: u32 = 86;
@@ -169,6 +175,65 @@ fn output(with: impl FnOnce(&mut Output)) {
     }
 }
 
+/// Writes what the interpreter would say of the methods of a class.
+///
+/// # Safety
+///
+/// `class` is a reference to a class that is valid on this thread.
+unsafe fn methods_of(env: Env, class: Handle) {
+    let (mut count, mut methods) = (0, std::ptr::null_mut::<Handle>());
+    // SAFETY: the type is that of the function, and the pointers for the answers are valid. It fails for a class that
+    // is not prepared.
+    unsafe {
+        let get: unsafe extern "system" fn(Env, Handle, *mut i32, *mut *mut Handle) -> i32 =
+            function(env, GET_CLASS_METHODS);
+        if get(env, class, &mut count, &mut methods) != 0 || methods.is_null() {
+            return;
+        }
+    }
+    output(|output| {
+        // SAFETY: the JVM gave this many, which are methods of a loaded class.
+        for &method in unsafe { std::slice::from_raw_parts(methods, usize::try_from(count).unwrap_or_default()) } {
+            // SAFETY: as above, and a `jmethodID` points to the pointer to its method.
+            let pointer = unsafe {
+                output.name(env, method);
+                method.cast::<usize>().read()
+            };
+            output.write(&format!("I\t{pointer}\t{}\n", method as usize));
+        }
+    });
+    // SAFETY: the list is memory of the JVM.
+    unsafe {
+        let deallocate: unsafe extern "system" fn(Env, *mut Handle) -> i32 = function(env, DEALLOCATE);
+        deallocate(env, methods);
+    }
+}
+
+unsafe extern "system" fn prepared(env: Env, _jni: Env, _thread: Handle, class: Handle) {
+    // SAFETY: the class is that of the event.
+    unsafe { methods_of(env, class) };
+}
+
+/// The classes that were there before the events began.
+unsafe extern "system" fn started(env: Env, jni: Env, _thread: Handle) {
+    let (mut count, mut classes) = (0, std::ptr::null_mut::<Handle>());
+    // SAFETY: the types are those of the functions. The classes are references of this thread until they are handed
+    // back, which `DeleteLocalRef`, the 24th function of JNI, does.
+    unsafe {
+        let get: unsafe extern "system" fn(Env, *mut i32, *mut *mut Handle) -> i32 = function(env, GET_LOADED_CLASSES);
+        if get(env, &mut count, &mut classes) != 0 || classes.is_null() {
+            return;
+        }
+        let drop: unsafe extern "system" fn(Env, Handle) = function(jni, 24);
+        for &class in std::slice::from_raw_parts(classes, usize::try_from(count).unwrap_or_default()) {
+            methods_of(env, class);
+            drop(jni, class);
+        }
+        let deallocate: unsafe extern "system" fn(Env, *mut Handle) -> i32 = function(env, DEALLOCATE);
+        deallocate(env, classes);
+    }
+}
+
 unsafe extern "system" fn compiled(
     env: Env,
     method: Handle,
@@ -279,6 +344,8 @@ pub unsafe extern "system" fn Agent_OnLoad(vm: Env, options: *const c_char, _res
         }
         let mut callbacks = [std::ptr::null::<c_void>(); EVENTS];
         for (event, callback) in [
+            (VM_INIT, started as *const c_void),
+            (CLASS_PREPARE, prepared as *const c_void),
             (COMPILED_METHOD_LOAD, compiled as *const c_void),
             (DYNAMIC_CODE_GENERATED, generated as *const c_void),
             (SAMPLED_OBJECT_ALLOC, allocated as *const c_void),
@@ -299,6 +366,8 @@ pub unsafe extern "system" fn Agent_OnLoad(vm: Env, options: *const c_char, _res
         } else {
             enable(env, 1, COMPILED_METHOD_LOAD, std::ptr::null_mut());
             enable(env, 1, DYNAMIC_CODE_GENERATED, std::ptr::null_mut());
+            enable(env, 1, VM_INIT, std::ptr::null_mut());
+            enable(env, 1, CLASS_PREPARE, std::ptr::null_mut());
             // What was made before the agent was there.
             let generate: unsafe extern "system" fn(Env, u32) -> i32 = function(env, GENERATE_EVENTS);
             generate(env, DYNAMIC_CODE_GENERATED);

@@ -314,9 +314,6 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
         return Ok(with_legend(places::measured(&samples, time) + &text, [&build]).into());
     }
     let mut out = places::text(image, lines, &samples, &times(image, lines, &all), time, FUNCTIONS);
-    if image.arch == Arch::Jvm {
-        out.push_str("\nCalls are followed up to code that the JVM interprets, whose methods are not told apart.\n");
-    }
     match counted {
         None => {}
         Some((Err(error), _)) => out.push_str(&counters_left_out(&error)),

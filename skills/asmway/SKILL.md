@@ -41,7 +41,7 @@ asmway diff old/app.exe new/app.exe --profile old.json        # what the change 
 asmway cycles old/app.exe new/app.exe --runs 30 -- <arguments>  # whether it is faster
 ```
 
-- Java: give `profile` the file that the command runs, and the whole `java` command after `--`. The program has to end by itself. Who called is known up to the first method that the JVM interprets.
+- Java: give `profile` the file that the command runs, and the whole `java` command after `--`. The program has to end by itself.
 - .NET: a method that the JIT inlined has its time in its caller. Build before profiling: `dotnet run` is refused.
 - Names of `coreclr.dll`, `ucrtbase.dll` and other files of Microsoft: `asmway symbols <that file>` once.
 - `profile` first: work on what takes the time. It counts the time of the program itself, not of processes it starts or waits for; when a command is slow and its profile is small, look there.

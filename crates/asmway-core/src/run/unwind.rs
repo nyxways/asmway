@@ -11,6 +11,7 @@ use crate::load::pe::unwind_data;
 use crate::model::{Image, Segment};
 
 pub(super) const RSP: usize = 4;
+const RBP: usize = 5;
 /// Parts of one function that lead to each other. More are damage.
 const MAX_CHAIN: usize = 32;
 const CHAINED: u8 = 4;
@@ -52,6 +53,7 @@ pub struct Table(Kind);
 enum Kind {
     Pe(Exceptions),
     Elf(Frames),
+    Interpreter,
 }
 
 /// That of a PE file.
@@ -142,6 +144,14 @@ impl Table {
         Self(Kind::Pe(Exceptions::of_prologue(code, true)))
     }
 
+    /// The interpreter of HotSpot, whose frames hang on `rbp`: the caller's `rbp` and the return address above it, and
+    /// below it the stack pointer of the caller and the `Method*` of what is interpreted. A place in it has that pointer
+    /// as its offset.
+    #[must_use]
+    pub fn interpreter() -> Self {
+        Self(Kind::Interpreter)
+    }
+
     /// `None` when it is no PE or ELF file for x86-64 with unwind data.
     #[must_use]
     pub fn read(file: &[u8]) -> Option<Self> {
@@ -153,6 +163,15 @@ impl Table {
         match &self.0 {
             Kind::Pe(table) => table.step(state, u32::try_from(offset).ok()?, innermost),
             Kind::Elf(table) => table.step(state, offset),
+            Kind::Interpreter => {
+                let rbp = state.register(RBP);
+                let (saved, back) = (state.read(rbp)?, state.read(rbp.wrapping_add(8))?);
+                let caller = state.read(rbp.wrapping_sub(8))?;
+                state.set(RSP, caller);
+                state.set(RBP, saved);
+                state.address = back;
+                Some(())
+            }
         }
     }
 }
@@ -187,6 +206,18 @@ impl Exceptions {
                     let Some(code) = alloc(after, bytes) else { break };
                     steps.push((after, code));
                     size = after;
+                }
+                // HotSpot takes the frame first and saves `rbp` into it.
+                Mnemonic::Mov
+                    if insn.op0_kind() == OpKind::Memory && of_rsp && insn.op1_register() == Register::RBP =>
+                {
+                    let at = insn.memory_displacement64();
+                    let slot = u16::try_from(at / 8).ok().filter(|_| at % 8 == 0);
+                    if let Some(slot) = slot {
+                        let [low, high] = slot.to_le_bytes();
+                        steps.push((after, vec![after, (Register::RBP.number() as u8) << 4 | 4, low, high]));
+                        size = after;
+                    }
                 }
                 Mnemonic::Lea | Mnemonic::Mov
                     if to == Register::RBP && (of_rsp || insn.op1_register() == Register::RSP) =>
@@ -475,8 +506,11 @@ impl Unwinder {
                 break;
             };
             let offset = state.address - base;
-            path.places
-                .push(At { module: module.number, offset: if innermost { offset } else { offset.saturating_sub(1) } });
+            let mut place = if innermost { offset } else { offset.saturating_sub(1) };
+            if matches!(module.table, Some(Table(Kind::Interpreter))) {
+                place = state.read(state.register(RBP).wrapping_sub(24)).unwrap_or_default();
+            }
+            path.places.push(At { module: module.number, offset: place });
             let before = state.register(RSP);
             let stepped = module.table.as_ref().and_then(|table| table.step(&mut state, offset, innermost));
             // Every call puts something on the stack.
@@ -523,6 +557,23 @@ mod tests {
 
     const BASE: u64 = 0x7000_0000;
     const STACK: u64 = 0x10_0000;
+
+    #[test]
+    fn a_frame_that_saves_rbp_after_taking_it() {
+        // sub rsp, 0x18; mov [rsp+0x10], rbp; nop
+        let code = [0x48, 0x83, 0xec, 0x18, 0x48, 0x89, 0x6c, 0x24, 0x10, 0x90];
+        let mut unwinder = Unwinder::default();
+        unwinder.add(0, BASE, 0x1000, Some(Table::of_prologue(&code)));
+        unwinder.add(1, BASE + 0x1000, 0x1000, Some(Table::interpreter()));
+        // The frame, with the saved `rbp` in it, the return address, and what the interpreter keeps around its `rbp`.
+        let words = [0, 0, STACK + 0x38, BASE + 0x1004, 7, STACK + 0x50, STACK + 0x48, 0, 1];
+        let stack: Vec<u8> = words.iter().flat_map(|word: &u64| word.to_le_bytes()).collect();
+        let mut registers = [0; 16];
+        registers[RSP] = STACK;
+        let path = unwinder.path(&Thread { address: BASE + 9, registers, stack: &stack });
+        let places: Vec<_> = path.places.iter().map(|at| (at.module, at.offset)).collect();
+        assert_eq!(places, [(0, 9), (1, 7)]);
+    }
 
     #[test]
     fn a_frame_from_the_first_instructions() {
