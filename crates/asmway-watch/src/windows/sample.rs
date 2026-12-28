@@ -44,6 +44,8 @@ const MODULES_URGENT: Duration = Duration::from_millis(20);
 /// How much of a stack is copied at most. Compilers and other deep recursions go past 256 KB.
 const STACK: usize = 1 << 20;
 const PAGE: u64 = 4096;
+/// Code that is made while a program runs is copied in parts of this size.
+const CODE: u64 = 1 << 16;
 
 struct Thread {
     handle: Handle,
@@ -141,7 +143,7 @@ fn watch(process: &Process, interval: Duration, seen: &mut dyn FnMut(Seen<'_>)) 
     let timer = timer()?;
     // SAFETY: the handle of the calling thread is always there. A failure only means more waiting.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-    let mut sampling = Sampling::default();
+    let mut sampling = Sampling { process: process.raw().addr(), ..Sampling::default() };
     // SAFETY: every x86-64 processor has the instruction.
     let started = (Instant::now(), unsafe { _rdtsc() });
     process.resume()?;
@@ -162,9 +164,37 @@ struct Sampling {
     helpers: Helpers,
     modules: BTreeMap<u64, Module>,
     hits: Vec<u64>,
+    /// The handle of the program.
+    process: usize,
+    /// The parts of its memory with code of no module that were copied, by their address.
+    code: BTreeMap<u64, Vec<u8>>,
 }
 
 impl Sampling {
+    /// Copies the code at an address that is in no module, and the part before it, where its callers can be.
+    fn copy_code(&mut self, address: u64, seen: &mut dyn FnMut(Seen<'_>)) {
+        let process: HANDLE = without_provenance_mut(self.process);
+        let part = address & !(CODE - 1);
+        for base in [part.saturating_sub(CODE), part] {
+            let known = self.code.get(&base);
+            // Zeros at the address: the code came after the copy.
+            let stale = base == part
+                && known.is_some_and(|bytes| {
+                    let at = usize::try_from(address - base).unwrap_or_default();
+                    bytes.get(at..).and_then(<[u8]>::first_chunk::<2>).is_none_or(|bytes| *bytes == [0, 0])
+                });
+            if known.is_some() && !stale {
+                continue;
+            }
+            let mut bytes = vec![0; CODE as usize];
+            for (page, into) in (0..).zip(bytes.chunks_mut(PAGE as usize)) {
+                read(process, base + page * PAGE, into);
+            }
+            seen(Seen::Code { base, bytes: &bytes });
+            self.code.insert(base, bytes);
+        }
+    }
+
     /// Stops the threads at each tick, until the program ends.
     fn run(
         &mut self,
@@ -241,6 +271,9 @@ impl Sampling {
         let Some(stop) = done.stop else { return false };
         let unknown = !covered(&self.modules, stop.address);
         self.hits.push(stop.address);
+        if unknown {
+            self.copy_code(stop.address, seen);
+        }
         seen(Seen::Stopped(Stopped { address: stop.address, registers: stop.registers, stack: stop.stack.as_slice() }));
         unknown
     }

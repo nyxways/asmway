@@ -8,7 +8,7 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKi
 
 use super::frames::Frames;
 use crate::load::pe::unwind_data;
-use crate::model::Image;
+use crate::model::{Image, Segment};
 
 pub(super) const RSP: usize = 4;
 /// Parts of one function that lead to each other. More are damage.
@@ -70,6 +70,20 @@ struct Entry {
     data: u32,
 }
 
+/// The code of an instruction that takes `bytes` of the stack.
+fn alloc(after: u8, bytes: u32) -> Option<Vec<u8>> {
+    if bytes == 0 || !bytes.is_multiple_of(8) {
+        return None;
+    }
+    if let Ok(small) = u8::try_from((bytes - 8) / 8)
+        && small < 16
+    {
+        return Some(vec![after, small << 4 | 2]);
+    }
+    let [low, high] = u16::try_from(bytes / 8).ok()?.to_le_bytes();
+    Some(vec![after, 1, low, high])
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct State<'a> {
     pub(super) address: u64,
@@ -115,6 +129,13 @@ impl State<'_> {
 }
 
 impl Table {
+    /// The table of one function of code that was made while the program ran and has no unwind data in a file, from
+    /// its bytes: what its first instructions do to the stack. The function is taken to start at offset 0.
+    #[must_use]
+    pub fn of_prologue(code: &[u8]) -> Self {
+        Self(Kind::Pe(Exceptions::of_prologue(code)))
+    }
+
     /// `None` when it is no PE or ELF file for x86-64 with unwind data.
     #[must_use]
     pub fn read(file: &[u8]) -> Option<Self> {
@@ -130,7 +151,82 @@ impl Table {
     }
 }
 
+/// Instructions at the start of a function that are looked at.
+const PROLOGUE: usize = 32;
+
 impl Exceptions {
+    /// Unwind data as a PE file has it, made from the instructions that set up the frame.
+    fn of_prologue(code: &[u8]) -> Self {
+        // The codes of each instruction, with the offset after it.
+        let mut steps: Vec<(u8, Vec<u8>)> = Vec::new();
+        let mut frame = 0;
+        let mut size = 0;
+        let mut decoder = Decoder::new(64, code, DecoderOptions::NONE);
+        let mut insn = Instruction::default();
+        for _ in 0..PROLOGUE {
+            if !decoder.can_decode() {
+                break;
+            }
+            decoder.decode_out(&mut insn);
+            let Ok(after) = u8::try_from(decoder.position()) else { break };
+            let to = insn.op0_register();
+            let of_rsp = insn.memory_base() == Register::RSP && insn.memory_index() == Register::None;
+            match insn.mnemonic() {
+                Mnemonic::Push if to.is_gpr64() => {
+                    steps.push((after, vec![after, (to.number() as u8) << 4]));
+                    size = after;
+                }
+                Mnemonic::Sub if to == Register::RSP && insn.op1_kind() != OpKind::Register => {
+                    let Ok(bytes) = u32::try_from(insn.immediate(1)) else { break };
+                    let Some(code) = alloc(after, bytes) else { break };
+                    steps.push((after, code));
+                    size = after;
+                }
+                Mnemonic::Lea | Mnemonic::Mov
+                    if to == Register::RBP && (of_rsp || insn.op1_register() == Register::RSP) =>
+                {
+                    let offset = if insn.mnemonic() == Mnemonic::Lea { insn.memory_displacement64() } else { 0 };
+                    // The data can say multiples of 16 up to 240. Without it the stack pointer is followed.
+                    if offset % 16 == 0 && offset <= 240 {
+                        frame = Register::RBP.number() as u8 | (offset as u8 / 16) << 4;
+                        steps.push((after, vec![after, 3]));
+                        size = after;
+                    }
+                }
+                // Those that fill the frame and leave the stack pointer as it is.
+                Mnemonic::Mov
+                | Mnemonic::Xor
+                | Mnemonic::Lea
+                | Mnemonic::Test
+                | Mnemonic::Vzeroupper
+                | Mnemonic::Vxorps
+                | Mnemonic::Xorps
+                | Mnemonic::Vmovaps
+                | Mnemonic::Vmovapd
+                | Mnemonic::Vmovdqa
+                | Mnemonic::Vmovdqu
+                | Mnemonic::Vmovups
+                | Mnemonic::Movaps
+                | Mnemonic::Movups
+                | Mnemonic::Nop
+                    if to != Register::RSP && to != Register::RBP => {}
+                _ => break,
+            }
+        }
+        let codes: Vec<u8> = steps.into_iter().rev().flat_map(|(_, code)| code).collect();
+        let data = code.len().next_multiple_of(4);
+        let mut bytes = code.to_vec();
+        bytes.resize(data, 0);
+        bytes.extend([1, size, (codes.len() / 2) as u8, frame]);
+        bytes.extend(codes);
+        let image = Image {
+            segments: vec![Segment { address: 0, bytes, executable: true, writable: false }],
+            ..Image::default()
+        };
+        let entry = Entry { start: 0, end: code.len() as u32, data: data as u32 };
+        Self { image, entries: vec![entry] }
+    }
+
     fn read(file: &[u8]) -> Option<Self> {
         let (segments, entries) = unwind_data(file)?;
         let entries = entries.into_iter().map(|[start, end, data]| Entry { start, end, data }).collect();
@@ -392,7 +488,6 @@ impl Unwinder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Segment;
 
     /// `inner` at 0x1000 pushes rbx and takes 0x20 bytes; `outer` at 0x1020 has rbp as its frame pointer; `leaf` at
     /// 0x1040 has no unwind data; a cold part of `inner` at 0x1050.
@@ -421,6 +516,21 @@ mod tests {
 
     const BASE: u64 = 0x7000_0000;
     const STACK: u64 = 0x10_0000;
+
+    #[test]
+    fn a_frame_from_the_first_instructions() {
+        // push rsi; push rbx; sub rsp, 0x28; nop; ret
+        let code = [0x56, 0x53, 0x48, 0x83, 0xec, 0x28, 0x90, 0x90, 0xc3];
+        let mut unwinder = Unwinder::default();
+        unwinder.add(0, BASE, code.len() as u64, Some(Table::of_prologue(&code)));
+        // Five words of the frame, the two that were pushed, and the address to return to.
+        let words = [0, 0, 0, 0, 0, 0xb, 0x5, BASE + 0x100_0000_u64];
+        let stack: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut registers = [0; 16];
+        registers[RSP] = STACK;
+        let path = unwinder.path(&Thread { address: BASE + 7, registers, stack: &stack });
+        assert_eq!(path.beyond, Some(BASE + 0x100_0000));
+    }
 
     fn path(offset: u64, rbp: u64, stack: &[u64]) -> (Vec<u64>, bool) {
         let mut unwinder = Unwinder::default();

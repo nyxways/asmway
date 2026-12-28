@@ -154,7 +154,7 @@ fn with_paths<T>(own: &str, base: u64, watch: impl FnOnce(&mut dyn FnMut(Seen<'_
 }
 
 /// Runs the program once and gives `each` the address and the calls of every stop.
-pub(crate) fn unwound<T>(
+fn unwound<T>(
     own: &str,
     each: impl FnMut(u64, &Unwound, Option<usize>, &[String]) + Send,
     watch: impl FnOnce(&mut dyn FnMut(Seen<'_>)) -> T,
@@ -165,6 +165,7 @@ pub(crate) fn unwound<T>(
         let watched = watch(&mut |seen| {
             let message = match seen {
                 Seen::Module(module) => Message::Module(module.clone()),
+                Seen::Code { .. } => return,
                 Seen::Stopped(Stopped { address, registers, stack }) => {
                     Message::Stopped { address, registers, stack: stack.to_vec() }
                 }

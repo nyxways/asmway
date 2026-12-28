@@ -106,6 +106,12 @@ pub enum Seen<'a> {
     /// Comes before the threads that were stopped in it, but for the first moments of a module.
     Module(&'a Module),
     Stopped(Stopped<'a>),
+    /// Memory around an address of a thread that was in no module, as in code that was made while the program ran.
+    /// Comes before that stop, once for each part of the memory, and again when more was made in it. Windows only.
+    Code {
+        base: u64,
+        bytes: &'a [u8],
+    },
 }
 
 /// A running thread at the moment it was stopped.

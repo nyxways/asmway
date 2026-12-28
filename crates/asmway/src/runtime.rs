@@ -11,18 +11,20 @@ use std::time::Duration;
 use asmway_core::model::Image;
 use asmway_core::run::alloc::Allocation;
 use asmway_core::run::calls::Paths;
-use asmway_core::run::eventpipe::{self, Loaded, Stop};
+use asmway_core::run::eventpipe::{self, Stop};
 use asmway_core::run::profile::Samples;
-use asmway_core::run::unwind::Path as Unwound;
+use asmway_core::run::unwind::{Table, Unwinder};
 use asmway_core::run::{jfr, wasmtime};
-use asmway_watch::{Program, WatchError};
+use asmway_watch::{Program, Seen, WatchError};
 
-use crate::watch::{name_functions, unwound};
+use crate::watch::name_functions;
 
 /// Seldom, so that the run is not disturbed: only its processor time is wanted of the watcher.
 const SELDOM: Duration = Duration::from_secs(1);
 /// As for native programs.
 const INTERVAL: Duration = Duration::from_millis(1);
+/// How much of each stack is kept until the run is over.
+const STACK: usize = 1 << 16;
 
 /// The path of a program of this name, as a shell would find it.
 fn find(name: &str) -> Result<PathBuf, String> {
@@ -111,22 +113,35 @@ pub(crate) fn dotnet(
     let recording = folder.join("run.nettrace");
     // Modules, the methods that the JIT makes, and their offsets in the IL.
     let program = dotnet_program(command, "Microsoft-Windows-DotNETRuntime:0x20018:5", &recording, cores)?;
-    let mut stops = Vec::new();
-    let each = |address, path: &Unwound, _, _: &[String]| stops.push(Stop { address, caller: path.beyond });
-    let own = program.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let run = unwound(&own, each, |seen| asmway_watch::sample(&program, INTERVAL, seen)).map_err(|e| explain(&e));
+    let (mut stops, mut code, mut loaded) = (Vec::new(), BTreeMap::new(), Vec::new());
+    let mut keep = |seen: Seen<'_>| match seen {
+        Seen::Module(module) => loaded.push(module.clone()),
+        Seen::Code { base, bytes } => {
+            code.insert(base, bytes.to_vec());
+        }
+        Seen::Stopped(stopped) => {
+            let used = stopped.stack.len().min(STACK);
+            let stack = stopped.stack.get(..used).unwrap_or_default().to_vec();
+            stops.push(Stop { address: stopped.address, registers: stopped.registers, stack });
+        }
+    };
+    let run = asmway_watch::sample(&program, INTERVAL, &mut keep).map_err(|e| explain(&e));
     let read = run.and_then(|run| {
-        let names: Vec<String> =
-            run.modules.iter().map(|m| m.path.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
-        let modules: Vec<Loaded<'_>> = run
-            .modules
-            .iter()
-            .zip(&names)
-            .map(|(module, name)| Loaded { base: module.base, size: module.size, name })
-            .collect();
-        let trace =
-            fs::read(&recording).map_err(|_| "the program recorded nothing: it needs .NET 5 or newer".to_owned())?;
-        let (samples, mut paths) = eventpipe::read(&trace, image, file, &stops, &modules)
+        let mut unwinder = Unwinder::default();
+        let mut modules = Vec::new();
+        for (number, module) in loaded.iter().enumerate() {
+            let table = fs::read(&module.path).ok().and_then(|file| Table::read(&file));
+            unwinder.add(number, module.base, module.size, table);
+            let name = module.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            modules.push((module.base, name));
+        }
+        let copied = |address: u64, size: usize| {
+            let (base, bytes) = code.range(..=address).next_back()?;
+            let at = usize::try_from(address - base).ok()?;
+            Some(bytes.get(at..at.checked_add(size)?)?.to_vec())
+        };
+        let trace = recording_of(&recording)?;
+        let (samples, mut paths) = eventpipe::read(&trace, image, file, &stops, unwinder, &modules, copied)
             .ok_or_else(|| "could not read what the runtime recorded".to_owned())?;
         name_functions(&mut paths, &run.modules, &mut BTreeMap::new());
         Ok((samples, paths, run.time))

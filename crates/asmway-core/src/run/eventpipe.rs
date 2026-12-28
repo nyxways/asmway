@@ -10,7 +10,7 @@ use crate::model::{Arch, Bytecode, Image};
 use crate::run::alloc::Allocation;
 use crate::run::calls::Paths;
 use crate::run::profile::Samples;
-use crate::run::unwind::{At, Path};
+use crate::run::unwind::{At, Path, Table, Thread, Unwinder};
 
 /// What stands for all code that is not of the build.
 const OUTSIDE: &str = ".NET";
@@ -338,80 +338,79 @@ pub fn allocations(trace: &[u8], image: &Image, file: &str) -> Option<Vec<Alloca
     Some(std::mem::take(&mut trace.allocated).into_iter().map(allocation).collect())
 }
 
-/// Code that was loaded into the process.
-pub struct Loaded<'a> {
-    pub base: u64,
-    pub size: u64,
-    pub name: &'a str,
-}
-
-/// A thread at the moment it was stopped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// A thread at the moment it was stopped, with its stack.
+#[derive(Debug, Clone)]
 pub struct Stop {
     /// The absolute address that it was at.
     pub address: u64,
-    /// Where the code of the modules that it was in goes back to, when that is in none of them.
-    pub caller: Option<u64>,
+    pub registers: [u64; 16],
+    pub stack: Vec<u8>,
 }
 
-/// The samples of a run for the build `image` whose file is named `file`, by address and as paths of calls. `modules`
-/// is what was loaded beside the code of the JIT. `None`: `trace` is no such file.
+/// The samples of a run for the build `image` whose file is named `file`, by address and as paths of calls.
+///
+/// `modules` are the file names of those that `unwinder` was given, by their numbers, with where each is loaded;
+/// `code` reads the memory of the program as it was copied while it ran. `None`: `trace` is no such file.
 #[must_use]
 pub fn read(
     trace: &[u8],
     image: &Image,
     file: &str,
     stops: &[Stop],
-    modules: &[Loaded<'_>],
+    mut unwinder: Unwinder,
+    modules: &[(u64, String)],
+    code: impl Fn(u64, usize) -> Option<Vec<u8>>,
 ) -> Option<(Samples, Paths)> {
     let bytecode = image.bytecode.as_ref().filter(|_| image.arch == Arch::Cil)?;
     let mut trace = Trace::read(trace)?;
     trace.methods.sort_by_key(|method| method.start);
+    // Each method is a module of its own, after those of the files.
+    for (at, method) in trace.methods.iter().enumerate() {
+        let table = usize::try_from(method.size).ok().and_then(|size| code(method.start, size));
+        let table = table.map(|code| Table::of_prologue(&code));
+        unwinder.add(modules.len() + at, method.start, method.size, table);
+    }
     // The build first, then every module outside of it.
     let mut names = vec!["build".to_owned()];
     let mut others: BTreeMap<&str, u64> = BTreeMap::new();
-    let mut place = |address: u64, names: &mut Vec<String>| {
-        let method = jitted(&trace.methods, address)?;
-        Some(match in_build(method, address, &trace.modules, bytecode, file) {
-            Some(offset) => At { module: 0, offset },
-            None => {
-                let next = others.len() as u64;
-                let offset = *others.entry(&method.name).or_insert(next);
-                At { module: number(names, OUTSIDE), offset }
-            }
-        })
-    };
-    let mut counts: BTreeMap<Stop, u64> = BTreeMap::new();
-    for &stop in stops {
-        *counts.entry(stop).or_default() += 1;
-    }
     let mut samples = Samples::default();
-    let mut found: Vec<(Vec<At>, u64)> = Vec::new();
-    for (stop, count) in counts {
-        let places = match place(stop.address, &mut names) {
-            Some(at) => vec![at],
-            None => {
-                let module = modules.iter().find(|m| stop.address.checked_sub(m.base).is_some_and(|at| at < m.size));
-                let leaf = match module {
-                    Some(module) => At { module: number(&mut names, module.name), offset: stop.address - module.base },
-                    None => At { module: number(&mut names, "no module"), offset: 0 },
-                };
-                // What a caller continues at is after its call.
-                let caller = stop.caller.and_then(|at| place(at.saturating_sub(1), &mut names));
-                std::iter::once(leaf).chain(caller).collect()
-            }
-        };
-        match places.first() {
-            Some(&At { module: 0, offset }) => *samples.at.entry(offset).or_default() += count,
-            Some(at) => *samples.elsewhere.entry(names.get(at.module)?.clone()).or_default() += count,
-            None => {}
+    let mut found: BTreeMap<Vec<(usize, u64)>, (bool, u64)> = BTreeMap::new();
+    for stop in stops {
+        let thread = Thread { address: stop.address, registers: stop.registers, stack: &stop.stack };
+        let path = unwinder.path(&thread);
+        let mut places = Vec::new();
+        for At { module, offset } in path.places {
+            let at = if let Some((_, name)) = modules.get(module) {
+                (number(&mut names, name), offset)
+            } else {
+                let Some(method) = trace.methods.get(module - modules.len()) else { continue };
+                let address = method.start + offset;
+                match in_build(method, address, &trace.modules, bytecode, file) {
+                    Some(offset) => (0, offset),
+                    None => {
+                        let next = others.len() as u64;
+                        (number(&mut names, OUTSIDE), *others.entry(&method.name).or_insert(next))
+                    }
+                }
+            };
+            places.push(at);
         }
-        found.push((places, count));
+        if places.is_empty() {
+            places.push((number(&mut names, "no module"), 0));
+        }
+        let one = found.entry(places).or_insert((path.whole, 0));
+        one.1 += 1;
     }
     let mut paths = Paths::default();
-    for (places, count) in found {
+    for (places, (whole, count)) in found {
+        match places.first() {
+            Some(&(0, offset)) => *samples.at.entry(offset).or_default() += count,
+            Some(&(module, _)) => *samples.elsewhere.entry(names.get(module)?.clone()).or_default() += count,
+            None => {}
+        }
+        let places = places.into_iter().map(|(module, offset)| At { module, offset }).collect();
         let mut one = Paths::default();
-        one.add(&Path { places, whole: true, beyond: None }, Some(0), 0, &names);
+        one.add(&Path { places, whole, beyond: None }, Some(0), 0, &names);
         paths.merge_times(&one, count);
     }
     for (name, offset) in &others {
@@ -501,17 +500,18 @@ mod tests {
         let tokens = [(2, 0x1000)].into();
         let bytecode = Bytecode { tokens, ..Bytecode::default() };
         let image = Image { arch: Arch::Cil, bytecode: Some(bytecode), ..Image::default() };
-        let modules = [Loaded { base: 0x9000, size: 0x100, name: "crt.dll" }];
-        let stops = [
-            Stop { address: 0x5009, caller: None },
-            Stop { address: 0x9004, caller: Some(0x5005) },
-            Stop { address: 0x2, caller: None },
-        ];
-        let (samples, paths) = read(&trace(), &image, "a.dll", &stops, &modules).unwrap();
-        assert_eq!(allocations(&trace(), &image, "a.dll"), Some(Vec::new()));
+        let mut unwinder = Unwinder::default();
+        unwinder.add(0, 0x9000, 0x100, None);
+        let modules = [(0x9000, "crt.dll".to_owned())];
+        let stop = |address| Stop { address, registers: [0; 16], stack: Vec::new() };
+        let stops = [stop(0x5009), stop(0x9004), stop(0x2)];
+        // All `ret`: a method that takes no stack.
+        let code = |_, size| Some(vec![0xc3; size]);
+        let (samples, paths) = read(&trace(), &image, "a.dll", &stops, unwinder, &modules, code).unwrap();
         assert_eq!(samples.at, [(0x1004, 1)].into());
         assert_eq!(samples.elsewhere, [("crt.dll".to_owned(), 1), ("no module".to_owned(), 1)].into());
         assert_eq!(paths.stopped_in(), ["crt.dll".to_owned(), "no module".to_owned()].into());
-        assert!(read(b"Nettrace", &image, "a.dll", &stops, &modules).is_none());
+        assert_eq!(allocations(&trace(), &image, "a.dll"), Some(Vec::new()));
+        assert!(read(b"Nettrace", &image, "a.dll", &stops, Unwinder::default(), &[], code).is_none());
     }
 }
