@@ -320,9 +320,7 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
         );
     }
     if image.arch == Arch::Jvm {
-        out.push_str(
-            "\nThe shares are of Java code that runs: native code and the work of the JVM itself are not sampled.\n",
-        );
+        out.push_str("\nCalls are followed up to code that the JVM interprets, whose methods are not told apart.\n");
     }
     match counted {
         None => {}

@@ -8,6 +8,8 @@ fn main() {
     let source = "../asmway-jvm-agent/src/lib.rs";
     println!("cargo:rerun-if-changed={source}");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap_or_default()).join("jvm-agent.bin");
+    // One of an earlier build would look like one of this.
+    let _ = std::fs::remove_file(&out);
     let mut rustc = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
     rustc
         .args(["--edition=2024", "--crate-type=cdylib", "--crate-name=asmway_jvm_agent", "-Copt-level=2"])
@@ -22,7 +24,9 @@ fn main() {
         rustc.arg(option);
     }
     // A target that cannot make a library, such as static musl, gets no agent.
-    if !rustc.status().is_ok_and(|status| status.success()) && std::fs::write(&out, []).is_err() {
+    // It may also say that it succeeded and leave nothing.
+    let built = rustc.status().is_ok_and(|status| status.success()) && out.is_file();
+    if !built && std::fs::write(&out, []).is_err() {
         println!("cargo:warning=cannot write the agent of the JVM");
     }
 }
