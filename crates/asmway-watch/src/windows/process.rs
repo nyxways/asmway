@@ -18,9 +18,9 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemCpuSetInformation;
 use windows_sys::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED, CreateProcessW, GetCurrentProcess, GetProcessAffinityMask,
-    GetProcessId, GetThreadId, INFINITE, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW,
-    SetProcessAffinityMask, TerminateProcess, WaitForSingleObject,
+    ABOVE_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcess,
+    GetProcessAffinityMask, GetProcessId, GetThreadId, INFINITE, PROCESS_INFORMATION, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOW, SetProcessAffinityMask, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::core::BOOL;
 
@@ -68,6 +68,21 @@ impl Drop for Handle {
     }
 }
 
+/// The variables of this process with those of `added`, as `CreateProcessW` takes them. `None`: none are added.
+fn environment(added: &[(OsString, OsString)]) -> Option<Vec<u16>> {
+    if added.is_empty() {
+        return None;
+    }
+    let same = |one: &OsString, other: &OsString| one.eq_ignore_ascii_case(other);
+    let kept = std::env::vars_os().filter(|(name, _)| !added.iter().any(|(other, _)| same(name, other)));
+    let mut block = Vec::new();
+    for (name, value) in kept.chain(added.iter().cloned()) {
+        block.extend(name.encode_wide().chain([u16::from(b'=')]).chain(value.encode_wide()).chain([0]));
+    }
+    block.push(0);
+    Some(block)
+}
+
 /// A started program. It is killed, if it still runs, when this is dropped or when our process ends.
 pub(super) struct Process {
     handle: Handle,
@@ -95,8 +110,10 @@ impl Process {
             ..STARTUPINFOW::default()
         };
         let mut started = PROCESS_INFORMATION::default();
-        // SAFETY: the command line is writable and ends in 0, the startup data and the handles in it live through the
-        // call, and every null argument is documented as optional.
+        let block = environment(&program.env);
+        let (flags, block) = block.as_ref().map_or((0, null()), |block| (CREATE_UNICODE_ENVIRONMENT, block.as_ptr()));
+        // SAFETY: the command line is writable and ends in 0, the environment ends in two, both live through the call
+        // as the startup data and the handles in it do, and every null argument is documented as optional.
         let created = unsafe {
             CreateProcessW(
                 null(),
@@ -105,8 +122,8 @@ impl Process {
                 null(),
                 1,
                 // A machine with other work would otherwise let the program wait, and every stop of it too.
-                CREATE_SUSPENDED | ABOVE_NORMAL_PRIORITY_CLASS,
-                null(),
+                CREATE_SUSPENDED | ABOVE_NORMAL_PRIORITY_CLASS | flags,
+                block.cast(),
                 null(),
                 &startup,
                 &mut started,
@@ -430,7 +447,7 @@ mod tests {
     fn the_program_runs_on_the_chosen_cores() {
         let start = |cores| {
             let args = vec!["/c".into(), "exit".into()];
-            Process::start(&Program { path: "cmd.exe".into(), args, cores: Some(cores) })
+            Process::start(&Program { path: "cmd.exe".into(), args, env: Vec::new(), cores: Some(cores) })
         };
         let process = start(1).unwrap();
         let (mut allowed, mut system) = (0, 0);

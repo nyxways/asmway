@@ -16,13 +16,15 @@ mod tests {
 
     #[test]
     fn a_run_takes_cycles() {
-        let program = Program { path: "cmd.exe".into(), args: vec!["/c".into(), "exit".into()], cores: None };
+        let program =
+            Program { path: "cmd.exe".into(), args: vec!["/c".into(), "exit".into()], env: Vec::new(), cores: None };
         assert!(cycles(&program).is_ok_and(|cycles| cycles > 0));
     }
 
     #[test]
     fn a_missing_program_is_not_started() {
-        let program = Program { path: "no-such-program-asmway.exe".into(), args: Vec::new(), cores: None };
+        let program =
+            Program { path: "no-such-program-asmway.exe".into(), args: Vec::new(), env: Vec::new(), cores: None };
         // 2: the file was not found.
         assert_eq!(cycles(&program), Err(WatchError::Failed("start the program", 2)));
     }

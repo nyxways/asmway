@@ -106,6 +106,11 @@ impl Paths {
 
     /// Adds those of another run.
     pub fn merge(&mut self, other: &Self) {
+        self.merge_times(other, 1);
+    }
+
+    /// Adds those of another run, `times` times over.
+    pub(crate) fn merge_times(&mut self, other: &Self, times: u64) {
         // By index. A parent stands before its children.
         let mut placed: Vec<usize> = Vec::with_capacity(other.nodes.len());
         let modules: Vec<usize> = other.modules.iter().map(|name| self.module(name)).collect();
@@ -122,7 +127,7 @@ impl Paths {
             let parent = node.parent.and_then(|parent| placed.get(parent)).copied();
             let at = self.child(parent, place);
             if let Some(own) = self.nodes.get_mut(at) {
-                own.count += node.count;
+                own.count += node.count * times;
             }
             placed.push(at);
         }
@@ -405,7 +410,7 @@ mod tests {
         let modules = MODULES.map(str::to_owned);
         for &(places, whole, times) in list {
             let places = places.iter().map(|&(module, offset)| At { module, offset }).collect();
-            let path = Path { places, whole };
+            let path = Path { places, whole, beyond: None };
             for _ in 0..times {
                 paths.add(&path, Some(0), 0x1000, &modules);
             }

@@ -205,6 +205,7 @@ pub(crate) const COMMANDS: [Command; 17] = [
         forms: &[
             "<program> [options] [-- <arguments>]",
             "<jar or class> [options] -- java <arguments>",
+            "<assembly> [options] -- dotnet <arguments>",
             "<saved file> --callers <function>",
             "<old saved file> <new saved file>",
         ],

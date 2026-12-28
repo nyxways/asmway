@@ -20,7 +20,7 @@ use asmway_core::run::saved::{Saved, compare};
 use asmway_core::run::shares::Profile;
 use asmway_core::run::stacks::Stacks;
 use asmway_core::run::trace::Moment;
-use asmway_core::run::unwind::{Table, Thread, Unwinder};
+use asmway_core::run::unwind::{Path as Unwound, Table, Thread, Unwinder};
 use asmway_core::run::{
     cache as caches, counters as events, cycles as counts, heap as heaps, profile as places, trace as paths,
 };
@@ -29,8 +29,8 @@ use asmway_watch::{CacheLevel, Go, Module, Program, Seen, Step, Stopped, WatchEr
 
 use crate::Answer;
 use crate::args::Args;
-use crate::runtime;
 use crate::files::{Build, function, functions_of, open, unread, which, with_legend};
+use crate::runtime;
 
 const INTERVAL: Duration = Duration::from_millis(1);
 const FUNCTIONS: usize = 20;
@@ -68,7 +68,7 @@ fn program(path: &str, args: &Args) -> Result<Program, String> {
     let path = std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path));
     fs::metadata(&path).map_err(|e| unread(&path, &e))?;
     let cores = args.value("--cores").map(cores).transpose()?;
-    Ok(Program { path, args: args.after.iter().map(OsString::from).collect(), cores })
+    Ok(Program { path, args: args.after.iter().map(OsString::from).collect(), env: Vec::new(), cores })
 }
 
 fn explain(error: &WatchError) -> String {
@@ -123,8 +123,8 @@ enum Message {
 }
 
 /// Follows the calls of each stopped thread until the sampler is done.
-fn follow(messages: &Receiver<Message>, own: &str, base: u64) -> Paths {
-    let (mut unwinder, mut paths) = (Unwinder::default(), Paths::default());
+fn follow(messages: &Receiver<Message>, own: &str, mut each: impl FnMut(u64, &Unwound, Option<usize>, &[String])) {
+    let mut unwinder = Unwinder::default();
     let (mut names, mut own_module) = (Vec::new(), None);
     for message in messages {
         match message {
@@ -139,18 +139,28 @@ fn follow(messages: &Receiver<Message>, own: &str, base: u64) -> Paths {
             }
             Message::Stopped { address, registers, stack } => {
                 let path = unwinder.path(&Thread { address, registers, stack: &stack });
-                paths.add(&path, own_module, base, &names);
+                each(address, &path, own_module, &names);
             }
         }
     }
-    paths
 }
 
 /// Runs the program once and gives what `watch` gives, with the calls.
 fn with_paths<T>(own: &str, base: u64, watch: impl FnOnce(&mut dyn FnMut(Seen<'_>)) -> T) -> (T, Paths) {
+    let mut paths = Paths::default();
+    let watched = unwound(own, |_, path, module, names| paths.add(path, module, base, names), watch);
+    (watched, paths)
+}
+
+/// Runs the program once and gives `each` the address and the calls of every stop.
+pub(crate) fn unwound<T>(
+    own: &str,
+    each: impl FnMut(u64, &Unwound, Option<usize>, &[String]) + Send,
+    watch: impl FnOnce(&mut dyn FnMut(Seen<'_>)) -> T,
+) -> T {
     let (sender, receiver) = mpsc::channel();
     thread::scope(|scope| {
-        let paths = scope.spawn(move || follow(&receiver, own, base));
+        let followed = scope.spawn(move || follow(&receiver, own, each));
         let watched = watch(&mut |seen| {
             let message = match seen {
                 Seen::Module(module) => Message::Module(module.clone()),
@@ -162,12 +172,13 @@ fn with_paths<T>(own: &str, base: u64, watch: impl FnOnce(&mut dyn FnMut(Seen<'_
             let _ = sender.send(message);
         });
         drop(sender);
-        (watched, paths.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+        followed.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        watched
     })
 }
 
 /// Names the functions of the other modules that the program was stopped in. `read` has the files of earlier runs.
-fn name_functions(paths: &mut Paths, modules: &[Module], read: &mut BTreeMap<String, Option<Image>>) {
+pub(crate) fn name_functions(paths: &mut Paths, modules: &[Module], read: &mut BTreeMap<String, Option<Image>>) {
     for name in paths.stopped_in() {
         let image = read.entry(name.clone()).or_insert_with(|| {
             let module = modules.iter().find(|module| file_name(&module.path) == name)?;
@@ -244,7 +255,7 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
     let Build { image, lines, .. } = &build;
     // Two saved profiles are compared by the names of the file, which both have.
     let plain = Image { given: Given::default(), ..image.clone() };
-    let managed = image.arch == Arch::Jvm;
+    let managed = image.arch.is_managed();
     if managed && args.has("--counters") {
         return Err("--counters goes with native programs".to_owned());
     }
@@ -255,7 +266,10 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
     for _ in 0..runs {
         let Some(program) = &program else {
             let cores = args.value("--cores").map(cores).transpose()?;
-            let (hits, paths, run_time) = runtime::java(&args.after, image, cores, explain)?;
+            let (hits, paths, run_time) = match image.arch {
+                Arch::Jvm => runtime::java(&args.after, image, cores, explain)?,
+                _ => runtime::dotnet(&args.after, image, &own, cores, explain)?,
+            };
             samples.add(&hits);
             if args.has("--save") {
                 each.push((times(&plain, lines, &paths), stacks(&plain, lines, &paths), run_time, hits));
@@ -294,8 +308,10 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
         return Ok(with_legend(places::measured(&samples, time) + &text, [&build]).into());
     }
     let mut out = places::text(image, lines, &samples, &times(image, lines, &all), time, FUNCTIONS);
-    if managed {
-        out.push_str("\nThe shares are of Java code: native code and the work of the JVM itself are not sampled.\n");
+    if image.arch == Arch::Jvm {
+        out.push_str(
+            "\nThe shares are of Java code that runs: native code and the work of the JVM itself are not sampled.\n",
+        );
     }
     match counted {
         None => {}
@@ -531,7 +547,8 @@ mod tests {
         let path = PathBuf::from("C:\\Windows\\System32\\ntdll.dll");
         let image = functions_of(&path).unwrap();
         let heap = image.functions.iter().find(|f| f.name.as_deref() == Some("RtlAllocateHeap")).unwrap();
-        let calls = Calls { places: vec![At { module: 0, offset: heap.address - image.base + 1 }], whole: true };
+        let calls =
+            Calls { places: vec![At { module: 0, offset: heap.address - image.base + 1 }], whole: true, beyond: None };
         let mut paths = Paths::default();
         paths.add(&calls, None, 0, &["ntdll.dll".to_owned()]);
         name_functions(&mut paths, &[Module { path, base: 0, size: 1 }], &mut BTreeMap::new());

@@ -107,6 +107,16 @@ impl Process {
             words.push(text(arg.as_bytes())?);
         }
         let words: Vec<_> = words.iter().map(|word| word.as_ptr()).chain([null()]).collect();
+        // The added variables come first, and of two with one name the first counts.
+        let own = std::env::vars_os().filter(|(name, _)| !program.env.iter().any(|(added, _)| added == name));
+        let mut variables = Vec::new();
+        for (name, value) in program.env.iter().cloned().chain(own) {
+            let mut variable = name.into_encoded_bytes();
+            variable.push(b'=');
+            variable.extend(value.into_encoded_bytes());
+            variables.push(text(&variable)?);
+        }
+        let variables: Vec<_> = variables.iter().map(|one| one.as_ptr()).chain([null()]).collect();
         let cores = cores(program)?;
         let null = fs::OpenOptions::new().write(true).open("/dev/null").map_err(|_| failed("open /dev/null"))?;
         let (errors, writer) = std::io::pipe().map_err(|_| failed(WHAT))?;
@@ -129,7 +139,7 @@ impl Process {
                         libc::raise(libc::SIGSTOP);
                     }
                     place = START;
-                    libc::execv(path.as_ptr(), words.as_ptr());
+                    libc::execve(path.as_ptr(), words.as_ptr(), variables.as_ptr());
                 }
                 let told = [place, *libc::__errno_location()];
                 libc::write(writer.as_raw_fd(), told.as_ptr().cast(), size_of_val(&told));
@@ -367,7 +377,7 @@ pub(super) mod tests {
     use super::*;
 
     pub(in crate::system) fn program(path: &str, args: &[&str]) -> Program {
-        Program { path: path.into(), args: args.iter().map(Into::into).collect(), cores: None }
+        Program { path: path.into(), args: args.iter().map(Into::into).collect(), env: Vec::new(), cores: None }
     }
 
     /// A shell that is busy for some hundredths of a second.

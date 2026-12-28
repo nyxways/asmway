@@ -22,6 +22,8 @@ use x64::is_call;
 pub struct Program {
     pub path: PathBuf,
     pub args: Vec<OsString>,
+    /// Variables of its environment beside those of this process. `sample` gives them to it, the others do not.
+    pub env: Vec<(OsString, OsString)>,
     /// The logical processors that it may use, bit N for number N. `None`: the fastest kind of core, and on
     /// Windows with counters not the first core.
     pub cores: Option<u64>,

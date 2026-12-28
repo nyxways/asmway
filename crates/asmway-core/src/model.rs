@@ -42,6 +42,8 @@ pub struct Image {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Bytecode {
     pub methods: BTreeMap<u64, crate::bytecode::Method>,
+    /// The methods of a .NET assembly, by their number in its table of methods.
+    pub tokens: BTreeMap<u32, u64>,
     /// The fields of the build, by their address.
     pub fields: BTreeMap<u64, Member>,
     /// The methods that give a value back and whose every caller names them: static or private ones.

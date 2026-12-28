@@ -155,6 +155,7 @@ pub(super) fn load(file: &[u8], debug: Option<&[u8]>) -> Result<(Image, Lines), 
     }
     let mut calls = HashMap::new();
     for (number, (address, name, body)) in (1u32..).zip(&methods) {
+        managed.token(number, *address);
         let Some(body) = body else { continue };
         let arguments = names.arguments(number);
         let locals = symbols.as_ref().map(|symbols| symbols.locals(number)).unwrap_or_default();

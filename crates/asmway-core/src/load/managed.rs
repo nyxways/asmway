@@ -25,6 +25,7 @@ pub(super) struct Managed {
     variables: Vec<Variable>,
     fields: HashMap<String, u64>,
     members: BTreeMap<u64, Member>,
+    tokens: BTreeMap<u32, u64>,
     results: BTreeMap<u64, Member>,
     outside: u64,
     lines: Lines,
@@ -76,6 +77,11 @@ impl Managed {
             self.members.insert(address, member);
             self.variables.push(Variable { address, size: Some(8), name });
         }
+    }
+
+    /// Says which number a method has in the build.
+    pub(super) fn token(&mut self, token: u32, address: u64) {
+        self.tokens.insert(token, address);
     }
 
     /// Says of a method of the build that every caller of its value can be found.
@@ -132,7 +138,12 @@ impl Managed {
             names: self.names,
             variables: self.variables,
             exported,
-            bytecode: Some(Bytecode { methods: self.methods, fields: self.members, results: self.results }),
+            bytecode: Some(Bytecode {
+                methods: self.methods,
+                tokens: self.tokens,
+                fields: self.members,
+                results: self.results,
+            }),
             ..Image::default()
         };
         let mut lines = self.lines;

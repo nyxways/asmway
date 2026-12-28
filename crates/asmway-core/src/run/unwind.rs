@@ -40,6 +40,8 @@ pub struct Path {
     pub places: Vec<At>,
     /// It goes back to the start of the thread.
     pub whole: bool,
+    /// Where the last of them goes back to when that is in no module, as in code that was made while it ran.
+    pub beyond: Option<u64>,
 }
 
 /// The unwind data of one file.
@@ -366,6 +368,7 @@ impl Unwinder {
             let innermost = path.places.is_empty();
             let found = self.modules.range(..=state.address).next_back();
             let Some((base, module)) = found.filter(|(base, module)| state.address - *base < module.size) else {
+                path.beyond = (!innermost).then_some(state.address);
                 break;
             };
             let offset = state.address - base;

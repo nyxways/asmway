@@ -657,14 +657,16 @@ mod tests {
 
     #[test]
     fn a_missing_program_is_not_started() {
-        let program = Program { path: "no-such-program-asmway.exe".into(), args: Vec::new(), cores: None };
+        let program =
+            Program { path: "no-such-program-asmway.exe".into(), args: Vec::new(), env: Vec::new(), cores: None };
         let sampled = sample(&program, Duration::from_millis(1), &mut |_| {});
         assert_eq!(sampled, Err(WatchError::Failed("start the program", 2)));
     }
 
     #[test]
     fn counting_with_or_without_the_right_still_samples_the_program() {
-        let program = Program { path: "cmd.exe".into(), args: vec!["/c".into(), "exit".into()], cores: None };
+        let program =
+            Program { path: "cmd.exe".into(), args: vec!["/c".into(), "exit".into()], env: Vec::new(), cores: None };
         let counted = sample_counted(&program, Duration::from_millis(1), &mut |_| {}).map(|(_, counters)| counters);
         assert!(matches!(
             counted,

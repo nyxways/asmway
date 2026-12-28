@@ -4,6 +4,7 @@ pub mod cache;
 pub mod calls;
 pub mod counters;
 pub mod cycles;
+pub mod eventpipe;
 mod frames;
 pub mod heap;
 pub mod jfr;

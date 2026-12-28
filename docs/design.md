@@ -28,6 +28,7 @@ A PE file is read as CIL where it holds CIL only, or also code that was compiled
 - Catch and finally blocks are not shown by `show`; their calls and fields are still found by `refs` and `calls`.
 - `unused` lists fields that nothing reads, and results of static and private methods that no caller takes; a constant is left out, as its value is in the code that uses it. A member is found through the classes above the one that code names.
 - `profile` of Java code runs the JVM with its own recorder (JFR) and reads the method and the offset in its bytecode of each frame. The recorder takes some samples of Java code in a second, none of native code, of GC or of the JIT.
+- `profile` of a .NET program stops its threads itself, as for native programs, and takes from the runtime, over EventPipe, only where the JIT put each method and its offsets in the IL. The sampler of the runtime stops a thread only where the collector could, so it counts a loop that calls something as what runs after the loop. Calls are known from the code of a module back to the method that called it, not from one method of the program to another. Time in a method that the JIT inlined is that of its caller, and code compiled ahead of time has no names of methods.
 - `cache` and `waste` are not for bytecode. Jars inside a jar and zip64 are not read.
 
 ## Every finding says what it rests on

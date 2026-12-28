@@ -97,7 +97,7 @@ pub fn read(json: &[u8], image: &Image) -> Option<(Samples, Paths)> {
             Some(_) => *samples.elsewhere.entry(OUTSIDE.to_owned()).or_default() += 1,
             None => continue,
         }
-        paths.add(&Path { places, whole: !stack.truncated }, Some(0), 0, &modules);
+        paths.add(&Path { places, whole: !stack.truncated, beyond: None }, Some(0), 0, &modules);
     }
     for (name, offset) in &others {
         paths.name_place(OUTSIDE, *offset, name);
@@ -114,7 +114,9 @@ mod tests {
         let method = |name: &str| Function { address: 0x1000, size: 0x20, name: Some(name.to_owned()) };
         let image = Image { arch: Arch::Jvm, functions: vec![method("a.B.f(int)")], ..Image::default() };
         let frame = |class: &str, name: &str, at: u32| {
-            format!(r#"{{"method":{{"type":{{"name":"{class}"}},"name":"{name}","descriptor":"(I)V"}},"bytecodeIndex":{at}}}"#)
+            format!(
+                r#"{{"method":{{"type":{{"name":"{class}"}},"name":"{name}","descriptor":"(I)V"}},"bytecodeIndex":{at}}}"#
+            )
         };
         let event = |frames: &[String]| {
             format!(r#"{{"values":{{"stackTrace":{{"truncated":false,"frames":[{}]}}}}}}"#, frames.join(","))

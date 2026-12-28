@@ -37,7 +37,7 @@ With Rust:
 cargo install --git https://github.com/NyxWays/asmway --locked asmway
 ```
 
-`profile`, `cycles` and `cache` run a program and work on x86-64 Windows and Linux. A Java program is profiled with `asmway profile app.jar -- java -jar app.jar`, with a JDK of 17 or newer. The other commands work on every system.
+`profile`, `cycles` and `cache` run a program and work on x86-64 Windows and Linux. A Java program is profiled with `asmway profile app.jar -- java -jar app.jar`, with a JDK of 17 or newer, and a .NET program with `asmway profile App.dll -- dotnet App.dll`, with .NET 5 or newer. The other commands work on every system.
 
 ## First steps
 
