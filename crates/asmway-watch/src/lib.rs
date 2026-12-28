@@ -10,6 +10,9 @@ mod system;
 #[path = "other.rs"]
 mod system;
 
+// Only where a system here fills it.
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+mod code;
 mod x64;
 
 use std::ffi::OsString;

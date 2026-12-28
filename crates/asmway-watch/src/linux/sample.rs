@@ -11,6 +11,7 @@ use libc::{c_int, pid_t};
 use super::counters::Counting;
 use super::modules::{Mapping, mappings, modules};
 use super::process::{Change, Process, Stop, Why, failed, numbered, read, registers};
+use crate::code::Copies;
 use crate::{Counts, Module, Program, Sampled, Seen, Stopped, WatchError};
 
 /// A thread that ran for less than one part in this many of an interval since it was last looked at counts as waiting.
@@ -196,6 +197,7 @@ fn watch(
     let mut threads = BTreeMap::from([(id, Thread::new(id, id))]);
     let mut stack = vec![0; STACK];
     let mut hits = Vec::new();
+    let mut code = Copies::default();
     let mut random = 0x9e37_79b9_7f4a_7c15;
     let mut next = Instant::now();
     let started = Instant::now();
@@ -239,6 +241,12 @@ fn watch(
         if let Some((address, registers, copied)) = found {
             if !known.covers(address) && known.older_than(MODULES_URGENT) {
                 known.look(seen);
+            }
+            if !known.covers(address) {
+                let read_from = |at, into: &mut [u8]| {
+                    read(id, at, into);
+                };
+                code.take(address, read_from, seen);
             }
             hits.push(address);
             let stack = stack.get(..copied).unwrap_or_default();
@@ -326,6 +334,7 @@ mod tests {
         let (mut stops, mut files) = (0, Vec::new());
         let run = sample(&busy_program(), EVERY, &mut |seen| match seen {
             Seen::Module(module) => files.push(module.clone()),
+            Seen::Code { .. } => {}
             Seen::Stopped(stopped) => {
                 assert!(!stopped.stack.is_empty());
                 stops += 1;

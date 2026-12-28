@@ -162,35 +162,29 @@ pub(crate) fn wasm(
     }
     let wasmtime = find(first)?;
     let folder = folder()?;
-    let (code, recording) = (folder.join("run.cwasm"), folder.join("run.json"));
-    // The profiler needs the checks that it samples at, so the code is compiled with them.
-    let checks = ["-W", "epoch-interruption=y"];
+    let code = folder.join("run.cwasm");
     let tool = |command: &mut Command| {
         let out = command.output().map_err(|e| format!("{}: {e}", wasmtime.display()))?;
         let said = String::from_utf8_lossy(&out.stderr).into_owned();
         if out.status.success() { Ok(out.stdout) } else { Err(format!("wasmtime: {}", said.trim())) }
     };
+    // Compiled beforehand, so that the code that runs is the one that is looked at.
     let read =
-        tool(Command::new(&wasmtime).arg("compile").args(&compiled).args(checks).arg(module).arg("-o").arg(&code))
-            .and_then(|_| {
-                let mut args: Vec<OsString> = ["run", "--allow-precompiled"].into_iter().map(OsString::from).collect();
-                let mut profile = OsString::from("--profile=guest,");
-                profile.push(&recording);
-                profile.push(",1ms");
-                args.push(profile);
-                args.extend(options.iter().map(OsString::from));
-                args.extend(checks.map(OsString::from));
-                args.push(code.clone().into_os_string());
-                args.extend(arguments.iter().map(OsString::from));
-                let program = Program { path: wasmtime.clone(), args, env: Vec::new(), cores };
-                let run = asmway_watch::sample(&program, SELDOM, &mut |_| {}).map_err(|e| explain(&e))?;
-                let profile = fs::read(&recording)
-                    .map_err(|_| "wasmtime recorded nothing: the program has to end by itself".to_owned())?;
-                let map = tool(Command::new(&wasmtime).args(["objdump", "--addresses", "--addrmap"]).arg(&code))?;
-                let (samples, paths) = wasmtime::read(&profile, &String::from_utf8_lossy(&map), image)
-                    .ok_or_else(|| "could not read what wasmtime recorded".to_owned())?;
-                Ok((samples, paths, run.time))
-            });
+        tool(Command::new(&wasmtime).arg("compile").args(&compiled).arg(module).arg("-o").arg(&code)).and_then(|_| {
+            let mut args: Vec<OsString> = ["run", "--allow-precompiled"].into_iter().map(OsString::from).collect();
+            args.extend(options.iter().map(OsString::from));
+            args.push(code.clone().into_os_string());
+            args.extend(arguments.iter().map(OsString::from));
+            let watched = watch(&Program { path: wasmtime.clone(), args, env: Vec::new(), cores }, explain)?;
+            let map = tool(Command::new(&wasmtime).args(["objdump", "--addresses", "--addrmap"]).arg(&code))?;
+            let file = fs::read(&code).map_err(|e| format!("{}: {e}", code.display()))?;
+            let map = String::from_utf8_lossy(&map);
+            let run = wasmtime::Run { compiled: &file, objdump: &map, stops: &watched.stops, code: &watched.code };
+            let (samples, mut paths) = wasmtime::read(&run, image, watched.unwinder(), &watched.modules())
+                .ok_or_else(|| "the code of the module was not seen to run".to_owned())?;
+            name_functions(&mut paths, &watched.run.modules, &mut BTreeMap::new());
+            Ok((samples, paths, watched.run.time))
+        });
     let _ = fs::remove_dir_all(&folder);
     read
 }
