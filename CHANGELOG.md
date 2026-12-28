@@ -13,6 +13,10 @@ All notable changes to this project are written here. The format follows [Keep a
 - `profile` shows the time of a WebAssembly module that wasmtime runs, and `unused` its results that no caller uses.
 - .NET assemblies are read the same way, with the portable PDB beside them or in them.
 
+### Fixed
+
+- On Linux, `profile` no longer loses a thread that got a signal while it was being stopped, after which it was never sampled again.
+
 ## [0.6.1] - 2026-12-28
 
 ### Changed

@@ -62,7 +62,10 @@ fn modules_with(mappings: &[Mapping], start_of: impl Fn(&str) -> Vec<u8>) -> Vec
     for parts in mappings.chunk_by(|a, b| a.name == b.name) {
         let (Some(first), Some(last)) = (parts.first(), parts.last()) else { continue };
         // The system names what it puts there itself, such as `[vdso]`.
-        if first.name.is_empty() || !parts.iter().any(|part| part.executable) {
+        // WHY: a memory file holds code that is made while the program runs, as that of .NET: its parts lie far apart, and
+        // there is no file to read of it.
+        let made = first.name.is_empty() || first.name.starts_with("/memfd:");
+        if made || !parts.iter().any(|part| part.executable) {
             continue;
         }
         let wanted = address_of(&start_of(&first.name), first.offset).unwrap_or(first.offset);
@@ -142,6 +145,7 @@ mod tests {
             part(0x8000_0000, 0x8000_1000, false, 0, "/data"),
             part(0x9000_0000, 0x9000_1000, true, 0, ""),
             part(0xa000_0000, 0xa000_1000, true, 0, "[vdso]"),
+            part(0xb000_0000, 0xb000_1000, true, 0x9000, "/memfd:doublemapper (deleted)"),
         ];
         let start_of = |path: &str| match path {
             "/fixed" => elf(&[(0, 0x40_0000), (0x1000, 0x40_1000)]),

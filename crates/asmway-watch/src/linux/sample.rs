@@ -232,7 +232,14 @@ fn watch(
             threads.entry(made).or_insert_with(|| Thread::new(id, made));
         }
         let state = threads.entry(stop.thread).or_insert_with(|| Thread::new(id, stop.thread));
-        if stop.why != Why::Asked || !std::mem::take(&mut state.asked) {
+        if stop.why != Why::Asked {
+            // WHY: any other stop takes the one that we asked for with it, so it is to be asked for again. A JVM and .NET
+            // stop with signals all the time.
+            state.asked = false;
+            process.pass(stop);
+            continue;
+        }
+        if !std::mem::take(&mut state.asked) {
             process.pass(stop);
             continue;
         }
