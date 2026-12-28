@@ -214,6 +214,7 @@ pub(crate) const COMMANDS: [Command; 17] = [
             ("--callers <function>", "who called it, who called those, and so on"),
             ("--save <file>", "keep the times, for show and diff or to compare them with those of another build"),
             ("--counters", "with cache misses and branch mispredictions"),
+            ("--allocations", "what Java and .NET programs allocate, by method, type and line, in place of the time"),
             CORES,
         ],
         more: Some((

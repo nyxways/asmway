@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use asmway_core::given::{Given, build_id};
 use asmway_core::model::{Arch, Image};
+use asmway_core::run::alloc as heap_samples;
 use asmway_core::run::cache::{Caches, Level};
 use asmway_core::run::calls::{Paths, stacks, times};
 use asmway_core::run::counters::{Counted, Event};
@@ -253,6 +254,9 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
     }
     let build = open(path)?;
     let Build { image, lines, .. } = &build;
+    if args.has("--allocations") {
+        return allocations(args, path, &build, runs).map(Answer::from);
+    }
     // Two saved profiles are compared by the names of the file, which both have.
     let plain = Image { given: Given::default(), ..image.clone() };
     let managed = image.arch.is_managed();
@@ -335,6 +339,27 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
         }
     }
     Ok(with_legend(out, [&build]).into())
+}
+
+/// `profile --allocations`.
+fn allocations(args: &Args, path: &str, build: &Build, runs: usize) -> Result<String, String> {
+    let image = &build.image;
+    if !image.arch.is_managed() {
+        return Err("--allocations goes with Java and .NET programs, for native ones there is waste".to_owned());
+    }
+    if let Some(other) = ["--save", "--callers", "--counters"].iter().find(|option| args.has(option)) {
+        return Err(format!("{other} goes without --allocations"));
+    }
+    let cores = args.value("--cores").map(cores).transpose()?;
+    let own = own_name(path);
+    let mut all = Vec::new();
+    for _ in 0..runs {
+        all.extend(match image.arch {
+            Arch::Jvm => runtime::java_allocations(&args.after, image, cores, explain)?,
+            _ => runtime::dotnet_allocations(&args.after, image, &own, cores, explain)?,
+        });
+    }
+    Ok(with_legend(heap_samples::text(image, &build.lines, &all, FUNCTIONS), [build]))
 }
 
 pub(crate) fn cycles(args: &Args) -> Result<String, String> {

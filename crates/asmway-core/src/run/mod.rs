@@ -1,5 +1,6 @@
 //! What a run of the program showed. `asmway-watch` collects it.
 
+pub mod alloc;
 pub mod cache;
 pub mod calls;
 pub mod counters;

@@ -6,7 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::model::{Arch, Image};
+use crate::model::{Arch, Bytecode, Image};
+use crate::run::alloc::Allocation;
 use crate::run::calls::Paths;
 use crate::run::profile::Samples;
 use crate::run::unwind::{At, Path};
@@ -81,6 +82,9 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The collector says of about each 100 KB what was allocated.
+const TICK: u32 = 10;
+
 /// The code that the JIT made of one method, once.
 struct Jitted {
     start: u64,
@@ -98,6 +102,9 @@ struct Trace {
     /// Provider and event of each kind of event, by the number that the file gives it.
     kinds: HashMap<u32, (String, u32)>,
     methods: Vec<Jitted>,
+    stacks: HashMap<u32, Vec<u64>>,
+    /// The type, the bytes and the stack of each sampled allocation.
+    allocated: Vec<(String, u64, Vec<u64>)>,
     /// Where each of them starts.
     starts: BTreeSet<u64>,
     /// The last method of each id, which the map of offsets that follows is of.
@@ -116,10 +123,18 @@ impl Trace {
         Some(())
     }
 
-    fn event(&mut self, kind: u32, payload: &[u8]) -> Option<()> {
+    fn event(&mut self, kind: u32, stack: u32, payload: &[u8]) -> Option<()> {
         let Some((provider, event)) = self.kinds.get(&kind) else { return Some(()) };
         let mut reader = Reader::new(payload);
         match (provider.as_str(), *event) {
+            (RUNTIME, TICK) => {
+                reader.bytes(4 + 4 + 2)?;
+                let bytes = reader.u64()?;
+                reader.bytes(self.pointer)?;
+                let kind = reader.text()?;
+                let stack = self.stacks.get(&stack).cloned().unwrap_or_default();
+                self.allocated.push((kind, bytes, stack));
+            }
             // A method that was loaded, and one that was still there at the end.
             (RUNTIME, 143) | (RUNDOWN, 144) => {
                 let (id, module, start) = (reader.u64()?, reader.u64()?, reader.u64()?);
@@ -178,7 +193,7 @@ impl Trace {
             return None;
         }
         reader.at = header;
-        let (mut kind, mut size) = (0, 0);
+        let (mut kind, mut stack, mut size) = (0, 0, 0);
         while !reader.done() {
             let flags = reader.u8()?;
             if flags & 1 != 0 {
@@ -193,7 +208,7 @@ impl Trace {
                 reader.var()?;
             }
             if flags & 8 != 0 {
-                reader.var()?;
+                stack = u32::try_from(reader.var()?).ok()?;
             }
             reader.var()?;
             for activity in [16, 32] {
@@ -208,8 +223,23 @@ impl Trace {
             if metadata {
                 self.metadata(payload)?;
             } else {
-                self.event(kind, payload)?;
+                self.event(kind, stack, payload)?;
             }
+        }
+        Some(())
+    }
+
+    fn stack_block(&mut self, block: &[u8]) -> Option<()> {
+        let mut reader = Reader::new(block);
+        let first = reader.u32()?;
+        for at in 0..reader.u32()? {
+            let size = usize::try_from(reader.u32()?).ok()?;
+            let mut addresses = Reader::new(reader.bytes(size)?);
+            let mut stack = Vec::new();
+            while !addresses.done() {
+                stack.push(if self.pointer == 4 { u64::from(addresses.u32()?) } else { addresses.u64()? });
+            }
+            self.stacks.insert(first.checked_add(at)?, stack);
         }
         Some(())
     }
@@ -249,6 +279,9 @@ impl Trace {
             match name {
                 b"MetadataBlock" => self.events(block, true)?,
                 b"EventBlock" => self.events(block, false)?,
+                b"StackBlock" => self.stack_block(block)?,
+                // A point after which the numbers of the stacks start again.
+                b"SPBlock" => self.stacks.clear(),
                 _ => {}
             }
         }
@@ -263,6 +296,46 @@ fn number(names: &mut Vec<String>, name: &str) -> usize {
         names.push(name.to_owned());
         names.len() - 1
     })
+}
+
+/// The method whose code is at the address. `methods` is sorted by their starts.
+fn jitted(methods: &[Jitted], address: u64) -> Option<&Jitted> {
+    let found = methods.partition_point(|method| method.start <= address);
+    let found = found.checked_sub(1).and_then(|at| methods.get(at));
+    found.filter(|method| address - method.start < method.size)
+}
+
+/// The instruction of the build that the code at the address came from.
+fn in_build(
+    method: &Jitted,
+    address: u64,
+    modules: &HashMap<u64, String>,
+    bytecode: &Bytecode,
+    file: &str,
+) -> Option<u64> {
+    let _ = modules.get(&method.module).filter(|name| name.eq_ignore_ascii_case(file))?;
+    let start = bytecode.tokens.get(&(method.token & 0x00ff_ffff))?;
+    let offset = u32::try_from(address - method.start).unwrap_or(u32::MAX);
+    let at = method.il.partition_point(|&(native, _)| native <= offset);
+    let il = at.checked_sub(1).and_then(|at| method.il.get(at)).map_or(0, |&(_, il)| il);
+    Some(start + u64::from(il))
+}
+
+/// The sampled allocations of a run. `None`: `trace` is no such file.
+#[must_use]
+pub fn allocations(trace: &[u8], image: &Image, file: &str) -> Option<Vec<Allocation>> {
+    let bytecode = image.bytecode.as_ref().filter(|_| image.arch == Arch::Cil)?;
+    let mut trace = Trace::read(trace)?;
+    trace.methods.sort_by_key(|method| method.start);
+    let allocation = |(kind, bytes, stack): (String, u64, Vec<u64>)| {
+        // Each is a place that its caller continues at, after the call.
+        let at = stack.iter().find_map(|address| {
+            let address = address.saturating_sub(1);
+            in_build(jitted(&trace.methods, address)?, address, &trace.modules, bytecode, file)
+        });
+        Allocation { at, kind, bytes }
+    };
+    Some(std::mem::take(&mut trace.allocated).into_iter().map(allocation).collect())
 }
 
 /// Code that was loaded into the process.
@@ -298,18 +371,9 @@ pub fn read(
     let mut names = vec!["build".to_owned()];
     let mut others: BTreeMap<&str, u64> = BTreeMap::new();
     let mut place = |address: u64, names: &mut Vec<String>| {
-        let found = trace.methods.partition_point(|method| method.start <= address);
-        let found = found.checked_sub(1).and_then(|at| trace.methods.get(at));
-        let method = found.filter(|method| address - method.start < method.size)?;
-        let in_build = trace.modules.get(&method.module).is_some_and(|name| name.eq_ignore_ascii_case(file));
-        let own = in_build.then(|| bytecode.tokens.get(&(method.token & 0x00ff_ffff))).flatten();
-        Some(match own {
-            Some(&start) => {
-                let offset = u32::try_from(address - method.start).unwrap_or(u32::MAX);
-                let at = method.il.partition_point(|&(native, _)| native <= offset);
-                let il = at.checked_sub(1).and_then(|at| method.il.get(at)).map_or(0, |&(_, il)| il);
-                At { module: 0, offset: start + u64::from(il) }
-            }
+        let method = jitted(&trace.methods, address)?;
+        Some(match in_build(method, address, &trace.modules, bytecode, file) {
+            Some(offset) => At { module: 0, offset },
             None => {
                 let next = others.len() as u64;
                 let offset = *others.entry(&method.name).or_insert(next);
@@ -359,7 +423,6 @@ pub fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Bytecode;
 
     fn wide(text: &str) -> Vec<u8> {
         text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
@@ -445,6 +508,7 @@ mod tests {
             Stop { address: 0x2, caller: None },
         ];
         let (samples, paths) = read(&trace(), &image, "a.dll", &stops, &modules).unwrap();
+        assert_eq!(allocations(&trace(), &image, "a.dll"), Some(Vec::new()));
         assert_eq!(samples.at, [(0x1004, 1)].into());
         assert_eq!(samples.elsewhere, [("crt.dll".to_owned(), 1), ("no module".to_owned(), 1)].into());
         assert_eq!(paths.stopped_in(), ["crt.dll".to_owned(), "no module".to_owned()].into());
