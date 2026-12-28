@@ -95,6 +95,8 @@ pub enum Act {
         wide: bool,
     },
     Jump(u64),
+    /// A jump out of a protected block of CIL, which empties the stack.
+    Leave(u64),
     Branch {
         to: u64,
         relation: Relation,
@@ -184,7 +186,7 @@ pub fn text(image: &Image, function: &Function, insn: &Insn, labels: &BTreeMap<u
     let Some(op) = op(image, function, insn.address) else { return "?".to_owned() };
     let label = |address: &u64| labels.get(address).cloned().unwrap_or_else(|| "[code]".to_owned());
     let operand = match &op.act {
-        Act::Jump(to) | Act::Branch { to, .. } => Some(label(to)),
+        Act::Jump(to) | Act::Leave(to) | Act::Branch { to, .. } => Some(label(to)),
         Act::Switch(to) => Some(to.iter().map(label).collect::<Vec<_>>().join(", ")),
         _ => op.operand.as_deref().map(str::to_owned),
     };
@@ -273,6 +275,11 @@ fn step(op: &Op, stack: &mut Vec<Value>, conditions: &mut Conditions) -> Option<
         Act::Plain { class, pops, pushes, wide } => {
             facts.class = class;
             let words = binary(op.name, stack, pops).or_else(|| length(op.name, stack));
+            // A conversion is of the same thing.
+            let words = words.or_else(|| {
+                let same = stack.last().filter(|_| class == Class::Convert && pops == 1)?;
+                (!same.text.is_empty()).then(|| same.text.clone())
+            });
             let low = pop(stack, pops)?;
             facts.reads = places(low, height);
             (0..pushes).try_for_each(|_| push(stack, Value::unknown(wide)))?;
@@ -373,6 +380,11 @@ fn step(op: &Op, stack: &mut Vec<Value>, conditions: &mut Conditions) -> Option<
             facts.class = Class::Control;
             flow = Flow::Jump(to);
         }
+        Act::Leave(to) => {
+            facts.class = Class::Control;
+            stack.clear();
+            flow = Flow::Jump(to);
+        }
         Act::Branch { to, relation, pops } => {
             facts.class = Class::Control;
             conditions.insert(op.address, words(op.name, stack, relation, pops));
@@ -388,13 +400,15 @@ fn step(op: &Op, stack: &mut Vec<Value>, conditions: &mut Conditions) -> Option<
         }
         Act::Return { pops } => {
             facts.class = Class::Control;
-            let low = pop(stack, pops)?;
+            // A method of CIL returns what is left on the stack.
+            let low =
+                pop(stack, if op.name == "ret" && pops == 0 { u16::try_from(height).ok()?.min(1) } else { pops })?;
             facts.reads = places(low, height);
             flow = Flow::Return;
         }
         Act::Throw => {
             facts.class = Class::Control;
-            facts.reads = places(top?, height);
+            facts.reads = places(top.unwrap_or(height), height);
             flow = Flow::Stop;
         }
         Act::Duplicate { slots, below } => {

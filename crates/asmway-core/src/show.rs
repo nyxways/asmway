@@ -783,7 +783,8 @@ impl<'a> Printer<'a> {
             .filter(|(_, operands)| !operands.list.is_empty())
             .map(|(word, operands)| format!("{word} {}", operands.text()))
             .collect();
-        (!parts.is_empty()).then(|| format!("memory: {}", parts.join("; ")))
+        // Fields and elements of bytecode have no addresses and no sizes to tell.
+        (!parts.is_empty() && !self.image.arch.is_managed()).then(|| format!("memory: {}", parts.join("; ")))
     }
 
     /// The address of a memory operand, and the displacement apart where registers are added to it.

@@ -4,6 +4,7 @@ mod archive;
 mod class;
 mod codeview_types;
 mod coff_lines;
+mod dotnet;
 mod dwarf;
 mod dwarf_types;
 pub(crate) mod eh_frame;
@@ -85,6 +86,7 @@ pub fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError> {
         Kind::Wasm => wasm::load(file),
         Kind::Class => class::load_class(file).map(|(image, _)| image),
         Kind::Jar => class::load_jar(file).map(|(image, _)| image),
+        Kind::Dotnet => dotnet::load(file, debug).map(|(image, _)| image),
     }
 }
 
@@ -102,6 +104,7 @@ pub fn lines(file: &[u8], debug: Option<&[u8]>, image: &Image) -> Result<Lines, 
         (Kind::Elf, _) => dwarf::lines(file, image),
         (Kind::Class, _) => class::load_class(file).map(|(_, lines)| lines),
         (Kind::Jar, _) => class::load_jar(file).map(|(_, lines)| lines),
+        (Kind::Dotnet, _) => dotnet::load(file, debug).map(|(_, lines)| lines),
     }
 }
 
@@ -120,7 +123,7 @@ pub fn types(file: &[u8], debug: Option<&[u8]>, image: &Image) -> Result<Types, 
         (Kind::Archive, _) => archive::types(file),
         (Kind::Object, _) => object_types(file, image),
         (Kind::Elf, _) => elf_types(file, image),
-        (Kind::Class | Kind::Jar, _) => Ok(Types::default()),
+        (Kind::Class | Kind::Jar | Kind::Dotnet, _) => Ok(Types::default()),
     }
 }
 
@@ -153,6 +156,7 @@ pub fn parts(file: &[u8], debug: Option<&[u8]>, with_types: bool) -> Result<Load
     let managed = match kind(file)? {
         Kind::Class => Some(class::load_class(file)?),
         Kind::Jar => Some(class::load_jar(file)?),
+        Kind::Dotnet => Some(dotnet::load(file, debug)?),
         _ => None,
     };
     // Both come from one reading there.
@@ -190,6 +194,8 @@ enum Kind {
     Wasm,
     Class,
     Jar,
+    /// A PE file with CIL.
+    Dotnet,
 }
 
 /// The machines that are read, as COFF and PE number them and as ELF does.
@@ -215,6 +221,10 @@ fn kind(file: &[u8]) -> Result<Kind, LoadError> {
             .and_then(|at| file.get(usize::try_from(at).ok()?..))
             .filter(|header| header.starts_with(b"PE\0\0"))
             .ok_or(LoadError::Format)?;
+        // It can say any machine, also i386 where it runs on all of them.
+        if dotnet::is_managed(file) {
+            return Ok(Kind::Dotnet);
+        }
         return supported(u16_at(header, 4), COFF_MACHINES, Kind::Pe, "PE header");
     }
     if file.starts_with(b"\x7fELF") {

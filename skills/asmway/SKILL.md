@@ -1,6 +1,6 @@
 ---
 name: asmway
-description: "Analyzes compiled code with the asmway command: the machine code of native builds (exe, dll, ELF, object, rlib, wasm) and the bytecode of Java and Kotlin (class, jar). Compares two builds, follows who calls a function or reads a field, finds unused code, and shows where a native program spends its time. Use when making a program faster, when checking what a source change did to the compiled code, when asking why a loop is slow or not vectorized, when looking for allocations, boxing or wasted memory, and when looking into a jar or mod."
+description: "Analyzes compiled code with the asmway command: the machine code of native builds (exe, dll, ELF, object, rlib, wasm) and the bytecode of Java and Kotlin (class, jar) and of C# and other .NET languages (dll with IL). Compares two builds, follows who calls a function or reads a field, finds unused code, and shows where a native program spends its time. Use when making a program faster, when checking what a source change did to the compiled code, when asking why a loop is slow or not vectorized, when looking for allocations, boxing or wasted memory, and when looking into a jar, a mod or a .NET assembly."
 ---
 
 # asmway
@@ -11,14 +11,15 @@ An object file or rlib keeps the names of its functions without debug informatio
 
 `asmway help <command>` has the options and an example.
 
-## Java and Kotlin
+## Java, Kotlin and C#
 
-A jar or a class is read as it is, no debug information is needed for names; `javac -g` adds those of variables. `find`, `show`, `diff`, `refs`, `calls`, `def`, `why` and `export` work, the other commands do not.
+A jar, a class or a .NET assembly is read as it is, no debug information is needed for names; `javac -g` adds those of variables, and a portable `.pdb` beside a .NET assembly adds them and the lines. Give the `.dll` of a .NET program, not the `.exe` beside it, which only starts it. `find`, `show`, `diff`, `refs`, `calls`, `def`, `why` and `export` work, the other commands do not.
 
 ```sh
 asmway diff old.jar new.jar                  # calls, allocations (`new T`) and boxing that appeared in loops
 asmway refs mod.jar Player.health            # who reads and writes a field
 asmway calls mod.jar Level.tick --down 2
+asmway diff old/Game.dll new/Game.dll        # .NET: build with -c Release both times
 ```
 
 This is the code the compiler made, not what the JIT runs: say nothing of speed from it. For that, measure the running program.

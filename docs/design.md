@@ -1,6 +1,6 @@
 # Design
 
-Status: layers 1 to 4 work. `diff`, `show`, `why` and `export` read x86-64 and AArch64 PE, COFF objects and ELF, archives of objects, WebAssembly modules, and JVM classes and jars.
+Status: layers 1 to 4 work. `diff`, `show`, `why` and `export` read x86-64 and AArch64 PE, COFF objects and ELF, archives of objects, WebAssembly modules, JVM classes and jars, and .NET assemblies.
 
 ## Purpose
 
@@ -17,9 +17,12 @@ Each layer works without the ones after it.
 
 ## Bytecode
 
-The loader of the JVM splits each method into operations (`bytecode.rs`): what it does, what it takes from the stack and leaves there, where it jumps. One walker follows the stack over them, so a second format only needs a loader.
+The loaders of the JVM and of .NET split each method into operations (`bytecode.rs`): what it does, what it takes from the stack and leaves there, where it jumps. One walker follows the stack over them.
 
-- An allocation is a call to `new T`, so `diff`, `calls` and `refs` see it without knowing of it. Boxing is a call already (`Integer.valueOf`).
+A PE file is read as CIL where it holds CIL only, or also code that was compiled ahead of time from it; C++/CLI is read as native code. Lines and the names of locals come from the portable PDB, beside the file or in it. Lambdas, iterators and async methods stay under the names that the compiler gave them.
+
+- An allocation is a call to `new T`, so `diff`, `calls` and `refs` see it without knowing of it. Boxing is a call too: `Integer.valueOf` in Java, `box T` in CIL.
+- `newobj` of CIL calls the constructor where the build has it, and `new T` else. Whether `T` is a struct, which takes no memory of the heap, is not known there.
 - A field of the build is a variable with a made-up address, which is how `refs` finds its readers and writers.
 - What the runtime does with the code is not said: it inlines, leaves out bounds checks and removes allocations. A finding tells of the code that the compiler made, not of speed.
 - Catch and finally blocks are not shown by `show`; their calls and fields are still found by `refs` and `calls`.

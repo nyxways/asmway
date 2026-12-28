@@ -7,6 +7,7 @@ All notable changes to this project are written here. The format follows [Keep a
 ### Added
 
 - JVM bytecode is read, from `.class` and `.jar` files: `find`, `show`, `diff`, `refs`, `calls`, `def`, `why` and `export`.
+- .NET assemblies are read the same way, with the portable PDB beside them or in them.
 
 ## [0.6.1] - 2026-12-28
 

@@ -47,6 +47,11 @@ impl Managed {
         self.methods.insert(address, method);
     }
 
+    /// The address of the method of the build with this name.
+    pub(super) fn defined(&self, name: &str) -> Option<u64> {
+        self.by_name.get(name).copied().filter(|&address| address < OUTSIDE)
+    }
+
     /// The address of a name that code refers to: that of the method in the build, or else one past it.
     pub(super) fn name(&mut self, name: &str) -> u64 {
         if let Some(&address) = self.by_name.get(name) {
