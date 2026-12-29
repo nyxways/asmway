@@ -216,6 +216,10 @@ pub(crate) const COMMANDS: [Command; 17] = [
             ("--save <file>", "keep the times, for show and diff or to compare them with those of another build"),
             ("--counters", "with cache misses and branch mispredictions"),
             ("--allocations", "what Java and .NET programs allocate, by method, type and line, in place of the time"),
+            (
+                "--no-inline",
+                "have the .NET runtime inline nothing, so that each method has its own time; it runs slower",
+            ),
             CORES,
         ],
         more: Some((

@@ -114,10 +114,16 @@ fn pointers(parsed: &PeFile64, file: &[u8], base: u64) -> Result<Option<Vec<u64>
     Ok(Some(places))
 }
 
+/// x86-64, as a PE file of .NET says it for Windows, Linux, Apple and FreeBSD.
+pub(crate) const X86_64_MACHINES: [u16; 4] = [0x8664, 0x8664 ^ 0x7b79, 0x8664 ^ 0x4644, 0x8664 ^ 0xadc4];
+
 /// The memory of a PE file for x86-64 loaded at 0, and its exception directory: start, end and unwind data of each part
 /// of a function.
 pub(crate) fn unwind_data(file: &[u8]) -> Option<(Vec<Segment>, Vec<[u32; 3]>)> {
-    let parsed = PeFile64::parse(file).ok().filter(|parsed| parsed.architecture() == Architecture::X86_64)?;
+    // Code compiled ahead of time for another system than Windows has its x86-64 under another number.
+    let parsed = PeFile64::parse(file)
+        .ok()
+        .filter(|parsed| X86_64_MACHINES.contains(&parsed.nt_headers().file_header.machine.get(LE).0))?;
     let image = Image { segments: segments(&parsed, file, 0).ok()?, ..Image::default() };
     let (rva, size) = parsed.data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION)?.address_range();
     let table = image.read(rva.into(), size as usize)?;

@@ -107,13 +107,20 @@ pub(crate) fn dotnet(
     image: &Image,
     file: &str,
     cores: Option<u64>,
+    no_inline: bool,
     inlined: &mut Inlined,
     explain: impl Fn(&WatchError) -> String,
 ) -> Result<Run, String> {
     let folder = folder()?;
     let recording = folder.join("run.nettrace");
     // Modules, the methods that the JIT makes, their offsets in the IL and what it inlined into them.
-    let program = dotnet_program(command, "Microsoft-Windows-DotNETRuntime:0x21018:5", &recording, cores)?;
+    let mut program = dotnet_program(command, "Microsoft-Windows-DotNETRuntime:0x21018:5", &recording, cores)?;
+    if no_inline {
+        // What was compiled ahead of time has its inlining in it, so the runtime is to compile that too.
+        for (name, value) in [("DOTNET_JitNoInline", "1"), ("DOTNET_ReadyToRun", "0")] {
+            program.env.push((name.into(), value.into()));
+        }
+    }
     let watched = watch(&program, explain);
     let read = watched.and_then(|watched| {
         let (run, unwinder, modules) = (&watched.run, watched.unwinder(), watched.modules());

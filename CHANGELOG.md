@@ -12,6 +12,8 @@ All notable changes to this project are written here. The format follows [Keep a
 - `profile --allocations` shows what a Java or .NET program allocates, by method, type and line.
 - `profile` shows the time of a WebAssembly module that wasmtime runs, and `unused` its results that no caller uses.
 - .NET assemblies are read the same way, with the portable PDB beside them or in them.
+- `profile` shows the loops and lines of .NET code that was compiled ahead of time (ReadyToRun) too, and follows calls through it on Linux.
+- `profile --no-inline` has the .NET runtime inline nothing, so that each method has its own time.
 - The debug files of stripped ELF files, such as `libc.so.6`, are used where the system has them, and `symbols` gets them from debuginfod.
 
 ### Fixed

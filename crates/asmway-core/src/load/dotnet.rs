@@ -10,6 +10,7 @@ use crate::model::{Arch, Class as Work, Image, Lines, Member};
 mod metadata;
 mod opcodes;
 mod pdb;
+mod ready_to_run;
 
 use metadata::{Metadata, Names, Row};
 
@@ -177,7 +178,12 @@ pub(super) fn load(file: &[u8], debug: Option<&[u8]>) -> Result<(Image, Lines), 
         let handlers = body.handlers.iter().map(|&(at, values)| (address + u64::from(at), values)).collect();
         managed.body(*address, Method { ops, handlers });
     }
-    managed.finish(Arch::Cil)
+    let (mut image, lines) = managed.finish(Arch::Cil)?;
+    if let Some(bytecode) = &mut image.bytecode {
+        // One that cannot be read leaves the methods without their parts, as one of a newer runtime.
+        bytecode.precompiled = ready_to_run::read(&pe, header).unwrap_or_default();
+    }
+    Ok((image, lines))
 }
 
 struct Body<'a> {

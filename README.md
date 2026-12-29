@@ -37,7 +37,7 @@ With Rust:
 cargo install --git https://github.com/NyxWays/asmway --locked asmway
 ```
 
-`profile`, `cycles` and `cache` run a program and work on x86-64 Windows and Linux. A Java program is profiled with `asmway profile app.jar -- java -jar app.jar`, with JDK 8 or newer (`--allocations` needs 11), and a .NET program with `asmway profile App.dll -- dotnet App.dll`, with .NET 5 or newer. `--allocations` shows what such a program allocates in place of its time. A WebAssembly module is profiled with `asmway profile app.wasm -- wasmtime run app.wasm`. The other commands work on every system.
+`profile`, `cycles` and `cache` run a program and work on x86-64 Windows and Linux. A Java program is profiled with `asmway profile app.jar -- java -jar app.jar`, with JDK 8 or newer (`--allocations` needs 11), and a .NET program with `asmway profile App.dll -- dotnet App.dll`, with .NET 5 or newer; `--no-inline` there gives the methods that the JIT inlines a time of their own (.NET 9 or newer). `--allocations` shows what such a program allocates in place of its time. A WebAssembly module is profiled with `asmway profile app.wasm -- wasmtime run app.wasm`. The other commands work on every system.
 
 ## First steps
 
@@ -150,7 +150,7 @@ asmway name app.exe --from old/app.exe
 
 What is not found again for sure is listed with the reason.
 
-The names that a file of Windows or a stripped ELF file was built without, for all commands. This is the only command that uses the network. For Windows it asks the servers of `_NT_SYMBOL_PATH`, or Microsoft's without them; for ELF those of `DEBUGINFOD_URLS`, or `debuginfod.elfutils.org`. It prints where it keeps the file:
+The names that a file of Windows or a stripped ELF file was built without, for all commands. This is the only command that uses the network. For Windows it asks the servers of `_NT_SYMBOL_PATH`, or Microsoft's without them; for ELF those of `DEBUGINFOD_URLS`, or `debuginfod.elfutils.org`. It prints where it keeps the file. For the `libjvm.so` of a JDK whose server has none, the debug package of the distribution has it, such as `openjdk-8-dbg`:
 
 ```sh
 asmway symbols C:/Windows/System32/ntdll.dll

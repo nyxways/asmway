@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::model::{Arch, Bytecode, Image};
+use crate::model::{Arch, Bytecode, Image, Precompiled};
 use crate::run::alloc::Allocation;
 use crate::run::calls::Paths;
 use crate::run::profile::Samples;
@@ -203,6 +203,38 @@ impl Trace {
         Some(())
     }
 
+    /// Gives the methods whose code was compiled ahead of time the offsets that the file has of them: the runtime says
+    /// those of the code that it made itself only.
+    fn precompiled(&mut self, bytecode: &Bytecode, file: &str) {
+        let Precompiled { entries, maps } = &bytecode.precompiled;
+        let of_build = |method: &Jitted| {
+            method.il.is_empty() && self.modules.get(&method.module).is_some_and(|name| name.eq_ignore_ascii_case(file))
+        };
+        // Where the file is loaded, which what is loaded as a whole says of each method that the file has by number.
+        let mut bases: BTreeMap<u64, usize> = BTreeMap::new();
+        for method in self.methods.iter().filter(|method| of_build(method)) {
+            let entry = entries.get(&(method.token & 0x00ff_ffff));
+            let base = entry.and_then(|&entry| method.start.checked_sub(u64::from(entry)));
+            // A file is loaded at the start of a page.
+            if let Some(base) = base.filter(|base| base.is_multiple_of(0x1000)) {
+                *bases.entry(base).or_default() += 1;
+            }
+        }
+        let Some((&base, _)) = bases.iter().max_by_key(|&(_, &count)| count) else { return };
+        let found: Vec<(usize, Vec<(u32, u32)>)> = (self.methods.iter().enumerate())
+            .filter(|(_, method)| of_build(method))
+            .filter_map(|(at, method)| {
+                let start = u32::try_from(method.start.checked_sub(base)?).ok()?;
+                Some((at, maps.get(&start)?.clone()))
+            })
+            .collect();
+        for (at, map) in found {
+            if let Some(method) = self.methods.get_mut(at) {
+                method.il = map;
+            }
+        }
+    }
+
     /// The events of a block of events or of metadata.
     fn events(&mut self, block: &[u8], metadata: bool) -> Option<()> {
         let mut reader = Reader::new(block);
@@ -347,6 +379,7 @@ pub fn allocations(trace: &[u8], image: &Image, file: &str) -> Option<Vec<Alloca
     let bytecode = image.bytecode.as_ref().filter(|_| image.arch == Arch::Cil)?;
     let mut trace = Trace::read(trace)?;
     trace.methods.sort_by_key(|method| method.start);
+    trace.precompiled(bytecode, file);
     let allocation = |(kind, bytes, stack): (String, u64, Vec<u64>)| {
         // Each is a place that its caller continues at, after the call.
         let at = stack.iter().find_map(|address| {
@@ -384,11 +417,12 @@ pub fn read(
     let bytecode = image.bytecode.as_ref().filter(|_| image.arch == Arch::Cil)?;
     let mut trace = Trace::read(trace)?;
     trace.methods.sort_by_key(|method| method.start);
+    trace.precompiled(bytecode, file);
     // Each method is a module of its own, after those of the files.
     for (at, method) in trace.methods.iter().enumerate() {
         let table = usize::try_from(method.size).ok().and_then(|size| code(method.start, size));
         let table = table.map(|code| Table::of_prologue(&code));
-        unwinder.add(modules.len() + at, method.start, method.size, table);
+        unwinder.add_method(modules.len() + at, method.start, method.size, table);
     }
     // The build first, then every module outside of it.
     let mut names = vec!["build".to_owned()];
@@ -546,5 +580,21 @@ mod tests {
         assert_eq!(paths.stopped_in(), ["crt.dll".to_owned(), "no module".to_owned()].into());
         assert_eq!(allocations(&trace(), &image, "a.dll"), Some(Vec::new()));
         assert!(read(b"Nettrace", &image, "a.dll", &stops, Unwinder::default(), &[], code).is_none());
+    }
+
+    #[test]
+    fn code_compiled_ahead_of_time_takes_its_offsets_from_the_file() {
+        let mut trace = Trace::default();
+        trace.modules.insert(7, "A.dll".to_owned());
+        let method = |start, token| Jitted { start, size: 0x10, module: 7, token, name: String::new(), il: Vec::new() };
+        // The file is at 0x40000. It has the first by its number, and the second, of a type with a type argument, only
+        // by where it starts.
+        trace.methods = vec![method(0x41000, 0x0600_0001), method(0x41020, 0x0600_0002)];
+        let precompiled = Precompiled {
+            entries: [(1, 0x1000)].into(),
+            maps: [(0x1000, vec![(0, 0)]), (0x1020, vec![(4, 2)])].into(),
+        };
+        trace.precompiled(&Bytecode { precompiled, ..Bytecode::default() }, "a.dll");
+        assert_eq!(trace.methods.iter().map(|method| method.il.clone()).collect::<Vec<_>>(), [[(0, 0)], [(4, 2)]]);
     }
 }

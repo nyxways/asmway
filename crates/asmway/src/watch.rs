@@ -262,6 +262,9 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
     }
     // Two saved profiles are compared by the names of the file, which both have.
     let plain = Image { given: Given::default(), ..image.clone() };
+    if args.has("--no-inline") && image.arch != Arch::Cil {
+        return Err("--no-inline goes with .NET programs".to_owned());
+    }
     let managed = image.arch.is_stack();
     if managed && args.has("--counters") {
         return Err("--counters goes with native programs".to_owned());
@@ -277,7 +280,7 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
             let (hits, paths, run_time) = match image.arch {
                 Arch::Jvm => runtime::java(&args.after, image, cores, explain)?,
                 Arch::Wasm => runtime::wasm(&args.after, image, path, cores, explain)?,
-                _ => runtime::dotnet(&args.after, image, &own, cores, &mut inlined, explain)?,
+                _ => runtime::dotnet(&args.after, image, &own, cores, args.has("--no-inline"), &mut inlined, explain)?,
             };
             samples.add(&hits);
             if args.has("--save") {
@@ -317,7 +320,7 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
         return Ok(with_legend(places::measured(&samples, time) + &text, [&build]).into());
     }
     let mut out = places::text(image, lines, &samples, &times(image, lines, &all), time, FUNCTIONS);
-    out.push_str(&inlined_text(&inlined));
+    out.push_str(&inlined_text(&inlined, args.has("--no-inline")));
     match counted {
         None => {}
         Some((Err(error), _)) => out.push_str(&counters_left_out(&error)),
@@ -343,12 +346,17 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
 }
 
 /// The time of a method that the JIT inlined is in that of the method that has its code, which this says of.
-fn inlined_text(inlined: &Inlined) -> String {
+fn inlined_text(inlined: &Inlined, asked_not_to: bool) -> String {
     const MOST: usize = 8;
     if inlined.is_empty() {
         return String::new();
     }
-    let mut out = "\nThe JIT inlined these, so their time is in that of the method that has them:\n".to_owned();
+    let head = if asked_not_to {
+        "This runtime inlined these although --no-inline asked it not to, as .NET 8 does; .NET 9 and newer do not"
+    } else {
+        "The JIT inlined these, so their time is in that of the method that has them (--no-inline splits it)"
+    };
+    let mut out = format!("\n{head}:\n");
     for (method, methods) in inlined {
         // A String takes all that is written to it.
         let _ = writeln!(out, "  {method}");
@@ -368,7 +376,7 @@ fn allocations(args: &Args, path: &str, build: &Build, runs: usize) -> Result<St
     if !image.arch.is_managed() {
         return Err("--allocations goes with Java and .NET programs, for native ones there is waste".to_owned());
     }
-    if let Some(other) = ["--save", "--callers", "--counters"].iter().find(|option| args.has(option)) {
+    if let Some(other) = ["--save", "--callers", "--counters", "--no-inline"].iter().find(|option| args.has(option)) {
         return Err(format!("{other} goes without --allocations"));
     }
     let cores = args.value("--cores").map(cores).transpose()?;

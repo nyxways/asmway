@@ -143,6 +143,7 @@ impl Managed {
                 tokens: self.tokens,
                 fields: self.members,
                 results: self.results,
+                precompiled: Default::default(),
             }),
             ..Image::default()
         };

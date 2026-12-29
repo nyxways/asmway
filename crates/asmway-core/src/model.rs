@@ -48,6 +48,18 @@ pub struct Bytecode {
     pub fields: BTreeMap<u64, Member>,
     /// The methods that give a value back and whose every caller names them: static or private ones.
     pub results: BTreeMap<u64, Member>,
+    /// What a .NET assembly has of code that was compiled ahead of time.
+    pub precompiled: Precompiled,
+}
+
+/// The code that was compiled into a .NET assembly ahead of time (ReadyToRun), by addresses from the start of the file
+/// as it is loaded. Its runtime does not say which of its instructions came from which.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Precompiled {
+    /// Where the code of a method starts, by its number. Only of methods that have no type arguments.
+    pub entries: BTreeMap<u32, u32>,
+    /// Offsets in the code with the offsets in the IL that they came from, by the former, by where the code starts.
+    pub maps: BTreeMap<u32, Vec<(u32, u32)>>,
 }
 
 /// Who can use a field or a method beside the code of the build.

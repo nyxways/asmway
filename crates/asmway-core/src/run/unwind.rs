@@ -479,6 +479,14 @@ struct Module {
 #[derive(Default)]
 pub struct Unwinder {
     modules: BTreeMap<u64, Module>,
+    /// Methods of a runtime, some of which are inside a module of a file.
+    methods: BTreeMap<u64, Module>,
+}
+
+/// The one of `modules` that has the address, with where it starts.
+fn holding(modules: &BTreeMap<u64, Module>, address: u64) -> Option<(u64, &Module)> {
+    let (&base, module) = modules.range(..=address).next_back()?;
+    (address - base < module.size).then_some((base, module))
 }
 
 impl Unwinder {
@@ -486,6 +494,12 @@ impl Unwinder {
     /// through it.
     pub fn add(&mut self, number: usize, base: u64, size: u64, table: Option<Table>) {
         self.modules.insert(base, Module { number, size, table });
+    }
+
+    /// A method that a runtime says the place of, which places in it are counted in. Where it is inside a module that
+    /// has a table, as code compiled ahead of time is, that table says how to leave it rather than its own.
+    pub fn add_method(&mut self, number: usize, start: u64, size: u64, table: Option<Table>) {
+        self.methods.insert(start, Module { number, size, table });
     }
 
     #[must_use]
@@ -500,19 +514,21 @@ impl Unwinder {
         let mut path = Path::default();
         loop {
             let innermost = path.places.is_empty();
-            let found = self.modules.range(..=state.address).next_back();
-            let Some((base, module)) = found.filter(|(base, module)| state.address - *base < module.size) else {
+            let file = holding(&self.modules, state.address);
+            let Some((base, module)) = holding(&self.methods, state.address).or(file) else {
                 path.beyond = (!innermost).then_some(state.address);
                 break;
             };
             let offset = state.address - base;
+            let from_file = file.and_then(|(base, file)| Some((file.table.as_ref()?, state.address - base)));
+            let leaving = from_file.or_else(|| Some((module.table.as_ref()?, offset)));
             let mut place = if innermost { offset } else { offset.saturating_sub(1) };
             if let Some(Table(Kind::Interpreter(below))) = module.table {
                 place = state.read(state.register(RBP).wrapping_sub(below)).unwrap_or_default();
             }
             path.places.push(At { module: module.number, offset: place });
             let before = state.register(RSP);
-            let stepped = module.table.as_ref().and_then(|table| table.step(&mut state, offset, innermost));
+            let stepped = leaving.and_then(|(table, offset)| table.step(&mut state, offset, innermost));
             // Every call puts something on the stack.
             if stepped.is_none() || state.register(RSP) <= before {
                 break;
