@@ -6,7 +6,8 @@
 //! - `D address size name`: other code that the JVM made,
 //! - `M method class name descriptor`: the names of a method, before the first line that has its number,
 //! - `A bytes class method:bci ...`: a sampled allocation, with the calls, the innermost first,
-//! - `I address size method`: where the bytecode of a method is in memory, which a frame of the interpreter points into.
+//! - `I address size method`: where the bytecode of a method is in memory, which a frame of the interpreter points into,
+//! - `V major`: the version of the JVM, which is 1 before Java 9.
 //!
 //! WHY: compiled by `asmway-watch` from this one file and put into the program, so it uses the standard library only.
 //! The tables of functions are those of `jvmti.h`, by their numbers there.
@@ -32,6 +33,7 @@ const VERSION_OF_CODE: i32 = 0x3001_0200;
 
 const SET_EVENT_NOTIFICATION_MODE: usize = 2;
 const DEALLOCATE: usize = 47;
+const GET_VERSION_NUMBER: usize = 88;
 const GET_CLASS_SIGNATURE: usize = 48;
 const GET_CLASS_METHODS: usize = 52;
 const GET_METHOD_NAME: usize = 64;
@@ -455,6 +457,11 @@ pub unsafe extern "system" fn Agent_OnLoad(vm: Env, options: *const c_char, _res
         // Only now: without the file asmway knows that this JVM cannot do what was asked.
         let Ok(file) = File::create(path) else { return 1 };
         let _ = OUTPUT.set(Mutex::new(Output { file, named: HashSet::new() }));
+        let number: unsafe extern "system" fn(Env, *mut i32) -> i32 = function(env, GET_VERSION_NUMBER);
+        let mut version = 0;
+        number(env, &mut version);
+        // Before Java 9 it is that of JVMTI, whose major part is 1.
+        output(|output| output.write(&format!("V\t{}\n", (version >> 16) & 0xfff)));
         let mut callbacks = [std::ptr::null::<c_void>(); EVENTS];
         for (event, callback) in [
             (VM_INIT, started as *const c_void),

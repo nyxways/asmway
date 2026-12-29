@@ -53,7 +53,7 @@ pub struct Table(Kind);
 enum Kind {
     Pe(Exceptions),
     Elf(Frames),
-    Interpreter,
+    Interpreter(u64),
 }
 
 /// That of a PE file.
@@ -145,11 +145,11 @@ impl Table {
     }
 
     /// The interpreter of HotSpot, whose frames hang on `rbp`: the caller's `rbp` and the return address above it, and
-    /// below it the stack pointer of the caller and, 8 words down, where in the bytecode it was. A place in it has that
-    /// address as its offset.
+    /// below it the stack pointer of the caller and, `below` bytes down, where in the bytecode it was: 64 since Java 9
+    /// and 56 before. A place in it has that address as its offset.
     #[must_use]
-    pub fn interpreter() -> Self {
-        Self(Kind::Interpreter)
+    pub fn interpreter(below: u64) -> Self {
+        Self(Kind::Interpreter(below))
     }
 
     /// `None` when it is no PE or ELF file for x86-64 with unwind data.
@@ -163,7 +163,7 @@ impl Table {
         match &self.0 {
             Kind::Pe(table) => table.step(state, u32::try_from(offset).ok()?, innermost),
             Kind::Elf(table) => table.step(state, offset),
-            Kind::Interpreter => {
+            Kind::Interpreter(_) => {
                 let rbp = state.register(RBP);
                 let (saved, back) = (state.read(rbp)?, state.read(rbp.wrapping_add(8))?);
                 let caller = state.read(rbp.wrapping_sub(8))?;
@@ -507,8 +507,8 @@ impl Unwinder {
             };
             let offset = state.address - base;
             let mut place = if innermost { offset } else { offset.saturating_sub(1) };
-            if matches!(module.table, Some(Table(Kind::Interpreter))) {
-                place = state.read(state.register(RBP).wrapping_sub(64)).unwrap_or_default();
+            if let Some(Table(Kind::Interpreter(below))) = module.table {
+                place = state.read(state.register(RBP).wrapping_sub(below)).unwrap_or_default();
             }
             path.places.push(At { module: module.number, offset: place });
             let before = state.register(RSP);
@@ -564,7 +564,7 @@ mod tests {
         let code = [0x48, 0x83, 0xec, 0x18, 0x48, 0x89, 0x6c, 0x24, 0x10, 0x90];
         let mut unwinder = Unwinder::default();
         unwinder.add(0, BASE, 0x1000, Some(Table::of_prologue(&code)));
-        unwinder.add(1, BASE + 0x1000, 0x1000, Some(Table::interpreter()));
+        unwinder.add(1, BASE + 0x1000, 0x1000, Some(Table::interpreter(64)));
         // The frame, with the saved `rbp` in it, the return address, and what the interpreter keeps around its `rbp`.
         let words = [0, 0, STACK + 0x68, BASE + 0x1004, 0, 7, 0, 0, 0, 0, 0, 0, STACK + 0x78, 0, 1];
         let stack: Vec<u8> = words.iter().flat_map(|word: &u64| word.to_le_bytes()).collect();

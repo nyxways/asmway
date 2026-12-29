@@ -38,6 +38,8 @@ struct Report<'a> {
     /// Size and number of each method by where its bytecode is.
     bytecode: BTreeMap<u64, (u64, u64)>,
     allocations: Vec<(u64, &'a str, Vec<Frame>)>,
+    /// Of a JVM before Java 9, whose interpreter has one word less in its frames.
+    old: bool,
 }
 
 fn frames<'a>(parts: impl Iterator<Item = &'a str>) -> Vec<Frame> {
@@ -84,6 +86,7 @@ impl<'a> Report<'a> {
                     let (Some(at), Some(size), Some(method)) = (number(), number(), number()) else { continue };
                     report.bytecode.insert(at, (size, method));
                 }
+                Some("V") => report.old = number().is_some_and(|major| major < 9),
                 Some("A") => {
                     let Some(bytes) = number() else { continue };
                     let Some(class) = parts.next() else { continue };
@@ -174,7 +177,7 @@ pub fn read(
     // Each block is a module of its own, after those of the files.
     for (at, block) in report.blocks.iter().enumerate() {
         let table = if block.name == Some(INTERPRETER) {
-            Some(Table::interpreter())
+            Some(Table::interpreter(if report.old { 56 } else { 64 }))
         } else {
             let code = usize::try_from(block.size).ok().and_then(|size| code(block.start, size));
             code.map(|code| Table::after_entry(&code))
@@ -300,6 +303,8 @@ mod tests {
         let stops = [Stop { address: 4100, registers, stack }];
         let (samples, _) = read(report, &image(), &stops, Unwinder::default(), &[], |_, _| None).unwrap();
         assert_eq!(samples.at, [(0x1007, 1)].into());
+        assert!(!Report::read(report).old);
+        assert!(Report::read("V\t1\n").old && !Report::read("V\t21\n").old);
     }
 
     #[test]
