@@ -150,7 +150,7 @@ asmway name app.exe --from old/app.exe
 
 What is not found again for sure is listed with the reason.
 
-The names that a file of Windows or a stripped ELF file was built without, for all commands. This is the only command that uses the network. For Windows it asks the servers of `_NT_SYMBOL_PATH`, or Microsoft's without them; for ELF those of `DEBUGINFOD_URLS`, or `debuginfod.elfutils.org`. It prints where it keeps the file. For the `libjvm.so` of a JDK whose server has none, the debug package of the distribution has it, such as `openjdk-8-dbg`:
+The names that a file of Windows or a stripped ELF file was built without, for all commands. This is the only command that uses the network. For Windows it asks the servers of `_NT_SYMBOL_PATH`, or Microsoft's without them; for ELF those of `DEBUGINFOD_URLS`, or `debuginfod.elfutils.org`. It prints where it keeps the file. For a file of .NET it asks Microsoft too. What no server has of a file of Ubuntu, such as `libcoreclr.so` of the .NET of the distribution, it takes from the debug package of the distribution: it downloads that package from launchpad.net and unpacks the debug files into its own folder, without installing it or needing root. For the `libjvm.so` of a JDK whose server has none, the debug package of the distribution has it, such as `openjdk-8-dbg`, which has to be installed. `profile` names the files to ask about when it shows addresses:
 
 ```sh
 asmway symbols C:/Windows/System32/ntdll.dll

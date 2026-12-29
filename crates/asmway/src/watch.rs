@@ -11,10 +11,11 @@ use std::thread;
 use std::time::Duration;
 
 use asmway_core::given::{Given, build_id};
+use asmway_core::load::debug_id;
 use asmway_core::model::{Arch, Image};
 use asmway_core::run::alloc as heap_samples;
 use asmway_core::run::cache::{Caches, Level};
-use asmway_core::run::calls::{Paths, stacks, times};
+use asmway_core::run::calls::{Paths, Times, stacks, times};
 use asmway_core::run::counters::{Counted, Event};
 use asmway_core::run::eventpipe::Inlined;
 use asmway_core::run::heap::{Allocator, Heap};
@@ -32,8 +33,8 @@ use asmway_watch::{CacheLevel, Go, Module, Program, Seen, Step, Stopped, WatchEr
 
 use crate::Answer;
 use crate::args::Args;
-use crate::files::{Build, function, functions_of, open, unread, which, with_legend};
-use crate::runtime;
+use crate::files::{Build, function, functions_of, open, quoted, unread, which, with_legend};
+use crate::{runtime, symbols};
 
 const INTERVAL: Duration = Duration::from_millis(1);
 const FUNCTIONS: usize = 20;
@@ -182,16 +183,40 @@ fn unwound<T>(
 }
 
 /// Names the functions of the other modules that the program was stopped in. `read` has the files of earlier runs.
-pub(crate) fn name_functions(paths: &mut Paths, modules: &[Module], read: &mut BTreeMap<String, Option<Image>>) {
+pub(crate) fn name_functions(paths: &mut Paths, modules: &[Module], read: &mut ReadModules) {
     for name in paths.stopped_in() {
-        let image = read.entry(name.clone()).or_insert_with(|| {
+        let found = read.entry(name.clone()).or_insert_with(|| {
             let module = modules.iter().find(|module| file_name(&module.path) == name)?;
-            functions_of(&module.path)
+            Some((module.path.clone(), functions_of(&module.path)?))
         });
-        if let Some(image) = image {
+        if let Some((_, image)) = found {
             paths.name_functions(&name, image);
         }
     }
+}
+
+/// The files of the other modules that were read, by their names.
+pub(crate) type ReadModules = BTreeMap<String, Option<(PathBuf, Image)>>;
+
+/// The commands that may name the functions that the report shows by address, for the modules that `symbols` can
+/// ask about: those with a build id on Linux, and those of Windows and .NET.
+fn names_to_get(times: &Times, read: &ReadModules) -> String {
+    let mut commands = String::new();
+    for (name, entered) in &times.entered {
+        let shown = |(function, &count): (&String, &u64)| function.starts_with("0x") && count * 100 >= times.samples;
+        let Some(Some((path, _))) = read.get(name) else { continue };
+        let askable = !cfg!(windows) || symbols::is_of_windows(path) || symbols::is_of_dotnet(path);
+        // With a debug file here, asking again gives the same names.
+        let missing =
+            || fs::read(path).is_ok_and(|file| debug_id(&file).is_some() && symbols::candidates(&file).is_empty());
+        if entered.iter().any(shown) && askable && missing() {
+            let _ = writeln!(commands, "  asmway symbols {}", quoted(&path.to_string_lossy()));
+        }
+    }
+    if commands.is_empty() {
+        return commands;
+    }
+    format!("\nSome functions are shown by address. This may get their names, once for each file:\n{commands}")
 }
 
 fn runs(args: &Args, without: usize) -> Result<usize, String> {
@@ -272,15 +297,14 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
     let program = if managed { None } else { Some(program(path, args)?) };
     let own = own_name(path);
     let (mut samples, mut each, mut time, mut counted) = (Samples::default(), Vec::new(), Duration::ZERO, None);
-    let (mut all, mut read) = (Paths::default(), BTreeMap::new());
-    let mut inlined = Inlined::new();
+    let (mut all, mut kept) = (Paths::default(), runtime::Kept::default());
     for _ in 0..runs {
         let Some(program) = &program else {
             let cores = args.value("--cores").map(cores).transpose()?;
             let (hits, paths, run_time) = match image.arch {
                 Arch::Jvm => runtime::java(&args.after, image, cores, explain)?,
                 Arch::Wasm => runtime::wasm(&args.after, image, path, cores, explain)?,
-                _ => runtime::dotnet(&args.after, image, &own, cores, args.has("--no-inline"), &mut inlined, explain)?,
+                _ => runtime::dotnet(&args.after, image, &own, cores, args.has("--no-inline"), &mut kept, explain)?,
             };
             samples.add(&hits);
             if args.has("--save") {
@@ -301,7 +325,7 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
             let (watched, paths) = with_paths(&own, image.base, watch);
             (watched.map_err(|e| explain(&e))?, paths)
         };
-        name_functions(&mut paths, &run.modules, &mut read);
+        name_functions(&mut paths, &run.modules, &mut kept.modules);
         let hits = placed(&run.hits, &run.modules, &own, image.base);
         samples.add(&hits);
         if args.has("--save") {
@@ -319,8 +343,10 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
         let text = stacks.callers(name, micros).ok_or_else(|| nothing_named(&stacks, name))?;
         return Ok(with_legend(places::measured(&samples, time) + &text, [&build]).into());
     }
-    let mut out = places::text(image, lines, &samples, &times(image, lines, &all), time, FUNCTIONS);
-    out.push_str(&inlined_text(&inlined, args.has("--no-inline")));
+    let found = times(image, lines, &all);
+    let mut out = places::text(image, lines, &samples, &found, time, FUNCTIONS);
+    out.push_str(&inlined_text(&kept.inlined, args.has("--no-inline")));
+    out.push_str(&names_to_get(&found, &kept.modules));
     match counted {
         None => {}
         Some((Err(error), _)) => out.push_str(&counters_left_out(&error)),

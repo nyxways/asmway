@@ -17,7 +17,7 @@ use asmway_core::run::unwind::{Table, Unwinder};
 use asmway_core::run::{jvm, wasmtime};
 use asmway_watch::{Module, Program, Sampled, Seen, WatchError};
 
-use crate::watch::name_functions;
+use crate::watch::{ReadModules, name_functions};
 
 /// Seldom, so that the run is not disturbed: only its processor time is wanted of the watcher.
 const SELDOM: Duration = Duration::from_secs(1);
@@ -101,6 +101,14 @@ pub(crate) fn dotnet_allocations(
     read
 }
 
+/// What is kept from one run of a program to the next, for the report.
+#[derive(Default)]
+pub(crate) struct Kept {
+    /// What the JIT of .NET inlined.
+    pub inlined: Inlined,
+    pub modules: ReadModules,
+}
+
 /// One run of `command`, which starts a .NET program that has the assembly `file`.
 pub(crate) fn dotnet(
     command: &[String],
@@ -108,7 +116,7 @@ pub(crate) fn dotnet(
     file: &str,
     cores: Option<u64>,
     no_inline: bool,
-    inlined: &mut Inlined,
+    kept: &mut Kept,
     explain: impl Fn(&WatchError) -> String,
 ) -> Result<Run, String> {
     let folder = folder()?;
@@ -129,9 +137,9 @@ pub(crate) fn dotnet(
         let (samples, mut paths, found) =
             eventpipe::read(&trace, image, file, &watched.stops, unwinder, &modules, copied)
                 .ok_or_else(|| "could not read what the runtime recorded".to_owned())?;
-        name_functions(&mut paths, &run.modules, &mut BTreeMap::new());
+        name_functions(&mut paths, &run.modules, &mut kept.modules);
         for (method, methods) in found {
-            inlined.entry(method).or_default().extend(methods);
+            kept.inlined.entry(method).or_default().extend(methods);
         }
         Ok((samples, paths, run.time))
     });

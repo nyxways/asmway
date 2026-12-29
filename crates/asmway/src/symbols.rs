@@ -1,9 +1,10 @@
 //! The debug information that is not beside its program, from symbol servers: PDB files, such as Microsoft's for the files of
-//! Windows, and the files of debuginfod for stripped ELF files, such as the libraries of a Linux system.
+//! Windows, and the files of debuginfod for stripped ELF files, such as the libraries of a Linux system. For what
+//! debuginfod does not have of Ubuntu, the package with the debug files of the distribution.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::{env, fs, process};
 
 use asmway_core::load::{DebugId, debug_id, load};
@@ -14,6 +15,9 @@ use crate::files::unread;
 const MICROSOFT: &str = "https://msdl.microsoft.com/download/symbols";
 /// Asks the servers of the distributions.
 const ELFUTILS: &str = "https://debuginfod.elfutils.org";
+/// Has each file of a package of Ubuntu under its name, also over HTTPS, which the server of the debug packages has
+/// not.
+const LAUNCHPAD: &str = "https://launchpad.net/ubuntu/+archive/primary/+files";
 
 /// Where debuggers look for symbols.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -84,14 +88,23 @@ impl Places {
             }
         };
         let installed = id.of_elf.then(|| installed(&id.key)).flatten();
-        installed.into_iter().chain(self.folders.iter().flat_map(of_folder)).filter(|path| path.is_file()).collect()
+        // Those that came with a package, which has more than what was asked for.
+        let packaged = self.folders.iter().filter_map(|folder| by_build(&folder.join(".build-id"), &id.key));
+        let packaged = packaged.filter(|_| id.of_elf);
+        let found = installed.into_iter().chain(self.folders.iter().flat_map(of_folder)).chain(packaged);
+        found.filter(|path| path.is_file()).collect()
     }
 }
 
 /// Where the packages of a distribution put the debug file of a build.
 fn installed(key: &str) -> Option<PathBuf> {
+    by_build(Path::new("/usr/lib/debug/.build-id"), key)
+}
+
+/// The place of the debug file of a build under a folder that has them by build id.
+fn by_build(folder: &Path, key: &str) -> Option<PathBuf> {
     let (first, rest) = key.split_at_checked(2)?;
-    Some(Path::new("/usr/lib/debug/.build-id").join(first).join(format!("{rest}.debug")))
+    Some(folder.join(first).join(format!("{rest}.debug")))
 }
 
 fn folder_in(variable: &str) -> Option<PathBuf> {
@@ -119,18 +132,36 @@ pub(crate) fn is_of_windows(path: &Path) -> bool {
     folder_in("SystemRoot").is_some_and(|windows| small(path).starts_with(small(&windows)))
 }
 
+/// Whether the file is of an installation of .NET, which Microsoft may have the debug file of.
+pub(crate) fn is_of_dotnet(path: &Path) -> bool {
+    path.components().any(|part| {
+        let part = part.as_os_str().to_string_lossy().to_ascii_lowercase();
+        part == "dotnet" || part.starts_with("microsoft.netcore.app")
+    })
+}
+
 /// Gets the debug information of a program from a symbol server, unless it is here.
 pub(crate) fn symbols(args: &Args) -> Result<String, String> {
     let [path] = args.plain.as_slice() else { return Err(args.needs("a file")) };
     let file = fs::read(path).map_err(|e| unread(Path::new(path), &e))?;
     let id = debug_id(&file).ok_or_else(|| format!("{path}: names no PDB and has no build id"))?;
-    let places = Places::of(&id);
+    let mut places = Places::of(&id);
+    if id.of_elf && is_of_dotnet(&fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path))) {
+        places.servers.push(MICROSOFT.to_owned());
+    }
     let fits = |path: &PathBuf| fs::read(path).is_ok_and(|debug| load(&file, Some(&debug)).is_ok());
     let found = match places.files(&id).into_iter().find(fits) {
         Some(found) => found,
         None => {
             let folder = own_folder().ok_or("there is no folder to keep it in: set HOME")?;
-            get(&file, &id, &places.servers, &folder)?
+            get(&file, &id, &places.servers, &folder).or_else(|error| {
+                match from_package(Path::new(path), &id, &folder) {
+                    Some(Ok(found)) if fits(&found) => Ok(found),
+                    Some(Ok(_)) => Err(format!("{error}\nnor does its debug package")),
+                    Some(Err(more)) => Err(format!("{error}\n{more}")),
+                    None => Err(error),
+                }
+            })?
         }
     };
     Ok(format!("{}\n", found.display()))
@@ -163,17 +194,106 @@ fn get(file: &[u8], id: &DebugId, servers: &[String], folder: &Path) -> Result<P
     Err(errors.join("\n"))
 }
 
-/// With `curl`, which Windows has, so that asmway itself has no code that speaks to a network.
+/// The name of the file of the debug package of a package of Ubuntu. `found` is what `dpkg-query` says of it: its
+/// version and architecture, each on a line.
+fn debug_package(package: &str, found: &str) -> Option<String> {
+    let mut lines = found.lines();
+    let (version, arch) = (lines.next()?, lines.next()?);
+    // A number before `:` is not in the names of files.
+    let version = version.split_once(':').map_or(version, |(_, rest)| rest);
+    Some(format!("{package}-dbgsym_{version}_{arch}.ddeb"))
+}
+
+/// What a command printed, when it succeeded.
+fn printed(command: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(command).args(args).output().ok().filter(|output| output.status.success())?;
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The debug file from the debug package of the Ubuntu package that `path` is of, which is downloaded and unpacked
+/// into `folder` without installing it. `None` where there is no such package.
+fn from_package(path: &Path, id: &DebugId, folder: &Path) -> Option<Result<PathBuf, String>> {
+    let release = fs::read_to_string("/etc/os-release").ok()?;
+    if !id.of_elf || !release.lines().any(|line| line == "ID=ubuntu") {
+        return None;
+    }
+    let real = fs::canonicalize(path).ok()?;
+    let owner = printed("dpkg-query", &["--search", real.to_str()?])?;
+    // `name:arch: /the/file`, where the architecture can be left out.
+    let (owner, _) = owner.lines().next()?.split_once(": ")?;
+    let found = printed("dpkg-query", &["--show", "--showformat=${Version}\\n${Architecture}", owner])?;
+    let name = debug_package(owner.split(':').next()?, &found)?;
+    Some(unpack(&name, folder).and_then(|()| {
+        by_build(&folder.join(".build-id"), &id.key)
+            .filter(|found| found.is_file())
+            .ok_or_else(|| format!("{name}: has no debug file of this build"))
+    }))
+}
+
+/// Downloads a debug package and keeps the debug files that it has, by their build ids.
+fn unpack(name: &str, folder: &Path) -> Result<(), String> {
+    let work = folder.join(format!("package.{}", process::id()));
+    let tree = work.join("tree");
+    fs::create_dir_all(&tree).map_err(|e| unread(&tree, &e))?;
+    let done = (|| {
+        eprintln!("getting {name} from launchpad.net");
+        let package = work.join(name);
+        download(LAUNCHPAD, &format!("{LAUNCHPAD}/{name}"), name, &package)?;
+        let failed = |e: std::io::Error| format!("{name}: could not unpack it: {e}");
+        let mut files = Command::new("dpkg-deb")
+            .arg("--fsys-tarfile")
+            .arg(&package)
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(failed)?;
+        let input = files.stdout.take().map_or_else(Stdio::null, Stdio::from);
+        // `tar` leaves out names that would lead out of the folder.
+        let unpacked = Command::new("tar").arg("-x").arg("-C").arg(&tree).stdin(input).status().map_err(failed)?;
+        if !files.wait().map_err(failed)?.success() || !unpacked.success() {
+            return Err(format!("{name}: could not unpack it"));
+        }
+        keep(&tree.join("usr/lib/debug/.build-id"), &folder.join(".build-id")).map_err(failed)
+    })();
+    // What is left behind is in our own folder.
+    let _ = fs::remove_dir_all(&work);
+    done
+}
+
+/// Moves the debug files of one folder by build id into another.
+fn keep(from: &Path, to: &Path) -> std::io::Result<()> {
+    for first in fs::read_dir(from)? {
+        let first = first?;
+        let into = to.join(first.file_name());
+        fs::create_dir_all(&into)?;
+        for file in fs::read_dir(first.path())? {
+            let file = file?;
+            if file.file_type()?.is_file() {
+                fs::rename(file.path(), into.join(file.file_name()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn fetch(server: &str, id: &DebugId, to: &Path) -> Result<(), String> {
     let DebugId { name, key, .. } = id;
+    let address = match (id.of_elf, server == MICROSOFT) {
+        // Microsoft has those of .NET as its debuggers name them.
+        (true, true) => format!("{server}/_.debug/elf-buildid-sym-{key}/_.debug"),
+        (true, false) => format!("{server}/buildid/{key}/{name}"),
+        (false, _) => format!("{server}/{name}/{key}/{name}"),
+    };
+    download(server, &address, &format!("{name} of this build"), to)
+}
+
+/// With `curl`, which Windows has, so that asmway itself has no code that speaks to a network.
+fn download(server: &str, address: &str, what: &str, to: &Path) -> Result<(), String> {
     let of_windows = folder_in("SystemRoot").map(|windows| windows.join("System32").join("curl.exe"));
     let curl = of_windows.filter(|curl| curl.is_file()).unwrap_or_else(|| PathBuf::from("curl"));
     // A server that is asked safely may not send the request on to one that is not.
     let protocols = if server.to_ascii_lowercase().starts_with("https:") { "=https" } else { "=http,https" };
     let mut command = Command::new(curl);
     command.args(["--fail", "--location", "--silent", "--show-error", "--connect-timeout", "30", "--proto", protocols]);
-    let address =
-        if id.of_elf { format!("{server}/buildid/{key}/{name}") } else { format!("{server}/{name}/{key}/{name}") };
     command.arg("--output").arg(to).arg(address);
     let output = command.output().map_err(|e| match e.kind() {
         ErrorKind::NotFound => "this needs curl, which is not installed".to_owned(),
@@ -182,7 +302,7 @@ fn fetch(server: &str, id: &DebugId, to: &Path) -> Result<(), String> {
     match output.status.code() {
         Some(0) => Ok(()),
         // The server answered with an error.
-        Some(22) => Err(format!("{server}: does not have {name} of this build")),
+        Some(22) => Err(format!("{server}: does not have {what}")),
         _ => Err(format!("{server}: {}", String::from_utf8_lossy(&output.stderr).trim())),
     }
 }
@@ -205,6 +325,20 @@ mod tests {
         );
         assert_eq!(Places::of_text("symsrv*symsrv.dll*\\\\server\\share"), places(&["\\\\server\\share"], &[]));
         assert_eq!(Places::of_text(""), Places::default());
+    }
+
+    #[test]
+    fn the_names_of_debug_packages() {
+        let name = debug_package("dotnet-runtime-8.0", "8.0.34-0ubuntu1~24.04.1\namd64");
+        assert_eq!(name.as_deref(), Some("dotnet-runtime-8.0-dbgsym_8.0.34-0ubuntu1~24.04.1_amd64.ddeb"));
+        let name = debug_package("tar", "1:1.35-3\namd64");
+        assert_eq!(name.as_deref(), Some("tar-dbgsym_1.35-3_amd64.ddeb"));
+        assert_eq!(debug_package("tar", "1.35"), None);
+        assert!(is_of_dotnet(Path::new("/usr/lib/dotnet/shared/Microsoft.NETCore.App/8.0.34/libclrjit.so")));
+        assert!(is_of_dotnet(Path::new(
+            "/home/u/.nuget/packages/microsoft.netcore.app.runtime.linux-x64/libcoreclr.so"
+        )));
+        assert!(!is_of_dotnet(Path::new("/usr/lib/x86_64-linux-gnu/libc.so.6")));
     }
 
     #[test]

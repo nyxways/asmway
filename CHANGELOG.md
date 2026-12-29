@@ -15,6 +15,8 @@ All notable changes to this project are written here. The format follows [Keep a
 - `profile` shows the loops and lines of .NET code that was compiled ahead of time (ReadyToRun) too, and follows calls through it on Linux.
 - `profile --no-inline` has the .NET runtime inline nothing, so that each method has its own time.
 - The debug files of stripped ELF files, such as `libc.so.6`, are used where the system has them, and `symbols` gets them from debuginfod.
+- `symbols` also gets the debug files of .NET from Microsoft, and on Ubuntu those that only a debug package has, as of `libcoreclr.so` of the .NET of the distribution, without installing the package.
+- `profile` writes the `symbols` commands for the files whose functions it could show by address only.
 
 ### Fixed
 
