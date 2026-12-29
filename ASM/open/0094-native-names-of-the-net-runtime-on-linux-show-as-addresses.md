@@ -3,8 +3,6 @@ title: Native names of the .NET runtime on Linux show as addresses
 priority: 3
 kind: debt
 area: run
-owner: Ore U
-branch: master
 ---
 
 ## Why
