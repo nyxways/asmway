@@ -4,6 +4,8 @@ All notable changes to this project are written here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-29
+
 ### Added
 
 - JVM bytecode is read, from `.class` and `.jar` files: `find`, `show`, `diff`, `refs`, `calls`, `def`, `why`, `export` and `unused`.
