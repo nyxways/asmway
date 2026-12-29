@@ -51,7 +51,7 @@ pub struct Table(Kind);
 
 #[derive(Debug, Clone)]
 enum Kind {
-    Pe(Exceptions),
+    Pe(Box<Exceptions>),
     Elf(Frames),
     Interpreter(u64),
 }
@@ -135,13 +135,13 @@ impl Table {
     /// its bytes: what its first instructions do to the stack. The function is taken to start at offset 0.
     #[must_use]
     pub fn of_prologue(code: &[u8]) -> Self {
-        Self(Kind::Pe(Exceptions::of_prologue(code, false)))
+        Self(Kind::Pe(Box::new(Exceptions::of_prologue(code, false))))
     }
 
     /// As `of_prologue`, where a check of what it was called with stands before the frame is set up.
     #[must_use]
     pub fn after_entry(code: &[u8]) -> Self {
-        Self(Kind::Pe(Exceptions::of_prologue(code, true)))
+        Self(Kind::Pe(Box::new(Exceptions::of_prologue(code, true))))
     }
 
     /// The interpreter of HotSpot, whose frames hang on `rbp`: the caller's `rbp` and the return address above it, and
@@ -155,7 +155,7 @@ impl Table {
     /// `None` when it is no PE or ELF file for x86-64 with unwind data.
     #[must_use]
     pub fn read(file: &[u8]) -> Option<Self> {
-        Exceptions::read(file).map(Kind::Pe).or_else(|| Frames::read(file).map(Kind::Elf)).map(Self)
+        Exceptions::read(file).map(Box::new).map(Kind::Pe).or_else(|| Frames::read(file).map(Kind::Elf)).map(Self)
     }
 
     /// Goes from a function to its caller. `innermost`: the thread was stopped in it, so it can be anywhere in it.
@@ -592,7 +592,7 @@ mod tests {
 
     fn path(offset: u64, rbp: u64, stack: &[u64]) -> (Vec<u64>, bool) {
         let mut unwinder = Unwinder::default();
-        unwinder.add(3, BASE, 0x2000, Some(Table(Kind::Pe(table()))));
+        unwinder.add(3, BASE, 0x2000, Some(Table(Kind::Pe(Box::new(table())))));
         let bytes: Vec<u8> = stack.iter().flat_map(|word| word.to_le_bytes()).collect();
         let mut registers = [0; 16];
         (registers[RSP], registers[5]) = (STACK, rbp);
@@ -646,7 +646,7 @@ mod tests {
             // An operation that does not exist.
             table.image.segments[0].bytes[0x104..0x106].copy_from_slice(&[5, 0x3f]);
             let mut unwinder = Unwinder::default();
-            unwinder.add(0, BASE, 0x2000, Some(Table(Kind::Pe(table))));
+            unwinder.add(0, BASE, 0x2000, Some(Table(Kind::Pe(Box::new(table)))));
             let thread = Thread { address: BASE + 0x1005, registers: [STACK; 16], stack: &[0; 64] };
             assert!(!unwinder.path(&thread).whole);
         }
