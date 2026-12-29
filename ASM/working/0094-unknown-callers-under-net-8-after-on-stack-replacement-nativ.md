@@ -3,6 +3,8 @@ title: Unknown callers under .NET 8 after on-stack replacement; native names of 
 priority: 3
 kind: debt
 area: run
+owner: Ore U
+branch: master
 ---
 
 ## Why
