@@ -216,7 +216,9 @@ fn names_to_get(times: &Times, read: &ReadModules) -> String {
     if commands.is_empty() {
         return commands;
     }
-    format!("\nSome functions are shown by address. This may get their names, once for each file:\n{commands}")
+    format!(
+        "\nSome functions are shown by address. To download their names from the internet, run once for each file:\n{commands}"
+    )
 }
 
 fn runs(args: &Args, without: usize) -> Result<usize, String> {
