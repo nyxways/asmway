@@ -58,19 +58,33 @@ pub(super) fn modules(mappings: &[Mapping]) -> Vec<Module> {
 }
 
 fn modules_with(mappings: &[Mapping], start_of: impl Fn(&str) -> Vec<u8>) -> Vec<Module> {
-    let mut found = Vec::new();
-    for parts in mappings.chunk_by(|a, b| a.name == b.name) {
-        let (Some(first), Some(last)) = (parts.first(), parts.last()) else { continue };
-        // The system names what it puts there itself, such as `[vdso]`.
+    // Each time that a file is loaded: its first part, where its last one ends and whether one has code.
+    // WHY: other mappings can be between the parts of one, as between the sections of a .NET assembly.
+    let mut loads: Vec<(&Mapping, u64, bool)> = Vec::new();
+    for mapping in mappings {
         // WHY: a memory file holds code that is made while the program runs, as that of .NET: its parts lie far apart, and
         // there is no file to read of it.
-        let made = first.name.is_empty() || first.name.starts_with("/memfd:");
-        if made || !parts.iter().any(|part| part.executable) {
+        if mapping.name.is_empty() || mapping.name.starts_with("/memfd:") {
+            continue;
+        }
+        match loads.iter_mut().rev().find(|(first, ..)| first.name == mapping.name) {
+            // Its start is mapped again, not to run, where it is loaded again. The code of a .NET assembly can be mapped
+            // from the offset 0 too.
+            Some((_, end, code)) if mapping.offset != 0 || mapping.executable => {
+                *end = mapping.end;
+                *code |= mapping.executable;
+            }
+            _ => loads.push((mapping, mapping.end, mapping.executable)),
+        }
+    }
+    let mut found = Vec::new();
+    for (first, end, code) in loads {
+        if !code {
             continue;
         }
         let wanted = address_of(&start_of(&first.name), first.offset).unwrap_or(first.offset);
         let base = first.start.saturating_sub(wanted);
-        found.push(Module { path: PathBuf::from(&first.name), base, size: last.end - base });
+        found.push(Module { path: PathBuf::from(&first.name), base, size: end - base });
     }
     found
 }
@@ -146,6 +160,11 @@ mod tests {
             part(0x9000_0000, 0x9000_1000, true, 0, ""),
             part(0xa000_0000, 0xa000_1000, true, 0, "[vdso]"),
             part(0xb000_0000, 0xb000_1000, true, 0x9000, "/memfd:doublemapper (deleted)"),
+            // An assembly with code compiled ahead of time: its sections lie apart, and it is mapped once more as data.
+            part(0xc000_0000, 0xc000_1000, false, 0, "/a.dll"),
+            part(0xc000_1000, 0xc000_2000, false, 0, ""),
+            part(0xc001_0000, 0xc001_2000, true, 0, "/a.dll"),
+            part(0xd000_0000, 0xd000_2000, false, 0, "/a.dll"),
         ];
         let start_of = |path: &str| match path {
             "/fixed" => elf(&[(0, 0x40_0000), (0x1000, 0x40_1000)]),
@@ -158,7 +177,8 @@ mod tests {
             [
                 module("/fixed", 0, 0x40_3000),
                 module("/moved", 0x7000_0000, 0x3000),
-                module("[vdso]", 0xa000_0000, 0x1000)
+                module("[vdso]", 0xa000_0000, 0x1000),
+                module("/a.dll", 0xc000_0000, 0x12000)
             ]
         );
     }
