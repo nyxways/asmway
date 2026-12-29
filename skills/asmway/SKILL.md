@@ -43,7 +43,7 @@ asmway cycles old/app.exe new/app.exe --runs 30 -- <arguments>  # whether it is 
 
 - Java: give `profile` the file that the command runs, and the whole `java` command after `--`. The program has to end by itself.
 - .NET: a method that the JIT inlined has its time in its caller; the report lists what was inlined where. Build before profiling: `dotnet run` is refused.
-- Names of `coreclr.dll`, `ucrtbase.dll` and other files of Microsoft: `asmway symbols <that file>` once.
+- Names of `coreclr.dll`, `ucrtbase.dll` and other files of Microsoft, or of `libc.so.6` and other stripped libraries of Linux: `asmway symbols <that file>` once.
 - `profile` first: work on what takes the time. It counts the time of the program itself, not of processes it starts or waits for; when a command is slow and its profile is small, look there.
 - `diff` says what is different, `cycles` whether it is faster. A finding with `(inferred)` can be wrong: check it with `show --full`. Say that something is faster only with a measurement.
 - When other work runs on the machine, keep `profile` and `cycles` on the same processors with `--cores 4-7`.

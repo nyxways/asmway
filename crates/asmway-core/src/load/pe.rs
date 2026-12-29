@@ -33,7 +33,7 @@ pub(super) fn debug_id(file: &[u8]) -> Option<DebugId> {
     let name = path.rsplit(['/', '\\']).next()?;
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+');
     let is_name = name.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') && name.chars().all(plain);
-    is_name.then(|| DebugId { name: name.to_owned(), key: server_key(&record.guid(), record.age()) })
+    is_name.then(|| DebugId { name: name.to_owned(), key: server_key(&record.guid(), record.age()), of_elf: false })
 }
 
 /// As symbol servers name the folder of one build: the GUID as people write it without its dashes, then the age.

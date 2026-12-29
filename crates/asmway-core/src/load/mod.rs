@@ -58,29 +58,35 @@ fn name(bytes: &[u8], budget: &mut usize) -> Result<String, LoadError> {
     Ok(String::from_utf8_lossy(bytes).into_owned())
 }
 
-/// Which PDB belongs to a PE file, as symbol servers name it.
+/// Which file of debug information belongs to a program, as symbol servers name it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DebugId {
     /// Of the file, without a folder. It has only letters and digits of ASCII and `._-+`.
     pub name: String,
     /// Of this one build.
     pub key: String,
+    /// Of an ELF file, whose debug information is a file of debuginfod and not a PDB.
+    pub of_elf: bool,
 }
 
-/// `None`: not a PE file, or one that names no PDB.
+/// `None`: not a PE file that names a PDB, or an ELF file with a build id.
 #[must_use]
 pub fn debug_id(file: &[u8]) -> Option<DebugId> {
-    if kind(file) == Ok(Kind::Pe) { pe::debug_id(file) } else { None }
+    match kind(file) {
+        Ok(Kind::Pe) => pe::debug_id(file),
+        Ok(Kind::Elf) => elf::debug_id(file),
+        _ => None,
+    }
 }
 
-/// `debug` is the bytes of the PDB that belongs to a PE file.
+/// `debug` is the bytes of the PDB that belongs to a PE file, or of the debug file of an ELF file.
 ///
 /// # Errors
 /// When `file` or `debug` cannot be read.
 pub fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError> {
     match kind(file)? {
         Kind::Pe => pe::load(file, debug),
-        Kind::Elf => elf::load(file),
+        Kind::Elf => elf::load(file, debug),
         Kind::Object => object_file::load(file, object_file::BASE).map(|(image, _)| image),
         Kind::Archive => archive::load(file),
         Kind::Wasm => wasm::load(file),

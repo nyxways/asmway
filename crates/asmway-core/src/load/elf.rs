@@ -8,13 +8,32 @@ use object::{
     RelocationTarget, SectionFlags, SymbolKind, elf,
 };
 
-use super::{Known, LoadError, MAX_NAMES, a64_stubs, eh_frame};
+use super::{DebugId, Known, LoadError, MAX_NAMES, a64_stubs, eh_frame};
 use crate::model::{Arch, Function, Image, Segment};
 
 /// A section header can claim any size for memory that the file does not hold.
 const ZERO_LIMIT: usize = 64 << 20;
 
-pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
+pub(super) fn debug_id(file: &[u8]) -> Option<DebugId> {
+    let object = object::File::parse(file).ok()?;
+    let id = object.build_id().ok()??;
+    let key = id.iter().map(|byte| format!("{byte:02x}")).collect();
+    (!id.is_empty()).then(|| DebugId { name: "debuginfo".to_owned(), key, of_elf: true })
+}
+
+/// The functions that a debug file names, which the program was stripped of.
+fn debug_functions(object: &object::File<'_>, debug: &[u8], budget: &mut usize) -> Result<Vec<Known>, LoadError> {
+    let debug = object::File::parse(debug).map_err(|_| LoadError::Damaged("debug file"))?;
+    let id = |object: &object::File<'_>| object.build_id().ok().flatten().map(<[u8]>::to_vec);
+    if id(object).is_none() || id(object) != id(&debug) {
+        return Err(LoadError::OtherBuild);
+    }
+    let mut symbols = known(debug.symbols(), SymbolKind::Text, budget)?;
+    usual_names_first(&mut symbols);
+    Ok(symbols)
+}
+
+pub(super) fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError> {
     if !file.starts_with(b"\x7fELF") {
         return Err(LoadError::Format);
     }
@@ -42,7 +61,9 @@ pub(super) fn load(file: &[u8]) -> Result<Image, LoadError> {
     ];
     let mut exported: Vec<u64> = dynamic.iter().chain(&data[1]).map(|known| known.address).collect();
     exported.sort_unstable();
-    let mut lists = vec![symbols, dynamic];
+    let hidden = debug.map(|debug| debug_functions(&object, debug, &mut budget)).transpose()?;
+    // After the names that the program has, which are those that others call it by.
+    let mut lists = vec![symbols, dynamic, hidden.unwrap_or_default()];
     let mut names = BTreeMap::new();
     for known in lists.iter().flatten() {
         if let Some(name) = &known.name {
@@ -429,7 +450,7 @@ pub(super) mod tests {
 
     #[test]
     fn sections_symbols_and_plt_stubs() {
-        let image = load(&library(62)).unwrap();
+        let image = load(&library(62), None).unwrap();
         let addresses: Vec<u64> = image.segments.iter().map(|s| s.address).collect();
         assert_eq!(addresses, [0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000]);
         assert_eq!(image.read(0x4000, 32), Some(&[0; 32][..]));
@@ -441,6 +462,30 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_debug_file_names_what_was_stripped() {
+        const NOTE: u32 = 7;
+        let note = |id: u8| {
+            let mut note: Vec<u8> = [4_u32, 4, 3].iter().flat_map(|word| word.to_le_bytes()).collect();
+            note.extend(*b"GNU\0");
+            note.extend([id; 4]);
+            section(".note.gnu.build-id", NOTE, 2, 0x100, note, 0)
+        };
+        let code = || section(".text", PROGBITS, 6, 0x1000, vec![0xc3; 8], 0);
+        let stripped = file(3, 62, 0, &[code(), note(1)]);
+        let debug = |id| {
+            let (symtab, strtab) = symbols(&[("inner", 0x02, 1, 0x1000, 8)]);
+            let tables = [section(".symtab", SYMTAB, 0, 0, symtab, 4), section(".strtab", STRTAB, 0, 0, strtab, 0)];
+            let [symtab, strtab] = tables;
+            file(3, 62, 0, &[code(), note(id), symtab, strtab])
+        };
+        let id = debug_id(&stripped).unwrap();
+        assert_eq!((id.name.as_str(), id.key.as_str()), ("debuginfo", "01010101"));
+        let image = load(&stripped, Some(&debug(1))).unwrap();
+        assert_eq!(image.functions, [Function { address: 0x1000, size: 8, name: Some("inner".into()) }]);
+        assert_eq!(load(&stripped, Some(&debug(2))), Err(LoadError::OtherBuild));
+    }
+
+    #[test]
     fn variables_and_the_addresses_in_data() {
         let (dynsym, dynstr) = symbols(&[("shared", 0x11, 2, 0x3010, 8)]);
         let (symtab, strtab) = symbols(&[("main", 0x12, 1, 0x1000, 3), ("table", 0x01, 2, 0x3000, 16)]);
@@ -448,21 +493,24 @@ pub(super) mod tests {
         let relocations = rela(&[(0x3000, 8, 0, 0x1000), (0x3008, 1, 1, 4), (0x9000, 8, 0, 0x1000)]);
         // The words at 0x3018, and with bits at 0x3020 and 0x3030.
         let packed = [0x3018_u64, 0b1011].iter().flat_map(|word| word.to_le_bytes()).collect();
-        let image = load(&file(
-            3,
-            62,
-            0,
-            &[
-                section(".text", PROGBITS, 6, 0x1000, vec![0x31, 0xc0, 0xc3], 0),
-                section(".data", PROGBITS, 3, 0x3000, vec![0; 64], 0),
-                section(".dynsym", DYNSYM, 2, 0x5000, dynsym, 4),
-                section(".dynstr", STRTAB, 2, 0x6000, dynstr, 0),
-                section(".rela.dyn", RELA, 2, 0x7000, relocations, 3),
-                section(".symtab", SYMTAB, 0, 0, symtab, 7),
-                section(".strtab", STRTAB, 0, 0, strtab, 0),
-                section(".relr.dyn", PROGBITS, 2, 0x8000, packed, 0),
-            ],
-        ))
+        let image = load(
+            &file(
+                3,
+                62,
+                0,
+                &[
+                    section(".text", PROGBITS, 6, 0x1000, vec![0x31, 0xc0, 0xc3], 0),
+                    section(".data", PROGBITS, 3, 0x3000, vec![0; 64], 0),
+                    section(".dynsym", DYNSYM, 2, 0x5000, dynsym, 4),
+                    section(".dynstr", STRTAB, 2, 0x6000, dynstr, 0),
+                    section(".rela.dyn", RELA, 2, 0x7000, relocations, 3),
+                    section(".symtab", SYMTAB, 0, 0, symtab, 7),
+                    section(".strtab", STRTAB, 0, 0, strtab, 0),
+                    section(".relr.dyn", PROGBITS, 2, 0x8000, packed, 0),
+                ],
+            ),
+            None,
+        )
         .unwrap();
         let variable = |address, size, name: &str| Variable { address, size: Some(size), name: name.to_owned() };
         assert_eq!(image.variables, [variable(0x3000, 16, "table"), variable(0x3010, 8, "shared")]);
@@ -473,11 +521,11 @@ pub(super) mod tests {
 
     #[test]
     fn what_is_not_read() {
-        assert_eq!(load(b"MZ"), Err(LoadError::Format));
-        assert!(matches!(load(b"\x7fELF\x02\x01\x01"), Err(LoadError::Damaged(_))));
+        assert_eq!(load(b"MZ", None), Err(LoadError::Format));
+        assert!(matches!(load(b"\x7fELF\x02\x01\x01", None), Err(LoadError::Damaged(_))));
         // RISC-V.
-        assert_eq!(load(&library(243)), Err(LoadError::Machine));
-        assert_eq!(load(&file(1, 62, 0, &[])), Err(LoadError::Format));
+        assert_eq!(load(&library(243), None), Err(LoadError::Machine));
+        assert_eq!(load(&file(1, 62, 0, &[]), None), Err(LoadError::Format));
     }
 
     #[test]
@@ -507,7 +555,7 @@ pub(super) mod tests {
                 section(".rela.plt", RELA, 2, 0x7000, rela(&[(0x3000, 1026, 1, 0), (0x3008, 1025, 2, 0)]), 3),
             ],
         );
-        let image = load(&bytes).unwrap();
+        let image = load(&bytes, None).unwrap();
         assert_eq!(image.arch, Arch::Aarch64);
         let names: Vec<(u64, &str)> = image.names.iter().map(|(&a, n)| (a, n.as_str())).collect();
         assert_eq!(names, [(0x2000, "puts"), (0x2014, "free"), (0x3000, "puts"), (0x3008, "free")]);
@@ -537,7 +585,7 @@ pub(super) mod tests {
                 section(".strtab", STRTAB, 0, 0, strtab, 0),
             ],
         );
-        assert_eq!(load(&bytes), Err(LoadError::Damaged("symbol names")));
+        assert_eq!(load(&bytes, None), Err(LoadError::Damaged("symbol names")));
     }
 
     #[test]
@@ -547,7 +595,7 @@ pub(super) mod tests {
         // sh_size of the first real header; three headers end the file.
         let at = length - 2 * 64 + 32;
         bytes[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
-        let image = load(&bytes).unwrap();
+        let image = load(&bytes, None).unwrap();
         assert_eq!(image.segments[0].bytes.len(), length + ZERO_LIMIT);
     }
 
@@ -583,7 +631,7 @@ pub(super) mod tests {
                 section(".eh_frame", PROGBITS, 2, 0x2000, frame_entries(&[(0x1000, 0x10), (0x1010, 0x10)]), 0),
             ],
         );
-        let image = load(&bytes).unwrap();
+        let image = load(&bytes, None).unwrap();
         assert_eq!(
             image.functions,
             [
@@ -608,7 +656,7 @@ pub(super) mod tests {
                 section(".strtab", STRTAB, 0, 0, strtab, 0),
             ],
         );
-        let image = load(&bytes).unwrap();
+        let image = load(&bytes, None).unwrap();
         assert_eq!(
             image.functions,
             [
@@ -630,7 +678,7 @@ pub(super) mod tests {
                 section(".eh_frame", PROGBITS, 2, 0x3000, frame_entries(&[(0x1000, 1), (0x2000, 0x20)]), 0),
             ],
         );
-        let image = load(&bytes).unwrap();
+        let image = load(&bytes, None).unwrap();
         assert_eq!(image.functions, [Function { address: 0x1000, size: 1, name: None }]);
     }
 
@@ -658,7 +706,7 @@ pub(super) mod tests {
                     section(".eh_frame", PROGBITS, 2, 0x2000, frames, 0),
                 ],
             );
-            let image = load(&bytes).unwrap();
+            let image = load(&bytes, None).unwrap();
             assert!(image.functions.iter().all(|function| (0x1000..0x1010).contains(&function.address)));
         }
     }
@@ -676,7 +724,7 @@ pub(super) mod tests {
                 section(".eh_frame", PROGBITS, 2, 0x2000, frame_entries(&[(0x1000, 8), (0x1008, 4)]), 0),
             ],
         );
-        let image = load(&bytes).unwrap();
+        let image = load(&bytes, None).unwrap();
         assert_eq!(image.arch, Arch::Aarch64);
         assert_eq!(
             image.functions,

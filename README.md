@@ -150,7 +150,7 @@ asmway name app.exe --from old/app.exe
 
 What is not found again for sure is listed with the reason.
 
-The names inside a file of Windows, for all commands. This is the only command that uses the network. It asks the servers of `_NT_SYMBOL_PATH`, or Microsoft's without them, and prints where it keeps the PDB:
+The names that a file of Windows or a stripped ELF file was built without, for all commands. This is the only command that uses the network. For Windows it asks the servers of `_NT_SYMBOL_PATH`, or Microsoft's without them; for ELF those of `DEBUGINFOD_URLS`, or `debuginfod.elfutils.org`. It prints where it keeps the file:
 
 ```sh
 asmway symbols C:/Windows/System32/ntdll.dll

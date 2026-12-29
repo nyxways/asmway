@@ -77,7 +77,7 @@ Measured and simulated are never mixed in one number. A cache model does not kno
 - On Windows, threads are listed with `NtGetNextThread`: the documented way reads those of the whole system, which can take longer than many ticks. New ones are asked for at every tick, so that a thread that lives shortly is seen.
 - Modules are listed while the program runs, again when an address is in none of them: once it has ended they cannot be listed.
 - The time in another module is put on the function that the calls entered it by, not on the one that ran: what is called from outside is exported, so it has a name without a PDB, and it is what the user can change. `--callers` finds the inner ones too, by name or by address.
-- A PDB that is not beside its file is looked for by the id in the file, in the folders where debuggers keep them. Only `symbols` uses the network, by running `curl`: what is asked for tells the server which files a user looks at, and a client for HTTPS would be the largest dependency.
+- A PDB that is not beside its file is looked for by the id in the file, in the folders where debuggers keep them; the debug file of a stripped ELF file by its build id, where distributions and the client of debuginfod put them. Of an ELF debug file only the names of the functions are used. Only `symbols` uses the network, by running `curl`: what is asked for tells the server which files a user looks at, and a client for HTTPS would be the largest dependency.
 
 ### Calls
 

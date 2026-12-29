@@ -156,7 +156,7 @@ pub(crate) const COMMANDS: [Command; 17] = [
     Command {
         name: "symbols",
         group: READ,
-        what: "get the names in a file of Windows from Microsoft",
+        what: "get the names that a file of Windows or a Linux library was built without",
         forms: &["<file>"],
         options: &[],
         more: None,

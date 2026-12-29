@@ -12,6 +12,7 @@ All notable changes to this project are written here. The format follows [Keep a
 - `profile --allocations` shows what a Java or .NET program allocates, by method, type and line.
 - `profile` shows the time of a WebAssembly module that wasmtime runs, and `unused` its results that no caller uses.
 - .NET assemblies are read the same way, with the portable PDB beside them or in them.
+- The debug files of stripped ELF files, such as `libc.so.6`, are used where the system has them, and `symbols` gets them from debuginfod.
 
 ### Fixed
 
