@@ -26,7 +26,9 @@ type Handle = *mut c_void;
 const INTERVAL: i32 = 256 * 1024;
 const DEPTH: usize = 64;
 /// `JVMTI_VERSION_11`, which has the sampled allocations.
-const VERSION: i32 = 0x300B_0000;
+const VERSION_OF_ALLOCATIONS: i32 = 0x300B_0000;
+/// `JVMTI_VERSION_1_2`, which has all that the code needs, so that older JVMs can be profiled.
+const VERSION_OF_CODE: i32 = 0x3001_0200;
 
 const SET_EVENT_NOTIFICATION_MODE: usize = 2;
 const DEALLOCATE: usize = 47;
@@ -409,14 +411,12 @@ pub unsafe extern "system" fn Agent_OnLoad(vm: Env, options: *const c_char, _res
     let options = unsafe { CStr::from_ptr(options) }.to_string_lossy();
     let Some((what, path)) = options.split_once(',') else { return 1 };
     let allocations = what == "alloc";
-    let Ok(file) = File::create(path) else { return 1 };
-    let _ = OUTPUT.set(Mutex::new(Output { file, named: HashSet::new() }));
     let mut env: Env = std::ptr::null();
     // SAFETY: `GetEnv` is the seventh function of a `JavaVM`, the pointer for the answer is valid, and the types of the
     // functions below are theirs. The capabilities and callbacks are read before the calls return.
     unsafe {
         let get: unsafe extern "system" fn(Env, *mut Env, i32) -> i32 = function(vm, 7);
-        if get(vm, &mut env, VERSION) != 0 {
+        if get(vm, &mut env, if allocations { VERSION_OF_ALLOCATIONS } else { VERSION_OF_CODE }) != 0 {
             return 1;
         }
         let wanted = if allocations { CAN_GENERATE_SAMPLED_OBJECT_ALLOC } else { CAN_GENERATE_COMPILED_METHOD_LOAD };
@@ -428,6 +428,9 @@ pub unsafe extern "system" fn Agent_OnLoad(vm: Env, options: *const c_char, _res
         if add(env, capabilities.as_ptr()) != 0 {
             return 1;
         }
+        // Only now: without the file asmway knows that this JVM cannot do what was asked.
+        let Ok(file) = File::create(path) else { return 1 };
+        let _ = OUTPUT.set(Mutex::new(Output { file, named: HashSet::new() }));
         let mut callbacks = [std::ptr::null::<c_void>(); EVENTS];
         for (event, callback) in [
             (VM_INIT, started as *const c_void),

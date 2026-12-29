@@ -272,8 +272,10 @@ fn with_agent<T>(
                 vec!["-XX:+UnlockDiagnosticVMOptions".into(), "-XX:+DebugNonSafepoints".into(), option];
             args.extend(rest.iter().map(OsString::from));
             let read = then(&Program { path: find(first)?, args, env: Vec::new(), cores })?;
-            let text =
-                fs::read(&report).map_err(|_| "java did not load the agent: it needs JDK 11 or newer".to_owned())?;
+            let text = fs::read(&report).map_err(|_| {
+                let needs = if what == "alloc" { "allocations need JDK 11 or newer" } else { "it needs a HotSpot JVM" };
+                format!("java did not load the agent: {needs}")
+            })?;
             read(&String::from_utf8_lossy(&text)).ok_or_else(|| "could not read what the agent wrote".to_owned())
         });
     // What is left behind is in the folder for temporary files. The JVM has the library no longer.
