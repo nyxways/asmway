@@ -62,14 +62,38 @@ struct Frame {
     location: i64,
 }
 
-/// `jvmtiCompiledMethodLoadInlineRecord`.
+/// `jvmtiCompiledMethodLoadRecordHeader`, with which each record starts.
 #[repr(C)]
-struct InlineRecord {
+struct Record {
     kind: i32,
     major: i32,
     minor: i32,
+    next: *const Record,
+}
+
+/// `jvmtiCompiledMethodLoadInlineRecord`.
+#[repr(C)]
+struct InlineRecord {
+    header: Record,
     pcs: i32,
     info: *const PcStack,
+}
+
+/// The record of the inlined methods, among the records of a compiled method.
+///
+/// # Safety
+///
+/// `record` is null or the first of the records that the JVM gave, each with the parts that its kind says.
+unsafe fn inline_record<'a>(mut record: *const Record) -> Option<&'a InlineRecord> {
+    loop {
+        // SAFETY: as the caller says.
+        let header = unsafe { record.as_ref() }?;
+        if header.kind == INLINE_INFO {
+            // SAFETY: a record of this kind is an `InlineRecord`.
+            return unsafe { record.cast::<InlineRecord>().as_ref() };
+        }
+        record = header.next;
+    }
 }
 
 #[repr(C)]
@@ -329,14 +353,14 @@ unsafe extern "system" fn compiled(
     code: *const u8,
     _map_length: i32,
     _map: *const c_void,
-    info: *const InlineRecord,
+    info: *const Record,
 ) {
     output(|output| {
         // SAFETY: the method is being reported as loaded.
         unsafe { output.name(env, method) };
         let mut lines = format!("C\t{}\t{size}\n", code as usize);
-        // SAFETY: the record is null or one of the kind that it says, and lives through the event.
-        let record = unsafe { info.as_ref() }.filter(|record| record.kind == INLINE_INFO && !record.info.is_null());
+        // SAFETY: the records are those of this event, and live through it.
+        let record = unsafe { inline_record(info) }.filter(|record| !record.info.is_null());
         let pcs = record.map_or(&[][..], |record| {
             // SAFETY: the record has this many entries.
             unsafe { std::slice::from_raw_parts(record.info, usize::try_from(record.pcs).unwrap_or_default()) }
