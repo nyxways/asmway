@@ -19,11 +19,11 @@ A jar, a class or a .NET assembly is read as it is, no debug information is need
 asmway diff old.jar new.jar                  # calls, allocations (`new T`) and boxing that appeared in loops
 asmway refs mod.jar Player.health            # who reads and writes a field
 asmway unused mod.jar                        # fields that nothing reads; reflection is not seen
-asmway profile app.jar --save p.json -- java -jar app.jar   # where the time goes; JDK 11 or newer
+asmway profile app.jar --save p.json -- java -jar app.jar   # where the time goes; JDK 8 or newer
 asmway show app.jar <method> --profile p.json --hot
 asmway profile App.dll -- dotnet App.dll     # .NET 5 or newer
 asmway profile app.wasm -- wasmtime run app.wasm   # the time of a module; wasm also has unused results
-asmway profile app.jar --allocations -- java -jar app.jar   # what is allocated, by method, type and line
+asmway profile app.jar --allocations -- java -jar app.jar   # what is allocated, by method, type and line; Java needs JDK 11
 asmway calls mod.jar Level.tick --down 2
 asmway diff old/Game.dll new/Game.dll        # .NET: build with -c Release both times
 ```
