@@ -246,13 +246,14 @@ impl Sampling {
         let Some(stop) = done.stop else { return false };
         let unknown = !covered(&self.modules, stop.address);
         self.hits.push(stop.address);
+        let process: HANDLE = without_provenance_mut(self.process);
+        let read_from = |at, into: &mut [u8]| {
+            read(process, at, into);
+        };
         if unknown {
-            let process: HANDLE = without_provenance_mut(self.process);
-            let read_from = |at, into: &mut [u8]| {
-                read(process, at, into);
-            };
             self.code.take(stop.address, read_from, seen);
         }
+        self.code.refresh(stop.stack.as_slice(), read_from, seen);
         seen(Seen::Stopped(Stopped { address: stop.address, registers: stop.registers, stack: stop.stack.as_slice() }));
         unknown
     }

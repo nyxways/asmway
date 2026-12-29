@@ -15,6 +15,8 @@ const RBP: usize = 5;
 /// Parts of one function that lead to each other. More are damage.
 const MAX_CHAIN: usize = 32;
 const CHAINED: u8 = 4;
+/// The operation of unwind data that takes the stack pointer back from the frame pointer.
+const SET_FRAME: u8 = 3;
 
 /// A thread at the moment it was stopped.
 #[derive(Debug, Clone, Copy)]
@@ -135,13 +137,35 @@ impl Table {
     /// its bytes: what its first instructions do to the stack. The function is taken to start at offset 0.
     #[must_use]
     pub fn of_prologue(code: &[u8]) -> Self {
-        Self(Kind::Pe(Box::new(Exceptions::of_prologue(code, false))))
+        Self(Kind::Pe(Box::new(Exceptions::with(code, Prologue::of(code, false)))))
     }
 
     /// As `of_prologue`, where a check of what it was called with stands before the frame is set up.
     #[must_use]
     pub fn after_entry(code: &[u8]) -> Self {
-        Self(Kind::Pe(Box::new(Exceptions::of_prologue(code, true))))
+        Self(Kind::Pe(Box::new(Exceptions::with(code, Prologue::of(code, true)))))
+    }
+
+    /// A method that was compiled again while it ran and goes on in the middle of a loop (on-stack replacement), from
+    /// its bytes and those of the code that it took over. Its frame lies on the one of that code, with a slot of 8 bytes
+    /// between them where a return address would be, and is left with both.
+    #[must_use]
+    pub fn replacing(code: &[u8], replaced: &[u8]) -> Self {
+        let mut own = Prologue::of(code, false);
+        let mut below = Prologue::of(replaced, false);
+        // Its frame pointer is gone: the new code uses the register for something else, so only sizes count.
+        below.steps.retain(|(_, step)| step.get(1).is_none_or(|code| code & 15 != SET_FRAME));
+        for (after, step) in &mut below.steps {
+            // All of it was done before the first instruction of the new code.
+            *after = 0;
+            if let Some(first) = step.first_mut() {
+                *first = 0;
+            }
+        }
+        below.steps.extend(alloc(0, 8).map(|step| (0, step)));
+        below.steps.append(&mut own.steps);
+        own.steps = below.steps;
+        Self(Kind::Pe(Box::new(Exceptions::with(code, own))))
     }
 
     /// The interpreter of HotSpot, whose frames hang on `rbp`: the caller's `rbp` and the return address above it, and
@@ -179,10 +203,18 @@ impl Table {
 /// Instructions at the start of a function that are looked at.
 const PROLOGUE: usize = 32;
 
-impl Exceptions {
-    /// Unwind data as a PE file has it, made from the instructions that set up the frame.
-    fn of_prologue(code: &[u8], entry: bool) -> Self {
-        // The codes of each instruction, with the offset after it.
+/// What the first instructions of a function do to the stack.
+struct Prologue {
+    /// The codes of each instruction, with the offset after it.
+    steps: Vec<(u8, Vec<u8>)>,
+    /// The register of the frame pointer and its distance from the stack pointer, as unwind data has them.
+    frame: u8,
+    /// Bytes of the instructions that have codes.
+    size: u8,
+}
+
+impl Prologue {
+    fn of(code: &[u8], entry: bool) -> Self {
         let mut steps: Vec<(u8, Vec<u8>)> = Vec::new();
         let mut frame = 0;
         let mut size = 0;
@@ -220,7 +252,8 @@ impl Exceptions {
                     }
                 }
                 Mnemonic::Lea | Mnemonic::Mov
-                    if to == Register::RBP && (of_rsp || insn.op1_register() == Register::RSP) =>
+                    if to == Register::RBP
+                        && (insn.mnemonic() == Mnemonic::Lea && of_rsp || insn.op1_register() == Register::RSP) =>
                 {
                     let offset = if insn.mnemonic() == Mnemonic::Lea { insn.memory_displacement64() } else { 0 };
                     // The data can say multiples of 16 up to 240. Without it the stack pointer is followed.
@@ -251,6 +284,14 @@ impl Exceptions {
                 _ => break,
             }
         }
+        Self { steps, frame, size }
+    }
+}
+
+impl Exceptions {
+    /// Unwind data as a PE file has it, for one function at 0 whose frame is set up as `prologue` says.
+    fn with(code: &[u8], prologue: Prologue) -> Self {
+        let Prologue { steps, frame, size } = prologue;
         let codes: Vec<u8> = steps.into_iter().rev().flat_map(|(_, code)| code).collect();
         let data = code.len().next_multiple_of(4);
         let mut bytes = code.to_vec();
@@ -589,6 +630,26 @@ mod tests {
         let path = unwinder.path(&Thread { address: BASE + 9, registers, stack: &stack });
         let places: Vec<_> = path.places.iter().map(|at| (at.module, at.offset)).collect();
         assert_eq!(places, [(0, 9), (1, 7)]);
+    }
+
+    #[test]
+    fn a_frame_on_that_of_the_code_it_took_over() {
+        // sub rsp, 0x48; mov [rsp+0x60], rbx; mov rbp, [rsp+0x50]; nop. The last is a load, not a frame pointer.
+        let code = [0x48, 0x83, 0xec, 0x48, 0x48, 0x89, 0x5c, 0x24, 0x60, 0x48, 0x8b, 0x6c, 0x24, 0x50, 0x90];
+        // push rbp; sub rsp, 0x20; lea rbp, [rsp+0x20]; nop
+        let replaced = [0x55, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8d, 0x6c, 0x24, 0x20, 0x90];
+        let mut unwinder = Unwinder::default();
+        unwinder.add(0, BASE, 0x1000, Some(Table::replacing(&code, &replaced)));
+        // The new frame of 9 words, the slot, the old frame of 4, the saved rbp, and the address to return to.
+        let mut words = [0; 16];
+        words[15] = BASE + 0x100_0000_u64;
+        let stack: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut registers = [0; 16];
+        registers[RSP] = STACK;
+        // The new code uses rbp for something else.
+        registers[RBP] = 7;
+        let path = unwinder.path(&Thread { address: BASE + 14, registers, stack: &stack });
+        assert_eq!(path.beyond, Some(BASE + 0x100_0000));
     }
 
     #[test]

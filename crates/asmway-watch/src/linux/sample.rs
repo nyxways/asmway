@@ -249,14 +249,15 @@ fn watch(
             if !known.covers(address) && known.older_than(MODULES_URGENT) {
                 known.look(seen);
             }
+            let read_from = |at, into: &mut [u8]| {
+                read(id, at, into);
+            };
             if !known.covers(address) {
-                let read_from = |at, into: &mut [u8]| {
-                    read(id, at, into);
-                };
                 code.take(address, read_from, seen);
             }
             hits.push(address);
             let stack = stack.get(..copied).unwrap_or_default();
+            code.refresh(stack, read_from, seen);
             seen(Seen::Stopped(Stopped { address, registers, stack }));
         }
     }

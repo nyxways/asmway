@@ -18,6 +18,7 @@ All notable changes to this project are written here. The format follows [Keep a
 
 ### Fixed
 
+- `profile` of a .NET program follows calls through methods that the runtime compiled again while they ran (on-stack replacement), as a hot loop in `Main`, and through code that was made after it was copied; before, the callers were often unknown.
 - On Linux, `profile` no longer loses a thread that got a signal while it was being stopped, after which it was never sampled again.
 
 ## [0.6.1] - 2026-12-28

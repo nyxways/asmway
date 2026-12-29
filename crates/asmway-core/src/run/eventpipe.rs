@@ -88,11 +88,20 @@ pub type Inlined = BTreeMap<String, BTreeSet<String>>;
 /// The JIT put the code of one method into another.
 const INLINED: u32 = 185;
 
+/// Tiers of code, in bits 7 to 9 of the flags of a method: compiled fast for the first calls, and compiled while such
+/// code ran, to go on in the middle of its loop.
+const QUICK: u32 = 3;
+const ON_STACK: u32 = 5;
+
 /// The collector says of about each 100 KB what was allocated.
 const TICK: u32 = 10;
 
 /// The code that the JIT made of one method, once.
 struct Jitted {
+    /// What the runtime calls the method in every version of its code.
+    id: u64,
+    /// How it was compiled, as `QUICK` or `ON_STACK`.
+    tier: u32,
     start: u64,
     size: u64,
     module: u64,
@@ -160,13 +169,13 @@ impl Trace {
                 let (id, module, start) = (reader.u64()?, reader.u64()?, reader.u64()?);
                 let size = u64::from(reader.u32()?);
                 let token = reader.u32()?;
-                reader.u32()?;
+                let tier = (reader.u32()? >> 7) & 7;
                 let (namespace, name) = (reader.text()?, reader.text()?);
                 // At the end, those that are still there are listed again.
                 if self.starts.insert(start) {
                     self.last.insert(id, self.methods.len());
                     let name = format!("{namespace}.{name}");
-                    self.methods.push(Jitted { start, size, module, token, name, il: Vec::new() });
+                    self.methods.push(Jitted { id, tier, start, size, module, token, name, il: Vec::new() });
                 }
             }
             // Only while the program runs is this written after the method that it is of.
@@ -420,8 +429,15 @@ pub fn read(
     trace.precompiled(bytecode, file);
     // Each method is a module of its own, after those of the files.
     for (at, method) in trace.methods.iter().enumerate() {
-        let table = usize::try_from(method.size).ok().and_then(|size| code(method.start, size));
-        let table = table.map(|code| Table::of_prologue(&code));
+        let bytes = |method: &Jitted| usize::try_from(method.size).ok().and_then(|size| code(method.start, size));
+        let replaced = (method.tier == ON_STACK)
+            .then(|| trace.methods.iter().find(|other| other.id == method.id && other.tier == QUICK))
+            .flatten()
+            .and_then(bytes);
+        let table = bytes(method).map(|code| match replaced {
+            Some(replaced) => Table::replacing(&code, &replaced),
+            None => Table::of_prologue(&code),
+        });
         unwinder.add_method(modules.len() + at, method.start, method.size, table);
     }
     // The build first, then every module outside of it.
@@ -586,7 +602,16 @@ mod tests {
     fn code_compiled_ahead_of_time_takes_its_offsets_from_the_file() {
         let mut trace = Trace::default();
         trace.modules.insert(7, "A.dll".to_owned());
-        let method = |start, token| Jitted { start, size: 0x10, module: 7, token, name: String::new(), il: Vec::new() };
+        let method = |start, token| Jitted {
+            id: 0,
+            tier: 0,
+            start,
+            size: 0x10,
+            module: 7,
+            token,
+            name: String::new(),
+            il: Vec::new(),
+        };
         // The file is at 0x40000. It has the first by its number, and the second, of a type with a type argument, only
         // by where it starts.
         trace.methods = vec![method(0x41000, 0x0600_0001), method(0x41020, 0x0600_0002)];
