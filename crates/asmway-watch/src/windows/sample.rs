@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::ptr::{null, null_mut, without_provenance_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -30,7 +30,7 @@ use windows_sys::core::BOOL;
 use super::etw::Counting;
 use super::process::{Handle, Process, failed};
 use crate::code::Copies;
-use crate::{Counts, Module, Program, Sampled, Seen, Stopped, WatchError};
+use crate::{ASKED_TO_STOP, Counts, Module, Program, Sampled, Seen, Stopped, WatchError};
 
 /// A thread that ran for less than one part in this many of the time since the last tick counts as waiting. Being
 /// stopped costs a thread some cycles itself, so every waiting thread would otherwise look as if it ran.
@@ -121,9 +121,6 @@ pub(crate) fn sample(
 ) -> Result<Sampled, WatchError> {
     watch(&Process::start(program)?, interval, None, seen)
 }
-
-/// Set when the person asks to stop watching a program that was not started here.
-static ASKED_TO_STOP: AtomicBool = AtomicBool::new(false);
 
 /// SAFETY: called by the system on a thread of its own; it only stores a flag and waits.
 unsafe extern "system" fn ask_to_stop(_: u32) -> BOOL {

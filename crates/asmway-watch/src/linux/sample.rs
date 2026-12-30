@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use libc::{c_int, pid_t};
@@ -13,7 +13,7 @@ use super::counters::Counting;
 use super::modules::{Mapping, mappings, modules};
 use super::process::{Change, Process, Stop, Why, failed, numbered, read, registers};
 use crate::code::Copies;
-use crate::{Counts, Module, Program, Sampled, Seen, Stopped, WatchError};
+use crate::{ASKED_TO_STOP, Counts, Module, Program, Sampled, Seen, Stopped, WatchError};
 
 /// A thread that ran for less than one part in this many of an interval since it was last looked at counts as waiting.
 const RAN: u32 = 20;
@@ -35,9 +35,6 @@ pub(crate) fn sample(
     let mut process = Process::start_traced(program)?;
     watch(&mut process, interval, seen, None, None)
 }
-
-/// Set when the person asks to stop watching a program that was not started here.
-static ASKED_TO_STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn ask_to_stop(_: c_int) {
     ASKED_TO_STOP.store(true, Ordering::Relaxed);

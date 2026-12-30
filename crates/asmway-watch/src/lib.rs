@@ -15,6 +15,11 @@ mod system;
 mod code;
 mod x64;
 
+/// Set when the person asks to stop watching a program that was not started here. The handler that sets it is that of
+/// the system.
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+static ASKED_TO_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;

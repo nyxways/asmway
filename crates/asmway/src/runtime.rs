@@ -402,13 +402,8 @@ pub(crate) fn java_running(
         watched.and_then(|watched| {
             stopped?;
             let text = fs::read(&report).map_err(|e| format!("{}: {e}", report.display()))?;
-            let copied = |address, size| watched.code(address, size);
-            let text = String::from_utf8_lossy(&text);
-            let (samples, mut paths) =
-                jvm::read(&text, image, &watched.stops, watched.unwinder(), &watched.modules(), copied)
-                    .ok_or_else(|| "could not read what the agent wrote".to_owned())?;
-            name_functions(&mut paths, &watched.run.modules, &mut BTreeMap::new());
-            Ok((samples, paths, watched.run.time))
+            jvm_read(&watched, &String::from_utf8_lossy(&text), image)
+                .ok_or_else(|| "could not read what the agent wrote".to_owned())
         })
     } else {
         // Its stack of calls says nothing to the one who reads.
@@ -443,12 +438,14 @@ pub(crate) fn java(
     let image = image.clone();
     with_agent(command, "code", cores, |program| {
         let watched = watch(program, explain)?;
-        Ok(Box::new(move |text: &str| {
-            let copied = |address, size| watched.code(address, size);
-            let (samples, mut paths) =
-                jvm::read(text, &image, &watched.stops, watched.unwinder(), &watched.modules(), copied)?;
-            name_functions(&mut paths, &watched.run.modules, &mut BTreeMap::new());
-            Some((samples, paths, watched.run.time))
-        }))
+        Ok(Box::new(move |text: &str| jvm_read(&watched, text, &image)))
     })
+}
+
+/// What the agent wrote, with what the watcher saw.
+fn jvm_read(watched: &Watched, text: &str, image: &Image) -> Option<Run> {
+    let copied = |address, size| watched.code(address, size);
+    let (samples, mut paths) = jvm::read(text, image, &watched.stops, watched.unwinder(), &watched.modules(), copied)?;
+    name_functions(&mut paths, &watched.run.modules, &mut BTreeMap::new());
+    Some((samples, paths, watched.run.time))
 }
