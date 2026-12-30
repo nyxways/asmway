@@ -45,6 +45,7 @@ Build with debug information, or most functions have no name. Then:
 
 ```sh
 asmway find app.exe parse         # names with parse in them
+asmway show app.exe               # instructions of each function, the largest first
 asmway show app.exe parse_header  # one function, as loops and branches
 asmway diff old.exe new.exe       # what differs between two builds
 ```

@@ -10,7 +10,7 @@ use asmway_core::run::shares::{self, Profile};
 use asmway_core::show::Detail;
 use asmway_core::{
     chart, diff as stages, export as tree, fields, given, inlined, names, parallel, rank, reasons, remarks, report,
-    show as view, types,
+    show as view, sizes, types,
 };
 
 use crate::Answer;
@@ -114,8 +114,25 @@ pub(crate) fn unused(args: &Args) -> Result<String, String> {
     Ok(with_legend(index::unused(&found, profile.as_ref(), limit), [&build]))
 }
 
+/// `show <file>`: the functions with their sizes.
+fn sizes_of(file: &str, args: &Args) -> Result<String, String> {
+    if let Some(option) = ["--full", "--chart", "--profile", "--hot"].iter().find(|option| args.has(option)) {
+        return Err(format!("{option} goes with a function:\n  asmway show {} <function> {option}", quoted(file)));
+    }
+    let build = open(file)?;
+    let limit = (!args.has("--all")).then_some(SHOWN);
+    Ok(with_legend(sizes::text(&build.image, &build.lines, limit), [&build]))
+}
+
 pub(crate) fn show(args: &Args) -> Result<String, String> {
-    let [file, name] = args.plain.as_slice() else { return Err(which(args, "function")) };
+    let (file, name) = match args.plain.as_slice() {
+        [file] => return sizes_of(file, args),
+        [file, name] => (file, name),
+        _ => return Err(which(args, "function")),
+    };
+    if args.has("--all") {
+        return Err("--all goes without a function".to_owned());
+    }
     if args.has("--chart") && args.has("--profile") {
         return Err("--profile goes without --chart".to_owned());
     }

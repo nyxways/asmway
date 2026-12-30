@@ -10,17 +10,17 @@ use crate::names;
 
 /// The code of one inlined function, all its copies together.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Tally {
-    instructions: u32,
-    loops: u32,
+pub(crate) struct Tally {
+    pub(crate) instructions: u32,
+    pub(crate) loops: u32,
     calls: BTreeMap<String, u32>,
 }
 
 /// Stands for the name of code whose function the debug information does not say.
-const NO_LINE: &str = "";
+pub(crate) const NO_LINE: &str = "";
 
 /// By the raw name of the innermost function.
-fn tally(image: &Image, function: &Function, lines: &Lines) -> BTreeMap<String, Tally> {
+pub(crate) fn tally(image: &Image, function: &Function, lines: &Lines) -> BTreeMap<String, Tally> {
     let body = body(image, function);
     let from = |address: u64| {
         let name = lines.at(address).first().and_then(|frame| lines.functions.get(frame.function?));

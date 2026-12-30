@@ -19,6 +19,7 @@ A SPIR-V module (`.spv`) is read as it is; of DXIL give the text of `dxc -dumpbi
 dxc -spirv -fspv-debug=vulkan-with-source -T ps_6_0 -E main -Fo a.spv a.hlsl   # lines, and which function was inlined
 dxc -Zi -Qembed_debug -T ps_6_0 -E main -Fo a.dxil a.hlsl && dxc -dumpbin a.dxil -Fc a.ll
 asmway diff old.spv new.spv       # what changed; with inlined functions, also a table by function
+asmway show a.spv                        # instructions by the function they were inlined from
 asmway show a.spv <function> --full
 ```
 
@@ -69,6 +70,7 @@ asmway cycles old/app.exe new/app.exe --runs 30 -- <arguments>  # whether it is 
 
 ```sh
 asmway find app.exe "parse*"
+asmway show app.exe                          # instructions of each function, the largest first
 asmway show app.exe <function> --full        # with the instructions
 asmway def app.exe <name>
 asmway refs app.exe <function, variable or app::Type.field>   # fields need debug information

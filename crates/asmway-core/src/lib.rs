@@ -29,6 +29,7 @@ pub mod report;
 pub mod run;
 pub mod shape;
 pub mod show;
+pub mod sizes;
 pub mod skill;
 pub mod stack;
 pub mod structure;

@@ -42,9 +42,10 @@ pub(crate) const COMMANDS: [Command; 17] = [
     Command {
         name: "show",
         group: READ,
-        what: "one function, as loops and branches",
-        forms: &["<file> <function> [options]"],
+        what: "one function, as loops and branches, or the sizes of all",
+        forms: &["<file> <function> [options]", "<file> [--all]"],
         options: &[
+            ("--all", "without a function: all of them"),
             ("--full", "with the instructions"),
             ("--chart", "as a Mermaid flowchart"),
             ("--profile <file>", "the share of the time, from a file of profile --save"),
