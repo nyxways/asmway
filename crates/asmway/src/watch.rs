@@ -330,6 +330,9 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
     }
     let build = open(path)?;
     let Build { image, lines, .. } = &build;
+    if image.arch.is_shader() {
+        return Err(format!("{path}: a shader is run by the program that draws with it, so profile cannot time it"));
+    }
     if args.has("--allocations") {
         return allocations(args, path, &build, runs).map(Answer::from);
     }
@@ -667,6 +670,18 @@ mod tests {
         let levels = vec![Level { bytes: 128 << 10, ways: 8 }, LEVELS[1], Level { bytes: 8 << 20, ways: 16 }];
         assert_eq!(model(&found), Caches { line: 128, levels });
         assert_eq!(model(&[]), Caches { line: 64, levels: LEVELS.to_vec() });
+    }
+
+    #[test]
+    fn a_shader_is_not_profiled() {
+        let file = std::env::temp_dir().join(format!("asmway-shader-{}.ll", std::process::id()));
+        let shader = "target triple = \"dxil-ms-dx\"\n\ndefine void @main() {\n  ret void\n}\n";
+        assert!(fs::write(&file, shader).is_ok());
+        let words = [file.to_string_lossy().into_owned(), "--allocations".to_owned()];
+        let args = crate::commands::command("profile").and_then(|command| crate::args::parse(&words, command));
+        let said = args.and_then(|args| profile(&args).map(|answer| answer.text));
+        let _ = fs::remove_file(&file);
+        assert!(said.is_err_and(|error| error.contains("shader")));
     }
 
     #[test]
