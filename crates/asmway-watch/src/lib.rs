@@ -186,6 +186,20 @@ pub fn sample(program: &Program, interval: Duration, seen: &mut dyn FnMut(Seen<'
     system::sample(program, interval, seen)
 }
 
+/// Samples a program that already runs, as `sample` does one that it starts, until it ends, for `duration`, or until
+/// the person presses Ctrl+C. The program goes on afterwards.
+///
+/// # Errors
+/// When the process cannot be opened or watched.
+pub fn sample_running(
+    process: u32,
+    duration: Duration,
+    interval: Duration,
+    seen: &mut dyn FnMut(Seen<'_>),
+) -> Result<Sampled, WatchError> {
+    system::sample_running(process, duration, interval, seen)
+}
+
 /// Runs the program to its end once, sampled as `sample` does, and counts cache misses and branch misses on the way.
 /// The inner error says why nothing was counted.
 ///
@@ -265,4 +279,28 @@ pub fn follow(
     seen: &mut dyn FnMut(&Halt<'_>) -> Go,
 ) -> Result<(), WatchError> {
     system::follow(program, module, offset, call, all, seen)
+}
+
+#[cfg(all(test, any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
+mod tests {
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    #[test]
+    fn a_program_that_runs_goes_on_after_it_was_watched() {
+        let (name, args) =
+            if cfg!(windows) { ("ping", ["-n", "30", "127.0.0.1"].as_slice()) } else { ("sleep", ["30"].as_slice()) };
+        let Ok(mut child) = Command::new(name).args(args).stdout(Stdio::null()).spawn() else {
+            return;
+        };
+        // It may still be loading.
+        std::thread::sleep(Duration::from_millis(500));
+        let sampled = sample_running(child.id(), Duration::from_millis(300), Duration::from_millis(1), &mut |_| {});
+        let running = matches!(child.try_wait(), Ok(None));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(sampled.is_ok_and(|sampled| !sampled.modules.is_empty()), "not watched");
+        assert!(running, "the program ended");
+    }
 }

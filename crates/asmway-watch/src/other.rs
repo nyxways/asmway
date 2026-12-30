@@ -8,6 +8,15 @@ pub(crate) fn sample(_: &Program, _: Duration, _: &mut dyn FnMut(Seen<'_>)) -> R
     Err(WatchError::System)
 }
 
+pub(crate) fn sample_running(
+    _: u32,
+    _: Duration,
+    _: Duration,
+    _: &mut dyn FnMut(Seen<'_>),
+) -> Result<Sampled, WatchError> {
+    Err(WatchError::System)
+}
+
 pub(crate) fn sample_counted(
     _: &Program,
     _: Duration,

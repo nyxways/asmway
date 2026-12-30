@@ -7,8 +7,8 @@ use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INVALID_PARAMETER, GENERIC_WRITE, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, GENERIC_WRITE,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
@@ -16,11 +16,12 @@ use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
-use windows_sys::Win32::System::SystemInformation::GetSystemCpuSetInformation;
+use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, IMAGE_FILE_MACHINE_UNKNOWN};
 use windows_sys::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcess,
-    GetProcessAffinityMask, GetProcessId, GetThreadId, INFINITE, PROCESS_INFORMATION, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOW, SetProcessAffinityMask, TerminateProcess, WaitForSingleObject,
+    GetProcessAffinityMask, GetProcessId, GetThreadId, INFINITE, IsWow64Process2, OpenProcess, PROCESS_INFORMATION,
+    PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW,
+    SetProcessAffinityMask, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::core::BOOL;
 
@@ -83,11 +84,13 @@ fn environment(added: &[(OsString, OsString)]) -> Option<Vec<u16>> {
     Some(block)
 }
 
-/// A started program. It is killed, if it still runs, when this is dropped or when our process ends.
+/// A watched program. One that was started here is killed, if it still runs, when this is dropped or when our process
+/// ends. One that already ran is only looked at.
 pub(super) struct Process {
     handle: Handle,
-    main_thread: Handle,
-    _job: Handle,
+    /// Of a program that was started here, which waits suspended until it is resumed.
+    main_thread: Option<Handle>,
+    _job: Option<Handle>,
 }
 
 impl Process {
@@ -143,12 +146,30 @@ impl Process {
             return Err(error);
         }
         // Dropped on an error, which ends the program.
-        let process = Self { handle, main_thread, _job: job };
+        let process = Self { handle, main_thread: Some(main_thread), _job: Some(job) };
         match program.cores {
             Some(cores) => run_on(&process.handle, cores)?,
             None => use_fastest_cores(&process.handle),
         }
         Ok(process)
+    }
+
+    /// A program that already runs. Nothing about it is changed: its cores and priority stay, and it goes on when we end.
+    pub(super) fn open(id: u32) -> Result<Self, WatchError> {
+        const WHAT: &str = "attach to the process";
+        let rights = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_SYNCHRONIZE;
+        // SAFETY: opening needs no preconditions, and gives null when it is refused.
+        let handle = Handle::new(unsafe { OpenProcess(rights, 0, id) }).ok_or_else(|| failed(WHAT))?;
+        let (mut machine, mut native) = (0, 0);
+        // SAFETY: the handle may query the process, and both are valid places for the answers.
+        if unsafe { IsWow64Process2(handle.raw(), &mut machine, &mut native) } == 0 {
+            return Err(failed(WHAT));
+        }
+        // The registers of a program of another machine are not read here.
+        if machine != IMAGE_FILE_MACHINE_UNKNOWN {
+            return Err(WatchError::Failed("attach to a 32-bit process", ERROR_NOT_SUPPORTED));
+        }
+        Ok(Self { handle, main_thread: None, _job: None })
     }
 
     pub(super) fn raw(&self) -> HANDLE {
@@ -167,14 +188,17 @@ impl Process {
         unsafe { GetProcessId(self.handle.raw()) }
     }
 
+    /// 0 for a program that was not started here.
     pub(super) fn main_thread_id(&self) -> u32 {
         // SAFETY: the handle is open.
-        unsafe { GetThreadId(self.main_thread.raw()) }
+        self.main_thread.as_ref().map_or(0, |thread| unsafe { GetThreadId(thread.raw()) })
     }
 
+    /// Lets a program that was started here run.
     pub(super) fn resume(&self) -> Result<(), WatchError> {
+        let Some(thread) = &self.main_thread else { return Ok(()) };
         // SAFETY: the handle of the main thread is open and may resume it.
-        if unsafe { ResumeThread(self.main_thread.raw()) } == u32::MAX {
+        if unsafe { ResumeThread(thread.raw()) } == u32::MAX {
             return Err(failed("start the program"));
         }
         Ok(())

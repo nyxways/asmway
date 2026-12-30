@@ -1,5 +1,6 @@
-//! A program that we started, and its threads.
+//! A program that is watched, and its threads.
 
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs;
 use std::io::{Error, PipeReader, Read as _};
@@ -59,10 +60,12 @@ pub(super) enum Why {
     Signal(c_int),
 }
 
-/// A started program. It is killed, if it still runs, when this is dropped or when our process ends. Only the thread that
-/// started it can use it.
+/// A watched program. One that was started here is killed, if it still runs, when this is dropped or when our process
+/// ends. One that already ran is let go of by `detach`, or by the system when we end. Only the thread that started or
+/// attached to it can use it.
 pub(super) struct Process {
     id: pid_t,
+    attached: bool,
     /// The child writes into it why it could not become the program.
     errors: PipeReader,
     /// Its processor time, once it has ended.
@@ -149,7 +152,60 @@ impl Process {
         if id < 0 {
             return Err(failed(WHAT));
         }
-        Ok(Self { id, errors, time: None })
+        Ok(Self { id, attached: false, errors, time: None })
+    }
+
+    /// Traces every thread of a program that already runs, and gives them. Without `PTRACE_O_EXITKILL`, so that it goes
+    /// on when we end.
+    pub(super) fn attach(id: pid_t) -> Result<(Self, Vec<pid_t>), WatchError> {
+        const WHAT: &str = "attach to the process";
+        let mut start = [0; 5];
+        let class = fs::File::open(format!("/proc/{id}/exe")).and_then(|mut file| file.read_exact(&mut start));
+        // The registers of a 32-bit program are not read here.
+        if class.is_ok() && start.ends_with(&[1]) {
+            return Err(WatchError::Failed("attach to a 32-bit process", libc::ENOTSUP as u32));
+        }
+        let (errors, _) = std::io::pipe().map_err(|_| failed(WHAT))?;
+        let options = libc::PTRACE_O_TRACECLONE | libc::PTRACE_O_TRACEEXEC;
+        let mut threads = BTreeSet::new();
+        // Again until none is new, as threads can be made meanwhile.
+        loop {
+            let mut more = false;
+            let listed = fs::read_dir(format!("/proc/{id}/task")).into_iter().flatten().flatten();
+            for thread in listed.filter_map(|entry| entry.file_name().to_str()?.parse::<pid_t>().ok()) {
+                if threads.contains(&thread) {
+                    continue;
+                }
+                // SAFETY: the options are a number in place of a pointer.
+                let seized =
+                    unsafe { libc::ptrace(libc::PTRACE_SEIZE, thread, null_mut::<c_void>(), options as usize) != -1 };
+                if seized {
+                    threads.insert(thread);
+                    more = true;
+                } else if threads.is_empty() && last_error() != libc::ESRCH as u32 {
+                    // Later ones may have ended, or be traced already, as a thread that a traced one made.
+                    return Err(failed(WHAT));
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        if threads.is_empty() {
+            return Err(WatchError::Failed(WHAT, libc::ESRCH as u32));
+        }
+        Ok((Self { id, attached: true, errors, time: None }, threads.into_iter().collect()))
+    }
+
+    /// Lets go of a stopped thread of an attached program, with this signal unless it is 0.
+    pub(super) fn detach(&self, thread: pid_t, signal: c_int) {
+        // SAFETY: the thread is stopped; one that was killed meanwhile makes the call fail.
+        unsafe { libc::ptrace(libc::PTRACE_DETACH, thread, null_mut::<c_void>(), signal as usize) };
+    }
+
+    /// The processor time of all threads so far.
+    pub(super) fn taken(&self) -> Option<Duration> {
+        self.time.or_else(|| clock(self.id))
     }
 
     /// Why the child could not become the program. Waits until that is known.
@@ -285,7 +341,7 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        if self.time.is_some() {
+        if self.attached || self.time.is_some() {
             return;
         }
         // SAFETY: the child has not been waited for, so the number is still its own.

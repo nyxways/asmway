@@ -1,9 +1,10 @@
 //! Stops the threads of a program at intervals.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use libc::{c_int, pid_t};
@@ -32,7 +33,73 @@ pub(crate) fn sample(
     seen: &mut dyn FnMut(Seen<'_>),
 ) -> Result<Sampled, WatchError> {
     let mut process = Process::start_traced(program)?;
-    watch(&mut process, interval, seen, None)
+    watch(&mut process, interval, seen, None, None)
+}
+
+/// Set when the person asks to stop watching a program that was not started here.
+static ASKED_TO_STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn ask_to_stop(_: c_int) {
+    ASKED_TO_STOP.store(true, Ordering::Relaxed);
+}
+
+/// Of a program that already ran.
+struct Attached {
+    threads: Vec<pid_t>,
+    duration: Duration,
+}
+
+pub(crate) fn sample_running(
+    id: u32,
+    duration: Duration,
+    interval: Duration,
+    seen: &mut dyn FnMut(Seen<'_>),
+) -> Result<Sampled, WatchError> {
+    const WHAT: &str = "attach to the process";
+    let id = pid_t::try_from(id).map_err(|_| WatchError::Failed(WHAT, libc::ESRCH as u32))?;
+    let (mut process, threads) = Process::attach(id)?;
+    ASKED_TO_STOP.store(false, Ordering::Relaxed);
+    // SAFETY: all of the structure is integers and pointers, so zero is a value of it.
+    let (mut action, mut before): (libc::sigaction, libc::sigaction) = unsafe { std::mem::zeroed() };
+    // So that Ctrl+C ends the watching and the report is still made. Without SA_RESTART, so that a wait ends.
+    action.sa_sigaction = ask_to_stop as extern "C" fn(c_int) as usize;
+    // SAFETY: both are live values, and the handler only stores a flag.
+    unsafe { libc::sigaction(libc::SIGINT, &action, &mut before) };
+    let sampled = watch(&mut process, interval, seen, None, Some(Attached { threads, duration }));
+    // SAFETY: puts back what was there.
+    unsafe { libc::sigaction(libc::SIGINT, &before, null_mut()) };
+    sampled
+}
+
+/// Stops each thread once more and lets it go.
+fn detach(process: &mut Process, threads: BTreeMap<pid_t, Thread>) {
+    let mut left: BTreeSet<pid_t> = threads.into_keys().collect();
+    let mut gone = BTreeSet::new();
+    for &thread in &left {
+        process.ask(thread);
+    }
+    while !left.is_empty() {
+        match process.wait() {
+            Ok(None) => {}
+            Ok(Some(Change::Ended(thread))) => {
+                left.remove(&thread);
+            }
+            Ok(Some(Change::Stopped(stop))) => {
+                // A thread that it made just now is traced too, and stops by itself.
+                if let Why::Thread(made) = stop.why
+                    && !gone.contains(&made)
+                {
+                    left.insert(made);
+                }
+                let signal = if let Why::Signal(signal) = stop.why { signal } else { 0 };
+                process.detach(stop.thread, signal);
+                left.remove(&stop.thread);
+                gone.insert(stop.thread);
+            }
+            // There is no thread left that we trace.
+            Err(_) => return,
+        }
+    }
 }
 
 pub(crate) fn sample_counted(
@@ -42,7 +109,7 @@ pub(crate) fn sample_counted(
 ) -> Result<(Sampled, Result<Counts, WatchError>), WatchError> {
     let mut process = Process::start_traced(program)?;
     let mut counting = Counting::start(process.id());
-    let sampled = watch(&mut process, interval, seen, counting.as_mut().ok())?;
+    let sampled = watch(&mut process, interval, seen, counting.as_mut().ok(), None)?;
     Ok((sampled, counting.map(Counting::finish)))
 }
 
@@ -182,28 +249,42 @@ impl Known {
     }
 }
 
-/// Lets the program run that has not been entered, and samples it until it ends.
+/// Samples the program until it ends. One that has not been entered is let run first; an attached one is watched for the
+/// time that was asked for, or until a wish to stop, and let go.
 fn watch(
     process: &mut Process,
     interval: Duration,
     seen: &mut dyn FnMut(Seen<'_>),
     mut counting: Option<&mut Counting>,
+    attached: Option<Attached>,
 ) -> Result<Sampled, WatchError> {
     let id = process.id();
     let timer = Timer::new()?;
-    process.enter()?;
+    if attached.is_none() {
+        process.enter()?;
+    }
     let mut known = Known { process: id, modules: BTreeMap::new(), mappings: Vec::new(), looked: None };
     known.look(seen);
-    let mut threads = BTreeMap::from([(id, Thread::new(id, id))]);
+    let listed = attached.as_ref().map_or_else(|| vec![id], |attached| attached.threads.clone());
+    let mut threads: BTreeMap<pid_t, Thread> =
+        listed.into_iter().map(|thread| (thread, Thread::new(id, thread))).collect();
     let mut stack = vec![0; STACK];
     let mut hits = Vec::new();
     let mut code = Copies::default();
     let mut random = 0x9e37_79b9_7f4a_7c15;
     let mut next = Instant::now();
     let started = Instant::now();
-    process.go_on(id, 0);
+    // Only what it takes while it is watched is its time here.
+    let before = if attached.is_some() { process.taken().unwrap_or_default() } else { Duration::ZERO };
+    let until = attached.as_ref().map(|attached| started + attached.duration);
+    if attached.is_none() {
+        process.go_on(id, 0);
+    }
     while process.time().is_none() {
         let now = Instant::now();
+        if until.is_some_and(|until| now >= until || ASKED_TO_STOP.load(Ordering::Relaxed)) {
+            break;
+        }
         if now >= next {
             for (&thread, state) in &mut threads {
                 if !state.asked && state.busy() {
@@ -261,7 +342,10 @@ fn watch(
             seen(Seen::Stopped(Stopped { address, registers, stack }));
         }
     }
-    let time = process.time().unwrap_or_default();
+    let time = process.taken().unwrap_or_default().saturating_sub(before);
+    if attached.is_some() && process.time().is_none() {
+        detach(process, threads);
+    }
     Ok(Sampled { modules: known.modules.into_values().collect(), hits, time })
 }
 

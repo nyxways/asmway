@@ -37,7 +37,7 @@ With Rust:
 cargo install --git https://github.com/NyxWays/asmway --locked asmway
 ```
 
-`profile`, `cycles` and `cache` run a program and work on x86-64 Windows and Linux. A Java program is profiled with `asmway profile app.jar -- java -jar app.jar`, with JDK 8 or newer (`--allocations` needs 11), and a .NET program with `asmway profile App.dll -- dotnet App.dll`, with .NET 5 or newer; `--no-inline` there gives the methods that the JIT inlines a time of their own (.NET 9 or newer). `--allocations` shows what such a program allocates in place of its time. A WebAssembly module is profiled with `asmway profile app.wasm -- wasmtime run app.wasm`. The other commands work on every system.
+`profile`, `cycles` and `cache` run a program and work on x86-64 Windows and Linux. A Java program is profiled with `asmway profile app.jar -- java -jar app.jar`, with JDK 8 or newer (`--allocations` needs 11), and a .NET program with `asmway profile App.dll -- dotnet App.dll`, with .NET 5 or newer; `--no-inline` there gives the methods that the JIT inlines a time of their own (.NET 9 or newer). `--allocations` shows what such a program allocates in place of its time. A WebAssembly module is profiled with `asmway profile app.wasm -- wasmtime run app.wasm`. A native, .NET or Java program that already runs is watched with `asmway profile <file> --pid <number>` and goes on afterwards (Java 9 or newer, with `jcmd` on PATH). The other commands work on every system.
 
 ## First steps
 

@@ -4,6 +4,7 @@ All notable changes to this project are written here. The format follows [Keep a
 
 ## [Unreleased]
 
+- `profile <program> --pid <number>` watches a native, .NET or Java program that already runs, for `--seconds` or until Ctrl+C, and lets it go on (x86-64 Windows and Linux).
 - A prototype reads the text that `dxc -dumpbin` writes of a DXIL shader (`dxc -Zi` for names and lines): `show` and `diff` see its loops and its reads of textures and buffers. `diff` of two shaders also says by inlined function what changed.
 - A prototype reads SPIR-V modules (`.spv`) the same way; a module of `dxc -spirv -fspv-debug=vulkan-with-source` says which function the code was inlined from.
 - The agent skill says how to use asmway on shaders; `asmway skill install` updates an installed one.

@@ -204,6 +204,7 @@ pub(crate) const COMMANDS: [Command; 17] = [
         what: "which functions and loops take the time",
         forms: &[
             "<program> [options] [-- <arguments>]",
+            "<program> --pid <number> [options]",
             "<jar or class> [options] -- java <arguments>",
             "<assembly> [options] -- dotnet <arguments>",
             "<module> [options] -- wasmtime run <module> <arguments>",
@@ -212,6 +213,8 @@ pub(crate) const COMMANDS: [Command; 17] = [
         ],
         options: &[
             ("--runs <number>", "how often it runs, once without it"),
+            ("--pid <number>", "watch this process, which already runs the program, in place of starting it"),
+            ("--seconds <number>", "how long --pid watches, 10 without it"),
             ("--callers <function>", "who called it, who called those, and so on"),
             ("--save <file>", "keep the times, for show and diff or to compare them with those of another build"),
             ("--counters", "with cache misses and branch mispredictions"),

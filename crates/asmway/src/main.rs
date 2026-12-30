@@ -3,6 +3,7 @@
 mod args;
 mod commands;
 mod compile;
+mod diagnostics;
 mod files;
 mod note;
 mod read;

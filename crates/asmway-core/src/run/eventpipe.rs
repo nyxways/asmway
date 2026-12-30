@@ -124,6 +124,8 @@ struct Trace {
     starts: BTreeSet<u64>,
     /// The last method of each id, which the map of offsets that follows is of.
     last: HashMap<u64, usize>,
+    /// The maps of the list at the end, by the id of the method that is listed after each.
+    listed: HashMap<u64, Vec<(u32, u32)>>,
     /// The file name of each module.
     modules: HashMap<u64, String>,
     /// By the name of the method whose code it went into.
@@ -171,15 +173,21 @@ impl Trace {
                 let token = reader.u32()?;
                 let tier = (reader.u32()? >> 7) & 7;
                 let (namespace, name) = (reader.text()?, reader.text()?);
+                let map = if *event == 144 { self.listed.remove(&id) } else { None };
                 // At the end, those that are still there are listed again.
                 if self.starts.insert(start) {
                     self.last.insert(id, self.methods.len());
                     let name = format!("{namespace}.{name}");
-                    self.methods.push(Jitted { id, tier, start, size, module, token, name, il: Vec::new() });
+                    let il = map.unwrap_or_default();
+                    self.methods.push(Jitted { id, tier, start, size, module, token, name, il });
+                } else if let Some(map) = map
+                    && let Some(method) = self.methods.iter_mut().rfind(|method| method.start == start)
+                {
+                    method.il = map;
                 }
             }
-            // Only while the program runs is this written after the method that it is of.
-            (RUNTIME, 190) => {
+            // While the program runs this follows the method that it is of, in the list at the end it comes before it.
+            (RUNTIME, 190) | (RUNDOWN, 150) => {
                 let id = reader.u64()?;
                 reader.u64()?;
                 reader.u8()?;
@@ -195,7 +203,9 @@ impl Trace {
                     }
                 }
                 map.sort_unstable();
-                if let Some(method) = self.last.get(&id).and_then(|&at| self.methods.get_mut(at)) {
+                if *event == 150 {
+                    self.listed.insert(id, map);
+                } else if let Some(method) = self.last.get(&id).and_then(|&at| self.methods.get_mut(at)) {
                     method.il = map;
                 }
             }
@@ -596,6 +606,22 @@ mod tests {
         assert_eq!(paths.stopped_in(), ["crt.dll".to_owned(), "no module".to_owned()].into());
         assert_eq!(allocations(&trace(), &image, "a.dll"), Some(Vec::new()));
         assert!(read(b"Nettrace", &image, "a.dll", &stops, Unwinder::default(), &[], code).is_none());
+    }
+
+    #[test]
+    fn the_list_at_the_end_gives_a_map_before_its_method() {
+        let mut trace = Trace::default();
+        trace.kinds.insert(1, (RUNDOWN.to_owned(), 150));
+        trace.kinds.insert(2, (RUNDOWN.to_owned(), 144));
+        let mut map = [1u64, 0].map(u64::to_le_bytes).concat();
+        map.extend([0, 1, 0]);
+        map.extend([4u32, 8].map(u32::to_le_bytes).concat());
+        let mut load = [1u64, 7, 0x5000].map(u64::to_le_bytes).concat();
+        load.extend([0x100u32, 0x0600_0002, 0].map(u32::to_le_bytes).concat());
+        load.extend(wide("A"));
+        load.extend(wide("F"));
+        assert!(trace.event(1, 0, &map).is_some() && trace.event(2, 0, &load).is_some());
+        assert_eq!(trace.methods.iter().map(|method| method.il.clone()).collect::<Vec<_>>(), [[(8, 4)]]);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use asmway_core::model::Image;
 use asmway_core::run::alloc::Allocation;
@@ -17,6 +17,7 @@ use asmway_core::run::unwind::{Table, Unwinder};
 use asmway_core::run::{jvm, wasmtime};
 use asmway_watch::{Module, Program, Sampled, Seen, WatchError};
 
+use crate::diagnostics::Session;
 use crate::watch::{ReadModules, name_functions};
 
 /// Seldom, so that the run is not disturbed: only its processor time is wanted of the watcher.
@@ -130,22 +131,38 @@ pub(crate) fn dotnet(
         }
     }
     let watched = watch(&program, explain);
-    let read = watched.and_then(|watched| {
-        let (run, unwinder, modules) = (&watched.run, watched.unwinder(), watched.modules());
-        let copied = |address, size| watched.code(address, size);
-        let trace = recording_of(&recording)?;
-        let (samples, mut paths, found) =
-            eventpipe::read(&trace, image, file, &watched.stops, unwinder, &modules, copied)
-                .ok_or_else(|| "could not read what the runtime recorded".to_owned())?;
-        name_functions(&mut paths, &run.modules, &mut kept.modules);
-        for (method, methods) in found {
-            kept.inlined.entry(method).or_default().extend(methods);
-        }
-        Ok((samples, paths, run.time))
-    });
+    let read = watched.and_then(|watched| dotnet_read(&watched, &recording_of(&recording)?, image, file, kept));
     // What is left behind is in the folder for temporary files.
     let _ = fs::remove_dir_all(&folder);
     read
+}
+
+fn dotnet_read(watched: &Watched, trace: &[u8], image: &Image, file: &str, kept: &mut Kept) -> Result<Run, String> {
+    let (run, unwinder, modules) = (&watched.run, watched.unwinder(), watched.modules());
+    let copied = |address, size| watched.code(address, size);
+    let (samples, mut paths, found) = eventpipe::read(trace, image, file, &watched.stops, unwinder, &modules, copied)
+        .ok_or_else(|| "could not read what the runtime recorded".to_owned())?;
+    name_functions(&mut paths, &run.modules, &mut kept.modules);
+    for (method, methods) in found {
+        kept.inlined.entry(method).or_default().extend(methods);
+    }
+    Ok((samples, paths, run.time))
+}
+
+/// As `dotnet`, of a process that already runs, for `duration`.
+pub(crate) fn dotnet_running(
+    process: u32,
+    duration: Duration,
+    image: &Image,
+    file: &str,
+    kept: &mut Kept,
+    explain: impl Fn(&WatchError) -> String,
+) -> Result<Run, String> {
+    let session = Session::start(process, "Microsoft-Windows-DotNETRuntime", 0x21018)?;
+    let watched = watch_running(process, duration, explain);
+    // Ended also when the watching failed, so that the runtime stops recording.
+    let trace = session.stop();
+    dotnet_read(&watched?, &trace?, image, file, kept)
 }
 
 /// One run of `command`, which has wasmtime run the module `file`.
@@ -242,6 +259,18 @@ impl Watched {
 }
 
 fn watch(program: &Program, explain: impl Fn(&WatchError) -> String) -> Result<Watched, String> {
+    keep(|seen| asmway_watch::sample(program, INTERVAL, seen), explain)
+}
+
+fn watch_running(process: u32, duration: Duration, explain: impl Fn(&WatchError) -> String) -> Result<Watched, String> {
+    keep(|seen| asmway_watch::sample_running(process, duration, INTERVAL, seen), explain)
+}
+
+/// What `sampled` shows, kept until the run is over.
+fn keep(
+    sampled: impl FnOnce(&mut dyn FnMut(Seen<'_>)) -> Result<Sampled, WatchError>,
+    explain: impl Fn(&WatchError) -> String,
+) -> Result<Watched, String> {
     let (mut stops, mut code, mut loaded) = (Vec::new(), BTreeMap::new(), Vec::new());
     let mut keep = |seen: Seen<'_>| match seen {
         Seen::Module(module) => loaded.push(module.clone()),
@@ -254,7 +283,7 @@ fn watch(program: &Program, explain: impl Fn(&WatchError) -> String) -> Result<W
             stops.push(Stop { address: stopped.address, registers: stopped.registers, stack });
         }
     };
-    let run = asmway_watch::sample(program, INTERVAL, &mut keep).map_err(|e| explain(&e))?;
+    let run = sampled(&mut keep).map_err(|e| explain(&e))?;
     Ok(Watched { run, stops, code, loaded })
 }
 
@@ -294,6 +323,98 @@ fn with_agent<T>(
             read(&String::from_utf8_lossy(&text)).ok_or_else(|| "could not read what the agent wrote".to_owned())
         });
     // What is left behind is in the folder for temporary files. The JVM has the library no longer.
+    let _ = fs::remove_dir_all(&folder);
+    read
+}
+
+/// The agent as a file for a JVM that already runs. Windows keeps a library that is loaded, so there it has one file that
+/// stays in the folder of this user.
+#[cfg(windows)]
+fn agent_for(_process: u32, _folder: &Path) -> Result<PathBuf, String> {
+    let bytes = asmway_watch::JVM_AGENT;
+    let sum = bytes
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |sum, &byte| (sum ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3));
+    let agent = env::temp_dir().join(format!("asmway-agent-{sum:016x}.dll"));
+    if fs::read(&agent).is_ok_and(|there| there == bytes) {
+        return Ok(agent);
+    }
+    fs::write(&agent, bytes).map_err(|e| format!("{}: {e}", agent.display()))?;
+    Ok(agent)
+}
+
+/// The agent as a file for a JVM that already runs. With `sudo` the JVM is of another user than we are, so the folder is
+/// made that user's: the agent writes there.
+#[cfg(unix)]
+fn agent_for(process: u32, folder: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{MetadataExt, chown};
+
+    let agent = folder.join("agent.so");
+    fs::write(&agent, asmway_watch::JVM_AGENT).map_err(|e| format!("{}: {e}", agent.display()))?;
+    let user = fs::metadata(format!("/proc/{process}")).map_err(|_| "there is no such process".to_owned())?.uid();
+    for path in [folder, &agent] {
+        chown(path, Some(user), None).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(agent)
+}
+
+/// A folder that was not there before, as its owner may be changed.
+fn new_folder() -> Result<PathBuf, String> {
+    let unique = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let folder = env::temp_dir().join(format!("asmway-{}-{unique}", std::process::id()));
+    fs::create_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    Ok(folder)
+}
+
+/// Has the running JVM `process` load the agent with `options`, and gives what `jcmd` said.
+fn load_agent(process: u32, agent: &Path, options: &str) -> Result<String, String> {
+    let jcmd = env::var_os("JAVA_HOME")
+        .map(|home| Path::new(&home).join("bin").join(if cfg!(windows) { "jcmd.exe" } else { "jcmd" }))
+        .filter(|jcmd| jcmd.is_file())
+        .map_or_else(|| find("jcmd"), Ok)?;
+    let mut command = Command::new(&jcmd);
+    command.arg(process.to_string()).arg("JVMTI.agent_load");
+    // Quoted for jcmd, which splits at spaces.
+    command.arg(format!("\"{}\"", agent.display())).arg(format!("\"{options}\""));
+    let out = command.output().map_err(|e| format!("{}: {e}", jcmd.display()))?;
+    let said = [out.stdout, out.stderr].concat();
+    Ok(String::from_utf8_lossy(&said).trim().to_owned())
+}
+
+/// As `java`, of a JVM that already runs, for `duration`.
+pub(crate) fn java_running(
+    process: u32,
+    duration: Duration,
+    image: &Image,
+    explain: impl Fn(&WatchError) -> String,
+) -> Result<Run, String> {
+    if asmway_watch::JVM_AGENT.is_empty() {
+        return Err("this asmway was built without the agent of the JVM".to_owned());
+    }
+    let folder = new_folder()?;
+    let report = folder.join("jvm.txt");
+    let agent = agent_for(process, &folder)?;
+    let said = load_agent(process, &agent, &format!("code,{}", report.display()))?;
+    let read = if report.is_file() {
+        let watched = watch_running(process, duration, explain);
+        // Ended also when the watching failed, so that the agent stops writing.
+        let stopped = load_agent(process, &agent, "stop");
+        watched.and_then(|watched| {
+            stopped?;
+            let text = fs::read(&report).map_err(|e| format!("{}: {e}", report.display()))?;
+            let copied = |address, size| watched.code(address, size);
+            let text = String::from_utf8_lossy(&text);
+            let (samples, mut paths) =
+                jvm::read(&text, image, &watched.stops, watched.unwinder(), &watched.modules(), copied)
+                    .ok_or_else(|| "could not read what the agent wrote".to_owned())?;
+            name_functions(&mut paths, &watched.run.modules, &mut BTreeMap::new());
+            Ok((samples, paths, watched.run.time))
+        })
+    } else {
+        // Its stack of calls says nothing to the one who reads.
+        let said = said.lines().filter(|line| !line.trim_start().starts_with("at ")).collect::<Vec<_>>().join("\n");
+        Err(format!("the JVM did not load the agent; it has to be Java 9 or newer. jcmd said:\n{said}"))
+    };
     let _ = fs::remove_dir_all(&folder);
     read
 }

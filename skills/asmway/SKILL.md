@@ -47,6 +47,7 @@ This is the code the compiler made, not what the JIT runs: say nothing of speed 
 
 ```sh
 asmway profile old/app.exe --save old.json -- <arguments>     # functions and loops that take the time
+asmway profile app.exe --pid <number> --seconds 10            # one that already runs, which goes on afterwards
 asmway profile old.json --callers <function>                  # who brought that time
 asmway show old/app.exe <function> --profile old.json --hot   # the hot loops and branches
 asmway why old/app.exe <function> @1f                         # where the values of an instruction come from
@@ -55,6 +56,7 @@ asmway cycles old/app.exe new/app.exe --runs 30 -- <arguments>  # whether it is 
 ```
 
 - Java: give `profile` the file that the command runs, and the whole `java` command after `--`. The program has to end by itself.
+- A server or a game that already runs: `--pid` in place of a command, for native, .NET and Java (9 or newer, with `jcmd` of a JDK on PATH) programs, not wasmtime. Give the file of the build that the process runs. On Linux it may need `sudo`. Java says on the program's standard error that an agent was loaded.
 - .NET: a method that the JIT inlined has its time in its caller; the report lists what was inlined where, and `profile --no-inline` (.NET 9 or newer) gives each its own, in a slower run that is not the program as it is. Build before profiling: `dotnet run` is refused.
 - Names of `coreclr.dll`, `ucrtbase.dll` and other files of Microsoft, or of `libc.so.6` and other stripped libraries of Linux: `asmway symbols <that file>` once; `profile` writes these commands under a report that has addresses. It gets those of .NET (`libcoreclr.so`, `libclrjit.so`) too, of Ubuntu from its debug package, which is not installed. Addresses in `libjvm.so` that it finds nothing for: install the debug package of the JDK, such as `openjdk-8-dbg`.
 - `profile` first: work on what takes the time. It counts the time of the program itself, not of processes it starts or waits for; when a command is slow and its profile is small, look there.

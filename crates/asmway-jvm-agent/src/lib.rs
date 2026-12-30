@@ -1,4 +1,5 @@
-//! The agent that `asmway profile` loads into a JVM with `-agentpath:<this>=<file>`. It writes to the file, line by
+//! The agent that `asmway profile` loads into a JVM with `-agentpath:<this>=<file>`, or into one that already runs
+//! with `jcmd <process> JVMTI.agent_load`. It writes to the file, line by
 //! line with tabs between the parts:
 //!
 //! - `C address size`: code of a compiled method,
@@ -17,6 +18,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Write as _;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// A pointer to a pointer to a table of functions, as both `JavaVM` and `jvmtiEnv` are.
@@ -42,6 +44,9 @@ const GET_LOADED_CLASSES: usize = 78;
 const GET_METHOD_LOCATION: usize = 71;
 const GET_STACK_TRACE: usize = 104;
 const SET_EVENT_CALLBACKS: usize = 122;
+const DISPOSE_ENVIRONMENT: usize = 127;
+/// `JNI_VERSION_1_6`.
+const VERSION_OF_JNI: i32 = 0x0001_0006;
 const GENERATE_EVENTS: usize = 123;
 const ADD_CAPABILITIES: usize = 142;
 const SET_HEAP_SAMPLING_INTERVAL: usize = 156;
@@ -114,7 +119,9 @@ struct Output {
     named: HashSet<usize>,
 }
 
-static OUTPUT: OnceLock<Mutex<Output>> = OnceLock::new();
+static OUTPUT: Mutex<Option<Output>> = Mutex::new(None);
+/// The environment that sends the events, so that they can be ended.
+static ENVIRONMENT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 /// The size of the `ConstMethod` of HotSpot, behind which the bytecode of a method lies.
 static CONST_METHOD: OnceLock<Option<usize>> = OnceLock::new();
@@ -254,8 +261,10 @@ impl Output {
 
 /// Runs `with` on the output, when it is there and no earlier use of it failed.
 fn output(with: impl FnOnce(&mut Output)) {
-    if let Some(Ok(mut output)) = OUTPUT.get().map(Mutex::lock) {
-        with(&mut output);
+    if let Ok(mut output) = OUTPUT.lock()
+        && let Some(output) = output.as_mut()
+    {
+        with(output);
     }
 }
 
@@ -435,6 +444,72 @@ pub unsafe extern "system" fn Agent_OnLoad(vm: Env, options: *const c_char, _res
     }
     // SAFETY: as the caller says.
     let options = unsafe { CStr::from_ptr(options) }.to_string_lossy();
+    // SAFETY: as the caller says.
+    unsafe { load(vm, &options) }
+}
+
+/// As `Agent_OnLoad`, in a JVM that already runs. With the options `stop` it ends what an earlier call began.
+///
+/// # Safety
+///
+/// Called by the JVM, with its `JavaVM` and a text that ends in 0 or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Agent_OnAttach(vm: Env, options: *const c_char, _reserved: *mut c_void) -> i32 {
+    if options.is_null() {
+        return 1;
+    }
+    // SAFETY: as the caller says.
+    let options = unsafe { CStr::from_ptr(options) }.to_string_lossy();
+    if options == "stop" {
+        // SAFETY: as the caller says.
+        unsafe { stop() };
+        return 0;
+    }
+    // SAFETY: as the caller says.
+    let failed = unsafe { load(vm, &options) };
+    let env: Env = ENVIRONMENT.load(Ordering::Acquire).cast_const().cast();
+    if failed != 0 || env.is_null() {
+        return 1;
+    }
+    let mut jni: Env = std::ptr::null();
+    // SAFETY: the thread that attaches an agent is one of the JVM's, so `GetEnv` gives it its JNI environment. The other
+    // types are those of the functions.
+    unsafe {
+        let get: unsafe extern "system" fn(Env, *mut Env, i32) -> i32 = function(vm, 7);
+        if get(vm, &mut jni, VERSION_OF_JNI) != 0 {
+            return 1;
+        }
+        // What was there before: there is no VMInit now, and the code that was compiled is told again.
+        started(env, jni, std::ptr::null_mut());
+        let generate: unsafe extern "system" fn(Env, u32) -> i32 = function(env, GENERATE_EVENTS);
+        generate(env, COMPILED_METHOD_LOAD);
+    }
+    0
+}
+
+/// Ends the events and closes the file.
+///
+/// # Safety
+///
+/// Called by a thread of the JVM.
+unsafe fn stop() {
+    let env: Env = ENVIRONMENT.swap(std::ptr::null_mut(), Ordering::AcqRel).cast_const().cast();
+    if !env.is_null() {
+        // SAFETY: the environment was not disposed of yet, as it was taken out above.
+        unsafe {
+            let dispose: unsafe extern "system" fn(Env) -> i32 = function(env, DISPOSE_ENVIRONMENT);
+            dispose(env);
+        }
+    }
+    if let Ok(mut output) = OUTPUT.lock() {
+        *output = None;
+    }
+}
+
+/// # Safety
+///
+/// `vm` is the `JavaVM`.
+unsafe fn load(vm: Env, options: &str) -> i32 {
     let Some((what, path)) = options.split_once(',') else { return 1 };
     let allocations = what == "alloc";
     let mut env: Env = std::ptr::null();
@@ -456,7 +531,10 @@ pub unsafe extern "system" fn Agent_OnLoad(vm: Env, options: *const c_char, _res
         }
         // Only now: without the file asmway knows that this JVM cannot do what was asked.
         let Ok(file) = File::create(path) else { return 1 };
-        let _ = OUTPUT.set(Mutex::new(Output { file, named: HashSet::new() }));
+        if let Ok(mut output) = OUTPUT.lock() {
+            *output = Some(Output { file, named: HashSet::new() });
+        }
+        ENVIRONMENT.store(env.cast_mut().cast(), Ordering::Release);
         let number: unsafe extern "system" fn(Env, *mut i32) -> i32 = function(env, GET_VERSION_NUMBER);
         let mut version = 0;
         number(env, &mut version);

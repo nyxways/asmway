@@ -39,6 +39,7 @@ use crate::{runtime, symbols};
 const INTERVAL: Duration = Duration::from_millis(1);
 const FUNCTIONS: usize = 20;
 const RUNS: usize = 15;
+const WATCHED: u64 = 10;
 /// Instructions of one traced call.
 const STEPS: usize = 200_000;
 /// Instructions of one call with all that it calls, for `waste`.
@@ -78,6 +79,7 @@ fn program(path: &str, args: &Args) -> Result<Program, String> {
 fn explain(error: &WatchError) -> String {
     match error {
         WatchError::System => "programs can only be watched on x86-64 Windows and Linux so far".to_owned(),
+        WatchError::Failed(what, code) if what.starts_with("attach") => format!("could not {what}: {}", refused(*code)),
         WatchError::Failed(what, code) => format!("could not {what}: error {code}"),
         WatchError::NoCore(core) => format!("this machine has no core {core}"),
         WatchError::NotReached => "the program ended without calling the function".to_owned(),
@@ -89,10 +91,29 @@ fn explain(error: &WatchError) -> String {
     }
 }
 
+/// Why the system does not let a process be watched.
+fn refused(code: u32) -> String {
+    // ERROR_ACCESS_DENIED and ERROR_INVALID_PARAMETER of Windows, EPERM and ESRCH of Linux.
+    match (cfg!(windows), code) {
+        (true, 5) => "this account may not; run asmway as an administrator".to_owned(),
+        (true, 87) | (false, 3) => "there is no such process".to_owned(),
+        (false, 1) => {
+            "the system does not allow it; run asmway with sudo, or set kernel.yama.ptrace_scope to 0".to_owned()
+        }
+        _ => format!("error {code}"),
+    }
+}
+
 /// The name under which the running program is listed. Linux lists the file that a link leads to.
 fn own_name(path: &str) -> String {
     let real = if cfg!(windows) { None } else { fs::canonicalize(path).ok() };
     file_name(real.as_deref().unwrap_or(Path::new(path)))
+}
+
+/// Whether `module` is a file of the name `own` whose bytes are not those of `given`.
+fn another_build(module: &Path, given: &Path, own: &str) -> bool {
+    file_name(module).eq_ignore_ascii_case(own)
+        && matches!((fs::read(module), fs::read(given)), (Ok(there), Ok(here)) if there != here)
 }
 
 fn file_name(path: &Path) -> String {
@@ -114,6 +135,31 @@ fn placed(hits: &[u64], modules: &[Module], own: &str, image_base: u64) -> Sampl
         *count += 1;
     }
     samples
+}
+
+/// The process of `--pid` and how long to watch it.
+fn running(args: &Args) -> Result<Option<(u32, Duration)>, String> {
+    let number = |name: &str| {
+        let text = args.value(name)?;
+        Some(text.parse::<u32>().ok().filter(|&n| n > 0).ok_or_else(|| format!("{name} needs a number above 0")))
+    };
+    let Some(process) = number("--pid").transpose()? else {
+        return match args.value("--seconds") {
+            Some(_) => Err("--seconds goes with --pid".to_owned()),
+            None => Ok(None),
+        };
+    };
+    // What says how a program is started says nothing of one that runs.
+    if let Some(other) =
+        ["--runs", "--cores", "--counters", "--allocations", "--no-inline"].iter().find(|o| args.has(o))
+    {
+        return Err(format!("{other} does not go with --pid"));
+    }
+    if !args.after.is_empty() {
+        return Err("--pid watches a program that already runs, so it takes no command after --".to_owned());
+    }
+    let seconds = number("--seconds").transpose()?.map_or(WATCHED, u64::from);
+    Ok(Some((process, Duration::from_secs(seconds))))
 }
 
 fn counters_left_out(error: &WatchError) -> String {
@@ -293,6 +339,10 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
         return Err("--no-inline goes with .NET programs".to_owned());
     }
     let managed = image.arch.is_stack();
+    let attached = running(args)?;
+    if image.arch == Arch::Wasm && attached.is_some() {
+        return Err("--pid does not go with WebAssembly modules".to_owned());
+    }
     if managed && args.has("--counters") {
         return Err("--counters goes with native programs".to_owned());
     }
@@ -303,10 +353,17 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
     for _ in 0..runs {
         let Some(program) = &program else {
             let cores = args.value("--cores").map(cores).transpose()?;
-            let (hits, paths, run_time) = match image.arch {
-                Arch::Jvm => runtime::java(&args.after, image, cores, explain)?,
-                Arch::Wasm => runtime::wasm(&args.after, image, path, cores, explain)?,
-                _ => runtime::dotnet(&args.after, image, &own, cores, args.has("--no-inline"), &mut kept, explain)?,
+            let (hits, paths, run_time) = match (image.arch, attached) {
+                (Arch::Jvm, Some((process, duration))) => runtime::java_running(process, duration, image, explain)?,
+                (Arch::Jvm, None) => runtime::java(&args.after, image, cores, explain)?,
+                (Arch::Wasm, _) => runtime::wasm(&args.after, image, path, cores, explain)?,
+                (_, Some((process, duration))) => {
+                    runtime::dotnet_running(process, duration, image, &own, &mut kept, explain)?
+                }
+                (_, None) => {
+                    let no_inline = args.has("--no-inline");
+                    runtime::dotnet(&args.after, image, &own, cores, no_inline, &mut kept, explain)?
+                }
             };
             samples.add(&hits);
             if args.has("--save") {
@@ -323,10 +380,22 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
             counted = Some((counters, run.modules.clone()));
             (run, paths)
         } else {
-            let watch = |seen: &mut dyn FnMut(Seen<'_>)| asmway_watch::sample(program, INTERVAL, seen);
+            let watch = |seen: &mut dyn FnMut(Seen<'_>)| match attached {
+                Some((process, duration)) => asmway_watch::sample_running(process, duration, INTERVAL, seen),
+                None => asmway_watch::sample(program, INTERVAL, seen),
+            };
             let (watched, paths) = with_paths(&own, image.base, watch);
             (watched.map_err(|e| explain(&e))?, paths)
         };
+        if let Some((process, _)) = attached
+            && !run.modules.iter().any(|module| file_name(&module.path).eq_ignore_ascii_case(&own))
+        {
+            return Err(format!("process {process} has not loaded {own}"));
+        }
+        // The addresses of another build would name the wrong functions.
+        if attached.is_some() && run.modules.iter().any(|module| another_build(&module.path, &program.path, &own)) {
+            return Err(format!("the {own} of the process is another build than the file that was given"));
+        }
         name_functions(&mut paths, &run.modules, &mut kept.modules);
         let hits = placed(&run.hits, &run.modules, &own, image.base);
         samples.add(&hits);
@@ -598,6 +667,21 @@ mod tests {
         let levels = vec![Level { bytes: 128 << 10, ways: 8 }, LEVELS[1], Level { bytes: 8 << 20, ways: 16 }];
         assert_eq!(model(&found), Caches { line: 128, levels });
         assert_eq!(model(&[]), Caches { line: 64, levels: LEVELS.to_vec() });
+    }
+
+    #[test]
+    fn what_goes_with_a_process_that_runs() {
+        let asked = |text: &str| {
+            let words: Vec<String> = text.split(' ').map(str::to_owned).collect();
+            running(&crate::args::parse(&words, crate::commands::command("profile")?)?)
+        };
+        assert_eq!(asked("a"), Ok(None));
+        assert_eq!(asked("a --pid 7"), Ok(Some((7, Duration::from_secs(10)))));
+        assert_eq!(asked("a --pid 7 --seconds 2"), Ok(Some((7, Duration::from_secs(2)))));
+        assert_eq!(asked("a --seconds 2"), Err("--seconds goes with --pid".to_owned()));
+        assert_eq!(asked("a --pid x"), Err("--pid needs a number above 0".to_owned()));
+        assert_eq!(asked("a --pid 7 --runs 3"), Err("--runs does not go with --pid".to_owned()));
+        assert!(asked("a --pid 7 -- b").is_err_and(|error| error.contains("after --")));
     }
 
     #[test]

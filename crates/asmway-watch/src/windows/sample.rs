@@ -5,12 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::ptr::{null, null_mut, without_provenance_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HMODULE, STILL_ACTIVE, WAIT_OBJECT_0,
 };
+use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64, GetThreadContext, ReadProcessMemory,
 };
@@ -23,6 +25,7 @@ use windows_sys::Win32::System::Threading::{
     THREAD_GET_CONTEXT, THREAD_PRIORITY_HIGHEST, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
     TIMER_ALL_ACCESS, WaitForMultipleObjects,
 };
+use windows_sys::core::BOOL;
 
 use super::etw::Counting;
 use super::process::{Handle, Process, failed};
@@ -116,7 +119,37 @@ pub(crate) fn sample(
     interval: Duration,
     seen: &mut dyn FnMut(Seen<'_>),
 ) -> Result<Sampled, WatchError> {
-    watch(&Process::start(program)?, interval, seen)
+    watch(&Process::start(program)?, interval, None, seen)
+}
+
+/// Set when the person asks to stop watching a program that was not started here.
+static ASKED_TO_STOP: AtomicBool = AtomicBool::new(false);
+
+/// SAFETY: called by the system on a thread of its own; it only stores a flag and waits.
+unsafe extern "system" fn ask_to_stop(_: u32) -> BOOL {
+    ASKED_TO_STOP.store(true, Ordering::Relaxed);
+    // WHY: when the console is closed, the system ends us as soon as this returns. The stops under way take far less.
+    std::thread::sleep(Duration::from_millis(500));
+    1
+}
+
+pub(crate) fn sample_running(
+    id: u32,
+    duration: Duration,
+    interval: Duration,
+    seen: &mut dyn FnMut(Seen<'_>),
+) -> Result<Sampled, WatchError> {
+    let process = Process::open(id)?;
+    ASKED_TO_STOP.store(false, Ordering::Relaxed);
+    // WHY: ending between the suspension and the resumption of a thread would leave it suspended for good.
+    // SAFETY: the handler has the type that is asked for and lives as long as the program.
+    if unsafe { SetConsoleCtrlHandler(Some(ask_to_stop), 1) } == 0 {
+        return Err(failed("attach to the process"));
+    }
+    let sampled = watch(&process, interval, Some(duration), seen);
+    // SAFETY: removes what was added above.
+    unsafe { SetConsoleCtrlHandler(Some(ask_to_stop), 0) };
+    sampled
 }
 
 pub(crate) fn sample_counted(
@@ -132,27 +165,42 @@ pub(crate) fn sample_counted(
         process.leave_first_core();
     }
     let counting = Counting::start(process.id(), process.main_thread_id());
-    let sampled = watch(&process, interval, seen)?;
+    let sampled = watch(&process, interval, None, seen)?;
     let counts = counting.and_then(|counting| counting.finish(sampled.time));
     Ok((sampled, counts))
 }
 
-/// Lets the started program run, and samples it until it ends.
-fn watch(process: &Process, interval: Duration, seen: &mut dyn FnMut(Seen<'_>)) -> Result<Sampled, WatchError> {
+/// Lets a started program run, and samples the program until it ends, or for `duration`.
+fn watch(
+    process: &Process,
+    interval: Duration,
+    duration: Option<Duration>,
+    seen: &mut dyn FnMut(Seen<'_>),
+) -> Result<Sampled, WatchError> {
     let timer = timer()?;
     // SAFETY: the handle of the calling thread is always there. A failure only means more waiting.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
     let mut sampling = Sampling { process: process.raw().addr(), ..Sampling::default() };
     // SAFETY: every x86-64 processor has the instruction.
     let started = (Instant::now(), unsafe { _rdtsc() });
+    // Only what it takes while it is watched is its time here.
+    let before = if duration.is_some() {
+        // It has loaded its modules, which the first stops need.
+        add_modules(process.raw(), &mut sampling.modules, seen);
+        process.cycles()?
+    } else {
+        0
+    };
     process.resume()?;
-    let ended = sampling.run(process, &timer, interval, seen);
+    let until = duration.map(|duration| started.0 + duration);
+    let ended = sampling.run(process, &timer, interval, until, seen);
     // A helper holds the program's handle until it reports, so the reports are taken before the program is let go.
     sampling.drain(seen);
     ended?;
     // SAFETY: as above.
     let clock = unsafe { _rdtsc() }.saturating_sub(started.1).max(1);
-    let time = started.0.elapsed().mul_f64(process.cycles()? as f64 / clock as f64);
+    let taken = process.cycles()?.saturating_sub(before);
+    let time = started.0.elapsed().mul_f64(taken as f64 / clock as f64);
     Ok(Sampled { modules: sampling.modules.into_values().collect(), hits: sampling.hits, time })
 }
 
@@ -170,12 +218,13 @@ struct Sampling {
 }
 
 impl Sampling {
-    /// Stops the threads at each tick, until the program ends.
+    /// Stops the threads at each tick, until the program ends, or until `until` or a wish to stop.
     fn run(
         &mut self,
         process: &Process,
         timer: &Handle,
         interval: Duration,
+        until: Option<Instant>,
         seen: &mut dyn FnMut(Seen<'_>),
     ) -> Result<(), WatchError> {
         let mut threads_due = Due::new(THREADS_EVERY);
@@ -184,6 +233,9 @@ impl Sampling {
         let mut random = 0x9e37_79b9_7f4a_7c15;
         while !ended_before_tick(process, timer, due_time(interval, &mut random))? {
             let now = Instant::now();
+            if until.is_some_and(|until| now >= until || ASKED_TO_STOP.load(Ordering::Relaxed)) {
+                break;
+            }
             if threads_due.take(now, false) {
                 self.threads.clear_ended(process.raw());
             }
