@@ -4,7 +4,14 @@ All notable changes to this project are written here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-30
+
+### Added
+
 - `show <file>` without a function lists the instructions, share and loops of each function, the largest first; of a shader by the function that the code was inlined from.
+
+### Fixed
+
 - `profile` of a shader says that it cannot be run, instead of asking for a `dotnet` command.
 
 ## [0.8.0] - 2026-12-30
