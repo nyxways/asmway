@@ -1,6 +1,6 @@
 ---
 name: asmway
-description: "Analyzes compiled code with the asmway command: the machine code of native builds (exe, dll, ELF, object, rlib, wasm) and the bytecode of Java and Kotlin (class, jar) and of C# and other .NET languages (dll with IL). Compares two builds, follows who calls a function or reads a field, finds unused code, and shows where a native, Java, .NET or wasmtime program spends its time. Use when making a program faster, when checking what a source change did to the compiled code, when asking why a loop is slow or not vectorized, when looking for allocations, boxing, garbage or wasted memory, and when looking into a jar, a mod or a .NET assembly."
+description: "Analyzes compiled code with the asmway command: the machine code of native builds (exe, dll, ELF, object, rlib, wasm), the bytecode of Java and Kotlin (class, jar) and of C# and other .NET languages (dll with IL), and GPU shaders (SPIR-V modules, DXIL disassembly). Compares two builds, follows who calls a function or reads a field, finds unused code, and shows where a native, Java, .NET or wasmtime program spends its time. Use when making a program faster, when checking what a source change did to the compiled code, when asking why a loop is slow or not vectorized, when looking for allocations, boxing, garbage or wasted memory, and when looking into a jar, a mod or a .NET assembly, and when checking what a change did to a shader."
 ---
 
 # asmway
@@ -10,6 +10,19 @@ Build with optimization and debug information, or most functions have no name (R
 An object file or rlib keeps the names of its functions without debug information: when a program has none, read those, not the assembly text (`.s`). Where a build's names say nothing, a `.names` file beside it (`app.names` for `app.exe`) gives the real ones: copy and keep it with the build.
 
 `asmway help <command>` has the options and an example.
+
+## Shaders
+
+A SPIR-V module (`.spv`) is read as it is; of DXIL give the text of `dxc -dumpbin a.dxil -Fc a.ll`. `find`, `show` and `diff` work: loops, reads of textures and buffers, and calls of functions that were not inlined. This is a prototype.
+
+```sh
+dxc -spirv -fspv-debug=vulkan-with-source -T ps_6_0 -E main -Fo a.spv a.hlsl   # lines, and which function was inlined
+dxc -Zi -Qembed_debug -T ps_6_0 -E main -Fo a.dxil a.hlsl && dxc -dumpbin a.dxil -Fc a.ll
+asmway diff old.spv new.spv       # what changed; with inlined functions, also a table by function
+asmway show a.spv <function> --full
+```
+
+Without debug information there are names of functions only where the compiler kept them, and no lines. The driver compiles this further: say nothing of speed or registers from it, measure on the GPU. Do not compare counts of SPIR-V with those of DXIL.
 
 ## Java, Kotlin and C#
 

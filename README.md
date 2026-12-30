@@ -2,7 +2,7 @@
 
 Compares the machine code of two builds and says what the source change did to it. It also shows one build and watches a run.
 
-It reads x86-64 and AArch64 PE, COFF objects and ELF, archives of objects (`.rlib`, `.lib`, `.a`), WebAssembly modules, the bytecode of the JVM (`.class` and `.jar`, so Java and Kotlin), and the CIL of .NET assemblies. The `pdb` of a PE file is taken from beside it, or from the folders of `_NT_SYMBOL_PATH`.
+It reads x86-64 and AArch64 PE, COFF objects and ELF, archives of objects (`.rlib`, `.lib`, `.a`), WebAssembly modules, the bytecode of the JVM (`.class` and `.jar`, so Java and Kotlin), and the CIL of .NET assemblies. As a prototype it reads shaders too: SPIR-V modules (`.spv`), and the text that `dxc -dumpbin` writes of DXIL. The `pdb` of a PE file is taken from beside it, or from the folders of `_NT_SYMBOL_PATH`.
 
 A compiler that gives rustc or LLVM names that say nothing can write the real ones beside the build, `app.names` for `app.exe`: a line for each symbol, with a space before the name to show. Lines that start with `#` are left out. Functions are then shown and found by those names, also those of other modules in `profile`.
 
