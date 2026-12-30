@@ -338,15 +338,15 @@ pub(crate) fn profile(args: &Args) -> Result<Answer, String> {
     if args.has("--no-inline") && image.arch != Arch::Cil {
         return Err("--no-inline goes with .NET programs".to_owned());
     }
-    let managed = image.arch.is_stack();
+    let in_runtime = !image.arch.is_native();
     let attached = running(args)?;
     if image.arch == Arch::Wasm && attached.is_some() {
         return Err("--pid does not go with WebAssembly modules".to_owned());
     }
-    if managed && args.has("--counters") {
+    if in_runtime && args.has("--counters") {
         return Err("--counters goes with native programs".to_owned());
     }
-    let program = if managed { None } else { Some(program(path, args)?) };
+    let program = if in_runtime { None } else { Some(program(path, args)?) };
     let own = own_name(path);
     let (mut samples, mut each, mut time, mut counted) = (Samples::default(), Vec::new(), Duration::ZERO, None);
     let (mut all, mut kept) = (Paths::default(), runtime::Kept::default());
@@ -470,7 +470,7 @@ fn inlined_text(inlined: &Inlined, asked_not_to: bool) -> String {
 /// `profile --allocations`.
 fn allocations(args: &Args, path: &str, build: &Build, runs: usize) -> Result<String, String> {
     let image = &build.image;
-    if !image.arch.is_managed() {
+    if !image.arch.is_bytecode() {
         return Err("--allocations goes with Java and .NET programs, for native ones there is waste".to_owned());
     }
     if let Some(other) = ["--save", "--callers", "--counters", "--no-inline"].iter().find(|option| args.has(option)) {

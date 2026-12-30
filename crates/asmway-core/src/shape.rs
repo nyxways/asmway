@@ -240,7 +240,7 @@ fn shape(image: &Image, cfg: &Cfg, around: Option<&Loop>, own: &[usize], spills:
             }
             let Some(mem) = facts.mem else { continue };
             // WebAssembly has locals for what stays in registers, so its frame holds variables of the source.
-            let own = !image.arch.is_stack() && !spills.shared.contains(&index);
+            let own = image.arch.is_native() && !spills.shared.contains(&index);
             let stack = own && (mem.base == Some(Reg::SP) || (framed && mem.base == Some(Reg::BP)));
             if mem.read && !spill_load {
                 shape.loads = shape.loads.saturating_add(1);

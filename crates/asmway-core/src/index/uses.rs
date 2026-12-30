@@ -52,10 +52,10 @@ fn of(image: &Image, function: &Function) -> Found {
     for insn in &insns {
         found.add(image, function, insn);
     }
-    if image.arch.is_managed() {
+    if image.arch.is_bytecode() {
         handled(&mut found, image, function, &insns);
     }
-    if !image.arch.is_stack() {
+    if image.arch.is_native() {
         for insn in unreached(image, function, &insns) {
             found.add(image, function, &insn);
         }

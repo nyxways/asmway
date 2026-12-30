@@ -295,7 +295,7 @@ fn is_code(image: &Image, address: u64) -> bool {
 }
 
 fn scan(image: &Image, function: &Function, types: &Types) -> Scan {
-    if image.arch.is_stack() {
+    if !image.arch.is_native() {
         return Scan::default();
     }
     let cfg = cfg::build(function.address, isa::decode(image, function));

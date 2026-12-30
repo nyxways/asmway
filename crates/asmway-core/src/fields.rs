@@ -76,7 +76,7 @@ impl State {
 #[must_use]
 pub fn of(image: &Image, function: &Function, cfg: &Cfg, types: &Types) -> Fields {
     let mut fields = Fields::new();
-    if image.arch.is_managed() {
+    if image.arch.is_bytecode() {
         // The operation itself names its field.
         for op in crate::bytecode::ops(image, function) {
             if matches!(op.act, crate::bytecode::Act::Field { .. })

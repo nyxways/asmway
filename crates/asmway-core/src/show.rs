@@ -661,7 +661,7 @@ impl<'a> Printer<'a> {
         let setter = self.flags_before(block, cfg.blocks.get(block).map_or(0, |b| b.end.saturating_sub(1)));
         let insn = setter.and_then(|at| cfg.insns.get(at));
         let (mut yes, mut no) = isa::condition(self.image, self.function, jump, insn, &self.addresses);
-        if let Some(insn) = insn.filter(|_| !self.image.arch.is_stack()) {
+        if let Some(insn) = insn.filter(|_| self.image.arch.is_native()) {
             (yes, no) = (self.named(yes, insn), self.named(no, insn));
         }
         let origin = setter.filter(|_| self.detail == Detail::Outline).and_then(|at| self.origin(at, &yes));
@@ -788,7 +788,7 @@ impl<'a> Printer<'a> {
             .map(|(word, operands)| format!("{word} {}", operands.text()))
             .collect();
         // Fields and elements of bytecode have no addresses and no sizes to tell.
-        (!parts.is_empty() && !self.image.arch.is_managed()).then(|| format!("memory: {}", parts.join("; ")))
+        (!parts.is_empty() && !self.image.arch.is_bytecode()).then(|| format!("memory: {}", parts.join("; ")))
     }
 
     /// The address of a memory operand, and the displacement apart where registers are added to it.

@@ -95,16 +95,38 @@ pub enum Arch {
     SpirV,
 }
 
+/// The instruction sets that are read in the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    X86,
+    A64,
+    Wasm,
+    /// Operations that a loader has already split up: those of a JVM, of .NET and of shaders.
+    Bytecode,
+}
+
 impl Arch {
-    /// Whether the code works on a stack of values and has no registers of a processor.
     #[must_use]
-    pub fn is_stack(self) -> bool {
-        matches!(self, Self::Wasm | Self::Jvm | Self::Cil | Self::Dxil | Self::SpirV)
+    pub fn family(self) -> Family {
+        match self {
+            Self::X86_64 => Family::X86,
+            Self::Aarch64 => Family::A64,
+            Self::Wasm => Family::Wasm,
+            Self::Jvm | Self::Cil | Self::Dxil | Self::SpirV => Family::Bytecode,
+        }
     }
 
+    /// Whether it is the code of a processor, with its registers. Other code is run or compiled further by a runtime or
+    /// a driver.
     #[must_use]
-    pub fn is_managed(self) -> bool {
-        matches!(self, Self::Jvm | Self::Cil | Self::Dxil | Self::SpirV)
+    pub fn is_native(self) -> bool {
+        matches!(self.family(), Family::X86 | Family::A64)
+    }
+
+    /// Whether the file names what its code reaches, such as the field that is read, in place of an address.
+    #[must_use]
+    pub fn is_bytecode(self) -> bool {
+        self.family() == Family::Bytecode
     }
 
     /// Whether it is the code of a shader.
