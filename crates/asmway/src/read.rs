@@ -5,7 +5,7 @@ use std::path::Path;
 use std::thread;
 
 use asmway_core::index::{self, Index, Source};
-use asmway_core::model::{Arch, Evidence, Image};
+use asmway_core::model::{Evidence, Image};
 use asmway_core::run::shares::{self, Profile};
 use asmway_core::show::Detail;
 use asmway_core::{
@@ -71,7 +71,7 @@ pub(crate) fn diff(args: &Args) -> Result<Answer, String> {
         let shown = (!args.has("--all")).then_some(SHOWN);
         let mut text = report::text(&diffs, shown, profile.as_ref());
         // A shader is compiled into one function, so where in it is what its findings cannot say.
-        if old.image.arch == Arch::Dxil && new.image.arch == Arch::Dxil {
+        if old.image.arch.is_shader() && new.image.arch.is_shader() {
             for diff in &diffs {
                 let old_side = diff.pair.old.and_then(|at| old.image.functions.get(at));
                 let new_side = diff.pair.new.and_then(|at| new.image.functions.get(at));

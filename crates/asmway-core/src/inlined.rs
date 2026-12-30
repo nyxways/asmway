@@ -52,7 +52,7 @@ fn tally(image: &Image, function: &Function, lines: &Lines) -> BTreeMap<String, 
 }
 
 /// The functions of which the two builds have another amount, the largest change of instructions first. Empty when
-/// there is none. At most `limit` rows.
+/// there is none, or when no function is known. At most `limit` rows.
 #[must_use]
 pub fn text(
     (old, old_function, old_lines): (&Image, &Function, &Lines),
@@ -68,7 +68,8 @@ pub fn text(
         .map(|name| (name, old.get(name).unwrap_or(&none), new.get(name).unwrap_or(&none)))
         .filter(|(_, old, new)| old != new)
         .collect();
-    if rows.is_empty() {
+    // Without a name of a function anywhere, a row would only repeat what the findings of the whole say.
+    if rows.is_empty() || old.keys().chain(new.keys()).all(|name| name.as_str() == NO_LINE) {
         return String::new();
     }
     rows.sort_by_key(|(name, old, new)| (std::cmp::Reverse(old.instructions.abs_diff(new.instructions)), *name));

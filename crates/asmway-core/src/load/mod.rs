@@ -18,6 +18,7 @@ mod pdb;
 mod pdb_lines;
 mod pdb_types;
 pub(crate) mod pe;
+mod spirv;
 mod wasm;
 mod zip;
 
@@ -92,6 +93,7 @@ pub fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError> {
         Kind::Archive => archive::load(file),
         Kind::Wasm => wasm::load(file),
         Kind::Dxil => dxil::load(file).map(|(image, _)| image),
+        Kind::Spirv => spirv::load(file).map(|(image, _)| image),
         Kind::Class => class::load_class(file).map(|(image, _)| image),
         Kind::Jar => class::load_jar(file).map(|(image, _)| image),
         Kind::Dotnet => dotnet::load(file, debug).map(|(image, _)| image),
@@ -107,6 +109,7 @@ pub fn lines(file: &[u8], debug: Option<&[u8]>, image: &Image) -> Result<Lines, 
         (Kind::Pe, Some(debug)) => pdb_lines::lines(debug, image.base),
         (Kind::Wasm, _) => dwarf::wasm_lines(file, image),
         (Kind::Dxil, _) => dxil::load(file).map(|(_, lines)| lines),
+        (Kind::Spirv, _) => spirv::load(file).map(|(_, lines)| lines),
         (Kind::Pe, _) => Ok(Lines::default()),
         (Kind::Archive, _) => archive::lines(file),
         (Kind::Object, _) => object_lines(file, image),
@@ -132,7 +135,7 @@ pub fn types(file: &[u8], debug: Option<&[u8]>, image: &Image) -> Result<Types, 
         (Kind::Archive, _) => archive::types(file),
         (Kind::Object, _) => object_types(file, image),
         (Kind::Elf, _) => elf_types(file, image),
-        (Kind::Class | Kind::Jar | Kind::Dotnet | Kind::Dxil, _) => Ok(Types::default()),
+        (Kind::Class | Kind::Jar | Kind::Dotnet | Kind::Dxil | Kind::Spirv, _) => Ok(Types::default()),
     }
 }
 
@@ -207,6 +210,8 @@ enum Kind {
     Dotnet,
     /// What `dxc -dumpbin` writes of a shader.
     Dxil,
+    /// A SPIR-V module.
+    Spirv,
 }
 
 /// The machines that are read, as COFF and PE number them and as ELF does.
@@ -216,6 +221,9 @@ const ELF_MACHINES: [u16; 2] = [62, 183];
 fn kind(file: &[u8]) -> Result<Kind, LoadError> {
     if dxil::is_dxil(file) {
         return Ok(Kind::Dxil);
+    }
+    if spirv::is_spirv(file) {
+        return Ok(Kind::Spirv);
     }
     if file.starts_with(b"\0asm") {
         return Ok(Kind::Wasm);

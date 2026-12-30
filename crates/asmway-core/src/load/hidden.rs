@@ -122,7 +122,7 @@ impl Free {
                     }
                 }
             }
-            Arch::Wasm | Arch::Jvm | Arch::Cil | Arch::Dxil => {}
+            Arch::Wasm | Arch::Jvm | Arch::Cil | Arch::Dxil | Arch::SpirV => {}
         }
         uses
     }

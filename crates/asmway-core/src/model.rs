@@ -91,18 +91,26 @@ pub enum Arch {
     Cil,
     /// The LLVM instructions of a shader, which the driver of a GPU compiles further.
     Dxil,
+    /// The instructions of a shader module of Vulkan, which the driver compiles further.
+    SpirV,
 }
 
 impl Arch {
     /// Whether the code works on a stack of values and has no registers of a processor.
     #[must_use]
     pub fn is_stack(self) -> bool {
-        matches!(self, Self::Wasm | Self::Jvm | Self::Cil | Self::Dxil)
+        matches!(self, Self::Wasm | Self::Jvm | Self::Cil | Self::Dxil | Self::SpirV)
     }
 
     #[must_use]
     pub fn is_managed(self) -> bool {
-        matches!(self, Self::Jvm | Self::Cil | Self::Dxil)
+        matches!(self, Self::Jvm | Self::Cil | Self::Dxil | Self::SpirV)
+    }
+
+    /// Whether it is the code of a shader.
+    #[must_use]
+    pub fn is_shader(self) -> bool {
+        matches!(self, Self::Dxil | Self::SpirV)
     }
 }
 
