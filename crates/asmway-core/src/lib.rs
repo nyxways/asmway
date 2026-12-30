@@ -12,6 +12,7 @@ pub mod fields;
 pub mod find;
 pub mod given;
 pub mod index;
+pub mod inlined;
 pub mod isa;
 pub mod load;
 pub mod loops;

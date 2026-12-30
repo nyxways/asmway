@@ -585,7 +585,11 @@ impl<'a> Printer<'a> {
                 _ => {}
             }
             if full {
-                let here = source(self.lines, insn.address);
+                // WHY: all of a shader is in one file and inlined into its entry, whose line says nothing.
+                let here = match self.image.arch {
+                    Arch::Dxil => innermost_user(self.lines, insn.address).map(|frame| located(&frame)),
+                    _ => source(self.lines, insn.address),
+                };
                 if here.is_some() && here != self.current {
                     if let Some(here) = &here {
                         self.out.push(indented(depth, &format!("; {here}")));

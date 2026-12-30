@@ -160,7 +160,7 @@ pub(super) fn gaps(image: &Image, function: &Function, reached: &[Insn], mut eac
 /// The address in the data or the code that the instruction uses, where it is the same in every run.
 pub(crate) fn target(image: &Image, function: &Function, insn: &Insn) -> Option<u64> {
     let target = match image.arch {
-        Arch::Wasm => return None,
+        Arch::Wasm | Arch::Dxil => return None,
         Arch::Jvm | Arch::Cil => match bytecode::op(image, function, insn.address)?.act {
             Act::Field { address, .. } | Act::MethodRef { address, .. } => address,
             _ => return None,

@@ -4,6 +4,8 @@ All notable changes to this project are written here. The format follows [Keep a
 
 ## [Unreleased]
 
+- A prototype reads the text that `dxc -dumpbin` writes of a DXIL shader (`dxc -Zi` for names and lines): `show` and `diff` see its loops and its reads of textures and buffers. `diff` of two shaders also says by inlined function what changed.
+
 ## [0.7.0] - 2026-12-29
 
 ### Added

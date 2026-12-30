@@ -5,11 +5,11 @@ use std::path::Path;
 use std::thread;
 
 use asmway_core::index::{self, Index, Source};
-use asmway_core::model::{Evidence, Image};
+use asmway_core::model::{Arch, Evidence, Image};
 use asmway_core::run::shares::{self, Profile};
 use asmway_core::show::Detail;
 use asmway_core::{
-    chart, diff as stages, export as tree, fields, given, names, parallel, rank, reasons, remarks, report,
+    chart, diff as stages, export as tree, fields, given, inlined, names, parallel, rank, reasons, remarks, report,
     show as view, types,
 };
 
@@ -69,7 +69,22 @@ pub(crate) fn diff(args: &Args) -> Result<Answer, String> {
         report::json(&diffs, profile.as_ref()) + "\n"
     } else {
         let shown = (!args.has("--all")).then_some(SHOWN);
-        with_legend(report::text(&diffs, shown, profile.as_ref()), [&old, &new])
+        let mut text = report::text(&diffs, shown, profile.as_ref());
+        // A shader is compiled into one function, so where in it is what its findings cannot say.
+        if old.image.arch == Arch::Dxil && new.image.arch == Arch::Dxil {
+            for diff in &diffs {
+                let old_side = diff.pair.old.and_then(|at| old.image.functions.get(at));
+                let new_side = diff.pair.new.and_then(|at| new.image.functions.get(at));
+                if let (Some(before), Some(after)) = (old_side, new_side) {
+                    text.push_str(&inlined::text(
+                        (&old.image, before, &evidence.0.lines),
+                        (&new.image, after, &evidence.1.lines),
+                        shown,
+                    ));
+                }
+            }
+        }
+        with_legend(text, [&old, &new])
     };
     Ok(Answer { text, code })
 }

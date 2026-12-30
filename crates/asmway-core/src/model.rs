@@ -89,18 +89,20 @@ pub enum Arch {
     Wasm,
     Jvm,
     Cil,
+    /// The LLVM instructions of a shader, which the driver of a GPU compiles further.
+    Dxil,
 }
 
 impl Arch {
     /// Whether the code works on a stack of values and has no registers of a processor.
     #[must_use]
     pub fn is_stack(self) -> bool {
-        matches!(self, Self::Wasm | Self::Jvm | Self::Cil)
+        matches!(self, Self::Wasm | Self::Jvm | Self::Cil | Self::Dxil)
     }
 
     #[must_use]
     pub fn is_managed(self) -> bool {
-        matches!(self, Self::Jvm | Self::Cil)
+        matches!(self, Self::Jvm | Self::Cil | Self::Dxil)
     }
 }
 

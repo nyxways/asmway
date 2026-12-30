@@ -115,6 +115,13 @@ impl Managed {
         }
     }
 
+    /// The source of a part of a method that other functions were inlined into, the innermost one first.
+    pub(super) fn frames(&mut self, range: std::ops::Range<u64>, frames: &[Frame]) {
+        if range.start < range.end && !frames.is_empty() {
+            self.lines.ranges.push(LineRange { address: range.start, end: range.end, frames });
+        }
+    }
+
     /// The number that `line` takes for the method.
     pub(super) fn function(&mut self, name: &str) -> usize {
         self.lines.functions.push(name.to_owned());

@@ -7,6 +7,7 @@ mod coff_lines;
 mod dotnet;
 mod dwarf;
 mod dwarf_types;
+mod dxil;
 pub(crate) mod eh_frame;
 mod elf;
 mod hidden;
@@ -90,6 +91,7 @@ pub fn load(file: &[u8], debug: Option<&[u8]>) -> Result<Image, LoadError> {
         Kind::Object => object_file::load(file, object_file::BASE).map(|(image, _)| image),
         Kind::Archive => archive::load(file),
         Kind::Wasm => wasm::load(file),
+        Kind::Dxil => dxil::load(file).map(|(image, _)| image),
         Kind::Class => class::load_class(file).map(|(image, _)| image),
         Kind::Jar => class::load_jar(file).map(|(image, _)| image),
         Kind::Dotnet => dotnet::load(file, debug).map(|(image, _)| image),
@@ -104,6 +106,7 @@ pub fn lines(file: &[u8], debug: Option<&[u8]>, image: &Image) -> Result<Lines, 
     match (kind(file)?, debug) {
         (Kind::Pe, Some(debug)) => pdb_lines::lines(debug, image.base),
         (Kind::Wasm, _) => dwarf::wasm_lines(file, image),
+        (Kind::Dxil, _) => dxil::load(file).map(|(_, lines)| lines),
         (Kind::Pe, _) => Ok(Lines::default()),
         (Kind::Archive, _) => archive::lines(file),
         (Kind::Object, _) => object_lines(file, image),
@@ -129,7 +132,7 @@ pub fn types(file: &[u8], debug: Option<&[u8]>, image: &Image) -> Result<Types, 
         (Kind::Archive, _) => archive::types(file),
         (Kind::Object, _) => object_types(file, image),
         (Kind::Elf, _) => elf_types(file, image),
-        (Kind::Class | Kind::Jar | Kind::Dotnet, _) => Ok(Types::default()),
+        (Kind::Class | Kind::Jar | Kind::Dotnet | Kind::Dxil, _) => Ok(Types::default()),
     }
 }
 
@@ -202,6 +205,8 @@ enum Kind {
     Jar,
     /// A PE file with CIL.
     Dotnet,
+    /// What `dxc -dumpbin` writes of a shader.
+    Dxil,
 }
 
 /// The machines that are read, as COFF and PE number them and as ELF does.
@@ -209,6 +214,9 @@ const COFF_MACHINES: [u16; 2] = [0x8664, 0xaa64];
 const ELF_MACHINES: [u16; 2] = [62, 183];
 
 fn kind(file: &[u8]) -> Result<Kind, LoadError> {
+    if dxil::is_dxil(file) {
+        return Ok(Kind::Dxil);
+    }
     if file.starts_with(b"\0asm") {
         return Ok(Kind::Wasm);
     }
