@@ -589,11 +589,7 @@ fn mem(insn: &Instruction, address: u64) -> Option<Mem> {
 
 /// `to = base + index * scale`, where a register that is added once and alone becomes the base.
 fn scaled(to: Reg, base: Option<Reg>, index: Option<Reg>, scale: i64) -> Sum {
-    match index {
-        Some(_) if base.is_none() && scale == 1 => Sum { to, base: index, index: None, scale, disp: 0 },
-        Some(_) => Sum { to, base, index, scale, disp: 0 },
-        None => Sum { to, base, index: None, scale: 1, disp: 0 },
-    }
+    Sum { to, base, index, scale: if index.is_some() { scale } else { 1 }, disp: 0 }.based()
 }
 
 /// `first + sign * second`, for a second operand that is a constant or a register that is shifted left or extended from

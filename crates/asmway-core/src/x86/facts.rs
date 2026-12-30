@@ -16,19 +16,7 @@ const CALL_VECTOR_WRITES: VecSet = VecSet(0x3f);
 pub(super) fn facts(insn: &Instruction, factory: &mut InstructionInfoFactory) -> Facts {
     let clears = clears_itself(insn);
     let class = if clears { Class::Move } else { class(insn) };
-    let mut facts = Facts {
-        class,
-        packed: 0,
-        mem: None,
-        reads: RegSet::default(),
-        writes: RegSet::default(),
-        sets: None,
-        frame_address: None,
-        vectors_read: VecSet::default(),
-        vectors_written: VecSet::default(),
-        sp_change: 0,
-        kind: insn.mnemonic() as u16,
-    };
+    let mut facts = Facts { kind: insn.mnemonic() as u16, ..Facts::nothing(class) };
     // A nop or a prefetch can name registers that no later stage may count as used.
     if class == Class::Nothing {
         return facts;
@@ -180,11 +168,7 @@ fn sum(insn: &Instruction) -> Option<Sum> {
         M::Imul if insn.op_count() == 3 => Sum { index: Some(register_at(1)?), scale: constant(insn, 2)?, ..zero },
         _ => return None,
     };
-    // A register that is added once is the base.
-    Some(match sum {
-        Sum { base: None, index, scale: 1, .. } => Sum { base: index, index: None, ..sum },
-        _ => sum,
-    })
+    Some(sum.based())
 }
 
 fn frame_address(insn: &Instruction) -> Option<FrameAddress> {

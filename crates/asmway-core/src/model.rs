@@ -394,6 +394,17 @@ pub struct Sum {
     pub disp: i64,
 }
 
+impl Sum {
+    /// The same sum with a register that is added once, and alone, as its base.
+    #[must_use]
+    pub fn based(self) -> Self {
+        match self {
+            Self { base: None, index, scale: 1, .. } => Self { base: index, index: None, ..self },
+            _ => self,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Step {
     pub reg: Reg,
