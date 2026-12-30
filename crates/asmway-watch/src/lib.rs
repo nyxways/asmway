@@ -13,6 +13,8 @@ mod system;
 // Only where a system here fills it.
 #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 mod code;
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+mod policy;
 mod x64;
 
 /// Set when the person asks to stop watching a program that was not started here. The handler that sets it is that of

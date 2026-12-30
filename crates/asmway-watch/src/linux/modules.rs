@@ -7,8 +7,7 @@ use std::path::PathBuf;
 use libc::pid_t;
 
 use crate::Module;
-
-const PAGE: u64 = 4096;
+use crate::policy::PAGE;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Mapping {

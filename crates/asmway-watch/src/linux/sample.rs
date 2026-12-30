@@ -13,20 +13,12 @@ use super::counters::Counting;
 use super::modules::{Mapping, mappings, modules};
 use super::process::{Change, Process, Stop, Why, failed, numbered, read, registers};
 use crate::code::Copies;
+use crate::policy::{MODULES_EVERY, MODULES_URGENT, PAGE, RAN, STACK, covered, varied};
 use crate::{ASKED_TO_STOP, Counts, Module, Program, Sampled, Seen, Stopped, WatchError};
 
-/// A thread that ran for less than one part in this many of an interval since it was last looked at counts as waiting.
-const RAN: u32 = 20;
-const MODULES_EVERY: Duration = Duration::from_millis(250);
 /// A program loads most of its files when it starts, so they are listed again each time that it has got older by one part
 /// in this many.
 const YOUNG: u32 = 8;
-/// How soon the modules may be listed again for an address that is in none of them.
-const MODULES_URGENT: Duration = Duration::from_millis(20);
-/// How much of a stack is copied at most. Compilers and other deep recursions go past 256 KB.
-const STACK: usize = 1 << 20;
-const PAGE: u64 = 4096;
-
 pub(crate) fn sample(
     program: &Program,
     interval: Duration,
@@ -217,7 +209,7 @@ struct Known {
 
 impl Known {
     fn covers(&self, address: u64) -> bool {
-        self.modules.range(..=address).next_back().is_some_and(|(&base, module)| address - base < module.size)
+        covered(&self.modules, address)
     }
 
     /// Those from before stay, also when they are unloaded by now.
@@ -381,17 +373,6 @@ fn around_now(process: pid_t, address: u64) -> Option<(u64, u64)> {
     known.around(address)
 }
 
-/// The time to the next tick. It varies by a quarter each way, so that the ticks do not beat with a period of the
-/// program.
-fn varied(interval: Duration, random: &mut u64) -> Duration {
-    // Xorshift.
-    *random ^= *random << 13;
-    *random ^= *random >> 7;
-    *random ^= *random << 17;
-    let base = u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX).clamp(100_000, 1 << 50);
-    Duration::from_nanos(base - base / 4 + *random % (base / 2 + 1))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,14 +389,6 @@ mod tests {
         assert!(!busy(b"12 (sh)"));
         assert_eq!(first_number(b"123 4 5\n"), Some(123));
         assert_eq!(first_number(b""), None);
-    }
-
-    #[test]
-    fn the_time_to_the_next_tick_varies() {
-        let mut random = 1;
-        let waits: Vec<_> = (0..100).map(|_| varied(EVERY, &mut random)).collect();
-        assert!(waits.iter().all(|wait| (750..=1250).contains(&wait.as_micros())));
-        assert!(waits.iter().collect::<std::collections::BTreeSet<_>>().len() > 50);
     }
 
     #[test]

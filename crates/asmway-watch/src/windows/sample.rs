@@ -30,25 +30,15 @@ use windows_sys::core::BOOL;
 use super::etw::Counting;
 use super::process::{Handle, Process, failed};
 use crate::code::Copies;
+use crate::policy::{MODULES_EVERY, MODULES_URGENT, PAGE, RAN, STACK, covered, varied};
 use crate::{ASKED_TO_STOP, Counts, Module, Program, Sampled, Seen, Stopped, WatchError};
 
-/// A thread that ran for less than one part in this many of the time since the last tick counts as waiting. Being
-/// stopped costs a thread some cycles itself, so every waiting thread would otherwise look as if it ran.
-const RAN: u64 = 20;
 /// Most helper threads. Each makes one stop at a time, and waits in it for the thread to stop, so this many threads can
 /// be stopped at once.
 const HELPERS: usize = 64;
 
 /// How often the threads that have ended are dropped at least.
 const THREADS_EVERY: Duration = Duration::from_millis(50);
-const MODULES_EVERY: Duration = Duration::from_millis(250);
-/// How soon the modules may be listed again for an address that is in none of them.
-const MODULES_URGENT: Duration = Duration::from_millis(20);
-
-/// How much of a stack is copied at most. Compilers and other deep recursions go past 256 KB.
-const STACK: usize = 1 << 20;
-const PAGE: u64 = 4096;
-
 struct Thread {
     handle: Handle,
     /// Where its stack ends, above everything on it. 0: not known.
@@ -228,7 +218,7 @@ impl Sampling {
         let mut modules_due = Due::new(MODULES_EVERY);
         let mut last = 0;
         let mut random = 0x9e37_79b9_7f4a_7c15;
-        while !ended_before_tick(process, timer, due_time(interval, &mut random))? {
+        while !ended_before_tick(process, timer, due_time(varied(interval, &mut random)))? {
             let now = Instant::now();
             if until.is_some_and(|until| now >= until || ASKED_TO_STOP.load(Ordering::Relaxed)) {
                 break;
@@ -439,16 +429,9 @@ fn timer() -> Result<Handle, WatchError> {
     create(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION).or_else(|| create(0)).ok_or_else(|| failed("create a timer"))
 }
 
-/// The time to the next tick for `SetWaitableTimer`: negative, in units of 100 ns. It varies by a quarter each way, so
-/// that the ticks do not beat with a period of the program.
-fn due_time(interval: Duration, random: &mut u64) -> i64 {
-    let base = u64::try_from(interval.as_nanos() / 100).unwrap_or(u64::MAX).clamp(1_000, 1 << 50);
-    // Xorshift.
-    *random ^= *random << 13;
-    *random ^= *random >> 7;
-    *random ^= *random << 17;
-    let wait = base - base / 4 + *random % (base / 2 + 1);
-    -(wait as i64)
+/// A wait as `SetWaitableTimer` takes it: negative, in units of 100 ns.
+fn due_time(wait: Duration) -> i64 {
+    -i64::try_from(wait.as_nanos() / 100).unwrap_or(i64::MAX)
 }
 
 /// Waits for the next tick, or for the end of the program.
@@ -597,7 +580,7 @@ fn stop(process: HANDLE, thread: &mut Thread, since: u64, reading: &mut Reading)
     let cycles = if unsafe { GetThreadContext(handle.raw(), context) } == 0 { None } else { handle.thread_cycles() };
     let ran = cycles.is_some_and(|cycles| {
         let ran = cycles.saturating_sub(std::mem::replace(&mut thread.cycles, cycles));
-        ran.saturating_mul(RAN) >= since
+        ran.saturating_mul(u64::from(RAN)) >= since
     });
     reading.copied = 0;
     if ran {
@@ -616,10 +599,6 @@ fn stop(process: HANDLE, thread: &mut Thread, since: u64, reading: &mut Reading)
 fn stack_size(pointer: u64, end: u64) -> usize {
     let left = end.checked_sub(pointer).filter(|&left| left < 1 << 32).unwrap_or(PAGE - pointer % PAGE);
     usize::try_from(left).unwrap_or(STACK).min(STACK)
-}
-
-fn covered(modules: &BTreeMap<u64, Module>, address: u64) -> bool {
-    modules.range(..=address).next_back().is_some_and(|(&base, module)| address - base < module.size)
 }
 
 /// Adds the modules that are loaded now. Those from before stay, also when they are unloaded by now.
@@ -669,21 +648,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ticks_vary_by_a_quarter() {
-        let mut random = 1;
-        let waits: Vec<i64> = (0..1000).map(|_| -due_time(Duration::from_millis(1), &mut random)).collect();
-        assert!(waits.iter().all(|wait| (7_500..=12_500).contains(wait)));
-        assert!(waits.iter().any(|&wait| wait < 9_000) && waits.iter().any(|&wait| wait > 11_000));
-    }
-
-    #[test]
-    fn extreme_intervals_stay_negative() {
-        let mut random = 1;
-        assert!((-1_250..=-750).contains(&due_time(Duration::ZERO, &mut random)));
-        assert!(due_time(Duration::MAX, &mut random) < 0);
-    }
-
-    #[test]
     fn lists_are_taken_less_often_as_time_passes() {
         let start = Instant::now();
         let at = |millis| start + Duration::from_millis(millis);
@@ -697,16 +661,6 @@ mod tests {
         }
         assert!(!due.take(at(3_850), false));
         assert!(due.take(at(3_850), true));
-    }
-
-    #[test]
-    fn an_address_is_in_a_module_up_to_its_size() {
-        let module = Module { path: "a.dll".into(), base: 0x1000, size: 0x100 };
-        let modules = BTreeMap::from([(module.base, module)]);
-        assert!(!covered(&modules, 0xfff));
-        assert!(covered(&modules, 0x1000));
-        assert!(covered(&modules, 0x10ff));
-        assert!(!covered(&modules, 0x1100));
     }
 
     #[test]

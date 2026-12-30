@@ -3,10 +3,10 @@
 use std::collections::BTreeMap;
 
 use crate::Seen;
+use crate::policy::PAGE;
 
 /// Code is copied in parts of this size.
 const PART: u64 = 1 << 16;
-const PAGE: u64 = 4096;
 /// Words of a stack that are looked at for return addresses, from the innermost.
 const SCANNED: usize = 1 << 13;
 
